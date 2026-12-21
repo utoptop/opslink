@@ -1,5 +1,5 @@
 """Fixed low-volume path check. Destination comes from the authenticated inventory."""
-import ipaddress, json, os, re, signal, socket, ssl, statistics, subprocess, sys, time
+import ipaddress, json, os, re, shutil, signal, socket, ssl, statistics, subprocess, sys, time
 from contextlib import ExitStack
 
 probe, host, port, family, count = sys.argv[1:]
@@ -9,6 +9,8 @@ out = {'probe':probe,'port':port,'family':'ipv'+family,'ok':False}
 def elapsed(t):
     return round((time.monotonic()-t)*1000,3)
 def run(cmd):
+    if not shutil.which(cmd[0]):
+        raise FileNotFoundError(cmd[0])
     return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=10, text=True, errors='replace',env=dict(os.environ, LC_ALL='C')).stdout[:16384]
 def check():
@@ -92,8 +94,11 @@ def check():
 begin=time.monotonic()
 try:
     check()
+except FileNotFoundError as exc:
+    out['error'] = 'dependency_missing'
+    out['missing_command'] = str(exc.filename or exc)
 except Exception as exc:
-    out['error']=type(exc).__name__
+    out['error'] = type(exc).__name__
 finally:
     signal.alarm(0)
 out['total_ms']=elapsed(begin)

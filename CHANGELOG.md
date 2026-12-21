@@ -1,5 +1,12 @@
 # 变更记录
 
+## 3.0.4
+
+- 修复现有个人 Key 与工作空间 Service Account（含静态主机绑定及旧工具白名单）编辑 `cloud.read` / `cloud.write` 后仍 403 或看不到云工具的问题，修改后服务端即时生效，MCP `tools/list` 与 `/client/tools` 动态暴露 `cloud_accounts_list` 与 `cloud_api_call`。
+- Rust Agent 升级为原生 HTTP over Unix Socket 直连 `/var/run/docker.sock`（支持 `DOCKER_HOST`），面板生成的 Docker/Compose 模板默认挂载该 socket，并准确区分 `socket_missing` / `permission_denied` / `daemon_unreachable`。
+- 升级 `container_logs`（支持 `tail` 默认 100/最大 500、`since`、关键字过滤，上限 32 KiB），新增只读脱敏 `job_logs`（上限 32 KiB）。
+- 严格区分 `404 NOT_FOUND`（未知 host_id/工具/云账号/job_id）与 `403 CLIENT_SCOPE`；网络探针缺宿主机命令时明确返回 `dependency_missing`；优化 macOS 采集耗时至 < 1s（实测 ~95ms）。
+
 ## 3.0.3
 
 - 客户端 MCP 与 REST 接口升级为低 Token 统一云厂商 API 网关，收敛暴露 `cloud_accounts_list` 与 `cloud_api_call` 两个通用工具，自动完成 Cloudflare（Bearer）、阿里云（ACS3-HMAC-SHA256）、腾讯云（TC3-HMAC-SHA256）及 netcup（CCP 自动登录登出 / SCP Bearer）认证与签名。

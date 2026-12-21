@@ -68,14 +68,17 @@ pub(super) async fn probe(st: &AppState, k: &Key, h: &str, args: &Value) -> AppR
     let deadline = tokio::time::Instant::now() + Duration::from_secs(21);
     let _slot = PROBES.try_acquire().map_err(|_| limit())?;
     let target = catalog::arg(args, "target_id");
-    if target == h || !k.host(target) {
-        return Err(denied());
+    if target == h {
+        return Err(bad("target_id must differ from host_id"));
     }
     let endpoint = st
         .db
         .get_host(target.to_string())
         .await?
-        .ok_or_else(denied)?;
+        .ok_or_else(|| AppError::NotFound(format!("Unknown target_id: {target}")))?;
+    if !k.host(target) {
+        return Err(denied());
+    }
     let name = endpoint.hostname.trim_matches(['[', ']']);
     if name.is_empty()
         || name.len() > 253

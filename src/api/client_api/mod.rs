@@ -322,14 +322,21 @@ impl FromRequestParts<AppState> for Key {
                 return Err(denied());
             }
             let proof = digest.clone();
-            let (id, read) = st.db.with_conn(move |c| {
+            let (id, read, write) = st.db.with_conn(move |c| {
                 crate::api::workspaces::client_cloud_auth(c, &proof)
             }).await?;
             st.client_traffic.allow(format!("cloud:{id}"), 120)?;
+            let mut scopes = Vec::new();
+            if read {
+                scopes.push("cloud.read".into());
+            }
+            if write {
+                scopes.push("cloud.write".into());
+            }
             return Ok(Key {
                 id: format!("workspace:{id}"),
                 workspace_proof: Some(digest),
-                scopes: if read { vec!["cloud.read".into()] } else { vec![] },
+                scopes,
                 ..Key::default()
             });
         }

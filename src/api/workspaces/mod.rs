@@ -89,6 +89,7 @@ const ALL: &[&str] = &[
     "inventory.manage",
     "monitor.read",
     "cloud.read",
+    "cloud.write",
     "cloud.sync",
     "cloud.propose",
     "cloud.manage",
@@ -106,6 +107,7 @@ const SAFE: &[&str] = &[
     "monitor.read",
     "events.read",
     "cloud.read",
+    "cloud.write",
     "cloud.sync",
     "cloud.propose",
     "plan.read",
@@ -120,6 +122,7 @@ fn permissions(c: &Connection, ws: &str, role: &str) -> AppResult<Vec<String>> {
             "inventory.manage",
             "monitor.read",
             "cloud.read",
+            "cloud.write",
             "cloud.manage",
             "cloud.sync",
             "cloud.propose",
@@ -297,7 +300,10 @@ fn require(
     if !a.permits(permission) || group.is_some_and(|g| !a.group(g)) {
         return Err(denied());
     }
-    if !a.hosts.is_empty() && permission.starts_with("cloud.") && permission != "cloud.read" {
+    if !a.hosts.is_empty()
+        && permission.starts_with("cloud.")
+        && !matches!(permission, "cloud.read" | "cloud.write")
+    {
         return Err(denied());
     }
     Ok(())

@@ -83,7 +83,7 @@ export default function AgentDeployment({ initial, onClose }: { initial?: string
   const [sending, send] = useState(false);
   const [errors, show] = useState<Record<string, string>>({});
   const [submitted, submit] = useState<Record<string, number>>({});
-  const [docker, setDocker] = useState(false);
+  const [docker, setDocker] = useState(true);
   const [plans, setPlans] = useState<Plan[]>([]);
   const controller = useRef<AbortController | null>(null);
   const poll = useCallback(

@@ -28,8 +28,9 @@ mac_net
 printf '===AEGIS_UPTIME===\n'
 sysctl -n kern.boottime 2>/dev/null | awk -v now="$(date +%s)" '$2=="sec"{ print now - $4 }'
 printf '===AEGIS_CPU===\n'
-sysctl -n hw.ncpu 2>/dev/null
-top -l 2 -s 0 -R -F -n 0 2>/dev/null | awk '/^CPU usage:/{v=$(NF-1)} END{if (v ~ /%$/) print 100-v}'
+ncpu=$(sysctl -n hw.ncpu 2>/dev/null)
+printf '%s\n' "$ncpu"
+ps -A -o %cpu= 2>/dev/null | awk -v n="$ncpu" '{s+=$1} END{if(n>0){v=s/n; if(v>100)v=100; printf "%.2f\n",v}}'
 printf '===AEGIS_LOAD===\n'
 sysctl -n vm.loadavg 2>/dev/null | tr -d '{}'
 printf '===AEGIS_MEM===\n'
@@ -71,7 +72,7 @@ ss -tulnp 2>/dev/null || ss -tuln 2>/dev/null || netstat -tulnp 2>/dev/null || t
 *) exit 69 ;;
 esac
 printf '===AEGIS_DISK===\n'
-df -P -k 2>/dev/null || true
+if [ "$(uname -s)" = Darwin ]; then df -l -P -k 2>/dev/null || df -P -k 2>/dev/null || true; else df -P -k 2>/dev/null || true; fi
 printf '===AEGIS_DOCKER===\n'
 docker_read() {
   if command -v timeout >/dev/null 2>&1; then timeout 4 docker "$@"; else docker "$@"; fi
@@ -81,8 +82,12 @@ if command -v docker >/dev/null 2>&1; then
     printf 'DOCKER_OK\n'
     if [ -n "$ps_out" ]; then
       printf '%s\n' "$ps_out"
-      printf '===AEGIS_DOCKER_STATS===\n'
-      docker_read stats --no-stream --no-trunc --format '{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.BlockIO}}\t{{.PIDs}}' 2>/dev/null || true
+      if [ "$(uname -s)" != Darwin ]; then
+        case "$ps_out" in *'	running	'*)
+          printf '===AEGIS_DOCKER_STATS===\n'
+          docker_read stats --no-stream --no-trunc --format '{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.BlockIO}}\t{{.PIDs}}' 2>/dev/null || true
+        ;; esac
+      fi
     fi
   else
     case "$?:$ps_out" in
@@ -1033,6 +1038,9 @@ DOCKER_NONE"#;
         use crate::monitor::models::DockerStatus::*;
         for (raw, expected) in [
             ("DOCKER_NONE", NotInstalled),
+            ("DOCKER_SOCKET_MISSING", SocketMissing),
+            ("DOCKER_PERMISSION_DENIED", PermissionDenied),
+            ("DOCKER_DAEMON_UNREACHABLE", DaemonUnreachable),
             ("DOCKER_UNSUPPORTED", Unsupported),
             ("DOCKER_ERR", ConnectionFailed),
             ("DOCKER_OK", Empty),
@@ -1086,10 +1094,13 @@ DOCKER_NONE"#;
         use super::super::models::DockerStatus;
         let body = MONITOR_SAMPLE_SCRIPT.split_once("docker_read()").unwrap().1;
         let script = format!("docker() {{ echo \"$MESSAGE\" >&2; return \"$CODE\"; }}\ndocker_read(){body}");
-        for (why, code, marker) in [
-            ("permission denied", "1", "DENIED"), ("connection refused", "1", "REFUSED"),
-            ("no such file or directory", "1", "MISSING"), ("x509:", "1", "TLS"),
-            ("", "124", "TIMEOUT"), ("Cannot connect to the Docker daemon", "1", "DAEMON"),
+        for (why, code, marker, expected) in [
+            ("permission denied", "1", "DENIED", DockerStatus::PermissionDenied),
+            ("connection refused", "1", "REFUSED", DockerStatus::DaemonUnreachable),
+            ("no such file or directory", "1", "MISSING", DockerStatus::SocketMissing),
+            ("x509:", "1", "TLS", DockerStatus::ConnectionFailed),
+            ("", "124", "TIMEOUT", DockerStatus::DaemonUnreachable),
+            ("Cannot connect to the Docker daemon", "1", "DAEMON", DockerStatus::DaemonUnreachable),
         ] {
             let out = std::process::Command::new("/bin/sh")
                 .args(["-c", &script.replace("command -v timeout", "command -v nonexistent_fixture_timeout")])
@@ -1100,7 +1111,7 @@ DOCKER_NONE"#;
             assert_eq!(label.trim(), format!("DOCKER_ERR_{marker}"));
             let (_, error, _) = parse_docker(&label, "");
             assert!(DockerStatus::safe_error(error.as_deref()).is_some());
-            assert_eq!(DockerStatus::from_sample(Some(false), error.as_deref(), None), DockerStatus::ConnectionFailed);
+            assert_eq!(DockerStatus::from_sample(Some(false), error.as_deref(), None), expected);
         }
         assert!(DockerStatus::safe_error(Some("Docker credential canary")).is_none());
     }

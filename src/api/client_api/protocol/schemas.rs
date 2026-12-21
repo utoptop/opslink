@@ -242,8 +242,12 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
             &format!("{OUTPUT} host_id tool request_id state result_locked:b"),
             "host_id tool request_id state result_locked stdout stderr truncated",
         ),
+        "job_logs" => object(
+            "job_id:i kind host_id:s? target status started:i finished:i? log truncated:b total_bytes:i returned_bytes:i untrusted:b",
+            "job_id kind status log truncated total_bytes returned_bytes",
+        ),
         "server_diagnose" | "compose_list" | "container_logs" | "service_logs" => object(
-            &format!("{OUTPUT} docker_status"),
+            &format!("{OUTPUT} docker_status filter:s?"),
             "exit_code stdout stderr truncated",
         ),
         "service_preview" => object(
@@ -252,7 +256,7 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
         ),
         "network_probe" => {
             let mut v = object(
-                "host_id target_id untrusted:b probe ok:b family port:i record_type dns_ms:n dns_status total_ms:n error tcp_ms:n? connection_success_pct:n verified:b not_before not_after tls_ms:n http_status:i ttfb_ms:n min_ms:n max_ms:n avg_ms:n deviation_ms:n deviation_kind loss_pct:n destination_loss_pct:n? responding_hops:i intermediate_loss_may_be_rate_limited:b",
+                "host_id target_id untrusted:b probe ok:b family port:i record_type dns_ms:n dns_status total_ms:n error missing_command:s? tcp_ms:n? connection_success_pct:n verified:b not_before not_after tls_ms:n http_status:i ttfb_ms:n min_ms:n max_ms:n avg_ms:n deviation_ms:n deviation_kind loss_pct:n destination_loss_pct:n? responding_hops:i intermediate_loss_may_be_rate_limited:b",
                 "host_id target_id probe ok total_ms",
             );
             v["properties"]["records"] = array(json!({"type":"string"}));

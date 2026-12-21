@@ -251,7 +251,7 @@ async fn snapshot_transaction_filters_group_and_rechecks_lease_and_revocation() 
         assert_eq!(store::list(c,&actor,"personal")?["accounts"].as_array().unwrap().len(),1);
         assert!(store::detail(c,&actor,"personal","b",None).is_err());
         let cloud = |op: &str, args: Value| client::client_cloud(c, "fake", true, op, &args);
-        assert_eq!(client::client_cloud_auth(c, "fake")?, ("k".into(),true));
+        assert_eq!(client::client_cloud_auth(c, "fake")?, ("k".into(), true, false));
         let accounts=cloud("cloud_accounts_list",json!({}))?;
         assert_eq!(accounts["accounts"].as_array().unwrap().len(),1);
         assert_eq!(accounts["accounts"][0]["account_id"],"a");
@@ -261,7 +261,8 @@ async fn snapshot_transaction_filters_group_and_rechecks_lease_and_revocation() 
         c.execute("UPDATE ws_keys SET host_ids='[\"host1\"]'",[])?;
         assert!(client::client_cloud_auth(c, "fake")?.1);
         assert_eq!(cloud("cloud_accounts_list",json!({}))?,accounts);
-        assert!(cloud("cloud_accounts_list",json!({"account_id":"b"})).is_err());
+        assert_eq!(cloud("cloud_accounts_list",json!({"account_id":"b"})).unwrap_err().status_code(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(cloud("cloud_accounts_list",json!({"account_id":"nonexistent-acct"})).unwrap_err().status_code(), axum::http::StatusCode::NOT_FOUND);
         assert!(require(c,&actor,"personal","cloud.sync",None).is_err());
         c.execute("UPDATE ws_keys SET host_ids='[]'",[])?;
         let status = || cloud("cloud_sync_status",json!({"account_id":"a"}));

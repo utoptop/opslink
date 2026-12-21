@@ -279,6 +279,9 @@ pub(super) async fn services(
  }else if matches!(action,""|"create"){
  scope(c,a,w,&mut d)?;d.id=uid();d.action="create".into();
  if c.execute("INSERT OR IGNORE INTO ws_services(ws,id,name,permissions,group_ids) VALUES(?,?,?,?,?)",params![w,d.id,d.name,json!(d.permissions).to_string(),json!(d.group_ids).to_string()])?!=1{return Err(conflict())}
+ }else if matches!(action,"edit"|"update"){
+ scope(c,a,w,&mut d)?;d.action="edit".into();
+ if c.execute("UPDATE ws_services SET name=?,permissions=?,group_ids=? WHERE ws=? AND id=? AND disabled=0",params![d.name,json!(d.permissions).to_string(),json!(d.group_ids).to_string(),w,d.id])?!=1{return Err(denied())}
  }else{return Err(bad("Unknown service action"))}
  audit(c,a,w,&format!("service.{}",d.action),&d.id,"ok")?;Ok(json!({"id":d.id}))
  }).await
@@ -339,7 +342,7 @@ pub(super) async fn keys(
  if !(1..=365).contains(&days)||d.host_ids.len()>100{return Err(bad("Invalid TTL or scope"))}
  let (p,g)=c.query_row("SELECT permissions,group_ids FROM ws_services WHERE ws=? AND id=? AND disabled=0",params![w,d.service_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?.ok_or_else(denied)?;
  let cap=list(&p)?;let groups=list(&g)?;
- if !d.permissions.iter().all(|p|cap.contains(p))||!d.group_ids.iter().all(|g|groups.contains(g))||d.host_ids.is_empty()&&d.permissions.iter().any(|p|p=="plan.create")||!d.host_ids.is_empty()&&d.permissions.iter().any(|p|p.starts_with("cloud.")&&p!="cloud.read"){return Err(denied())}
+ if !d.permissions.iter().all(|p|cap.contains(p))||!d.group_ids.iter().all(|g|groups.contains(g))||d.host_ids.is_empty()&&d.permissions.iter().any(|p|p=="plan.create")||!d.host_ids.is_empty()&&d.permissions.iter().any(|p|p.starts_with("cloud.")&&!matches!(p.as_str(),"cloud.read"|"cloud.write")){return Err(denied())}
  for host in &d.host_ids{
  let group=c.query_row("SELECT group_id FROM ws_resources WHERE ws=? AND external_id=? AND kind='host'",params![w,host],|r|r.get::<_,String>(0)).optional()?.ok_or_else(denied)?;
  if !d.group_ids.contains(&group){return Err(denied())}

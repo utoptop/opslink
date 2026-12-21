@@ -218,7 +218,16 @@ export interface HostSnapshot {
   net_tx_bps: number | null;
   ports: ListeningPort[];
   docker_available: boolean;
-  docker_status?: 'unknown' | 'unsupported' | 'not_installed' | 'connection_failed' | 'empty' | 'available';
+  docker_status?:
+    | 'unknown'
+    | 'unsupported'
+    | 'not_installed'
+    | 'socket_missing'
+    | 'permission_denied'
+    | 'daemon_unreachable'
+    | 'connection_failed'
+    | 'empty'
+    | 'available';
   docker_error: string | null;
   containers: ContainerInfo[];
 }

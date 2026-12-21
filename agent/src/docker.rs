@@ -1,25 +1,108 @@
-//! Optional, bounded Docker Engine reads. Never forward raw Docker responses.
+//! Optional, bounded native Docker Engine reads over Unix socket (or DOCKER_HOST).
+//! Pure Rust HTTP client; no Docker CLI or Python dependency. Never forward raw Docker responses.
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    env,
     io::{self, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
     os::unix::net::UnixStream,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
-const SOCKET: &str = "/run/docker.sock";
+const DEFAULT_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
 const HEADER: &str = "===AEGIS_DOCKER===\n";
 type Counters = (u64, u64);
 static PREVIOUS: LazyLock<Mutex<HashMap<String, Counters>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn connect(socket: &str) -> io::Result<UnixStream> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    Unix(String),
+    Tcp(String),
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum DockerErr {
+    SocketMissing,
+    PermissionDenied,
+    DaemonUnreachable,
+}
+
+impl DockerErr {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::SocketMissing => "DOCKER_SOCKET_MISSING",
+            Self::PermissionDenied => "DOCKER_PERMISSION_DENIED",
+            Self::DaemonUnreachable => "DOCKER_DAEMON_UNREACHABLE",
+        }
+    }
+}
+
+pub(crate) fn parse_docker_host(raw: &str) -> Result<Endpoint, DockerErr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DockerErr::DaemonUnreachable);
+    }
+    if let Some(path) = trimmed.strip_prefix("unix://") {
+        if path.is_empty() {
+            return Err(DockerErr::SocketMissing);
+        }
+        return Ok(Endpoint::Unix(path.to_owned()));
+    }
+    if trimmed.starts_with('/') {
+        return Ok(Endpoint::Unix(trimmed.to_owned()));
+    }
+    if let Some(addr) = trimmed
+        .strip_prefix("tcp://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let addr = addr.trim_end_matches('/');
+        if addr.is_empty() || addr.contains('/') {
+            return Err(DockerErr::DaemonUnreachable);
+        }
+        return Ok(Endpoint::Tcp(addr.to_owned()));
+    }
+    Err(DockerErr::DaemonUnreachable)
+}
+
+fn resolve_endpoint() -> Result<Endpoint, DockerErr> {
+    if let Ok(raw) = env::var("DOCKER_HOST")
+        && !raw.trim().is_empty()
+    {
+        return parse_docker_host(&raw);
+    }
+    for candidate in DEFAULT_SOCKETS {
+        match std::fs::metadata(candidate) {
+            Ok(_) => return Ok(Endpoint::Unix((*candidate).to_owned())),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(DockerErr::PermissionDenied);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(DockerErr::DaemonUnreachable),
+        }
+    }
+    Err(DockerErr::SocketMissing)
+}
+
+fn classify_io(err: &io::Error) -> DockerErr {
+    match err.kind() {
+        io::ErrorKind::NotFound => DockerErr::SocketMissing,
+        io::ErrorKind::PermissionDenied => DockerErr::PermissionDenied,
+        _ => DockerErr::DaemonUnreachable,
+    }
+}
+
+fn connect_unix(socket: &str) -> Result<UnixStream, DockerErr> {
     use std::os::fd::{AsRawFd, FromRawFd};
+    if let Err(e) = std::fs::metadata(socket) {
+        return Err(classify_io(&e));
+    }
     // SAFETY: sockaddr_un contains only integer fields. Keep the final NUL.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if socket.len() >= addr.sun_path.len() {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(DockerErr::DaemonUnreachable);
     }
     addr.sun_family = libc::AF_UNIX as _;
     for (to, b) in addr.sun_path.iter_mut().zip(socket.bytes()) {
@@ -33,11 +116,11 @@ fn connect(socket: &str) -> io::Result<UnixStream> {
     // SAFETY: socket returns a fresh descriptor; transfer ownership exactly once.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        return Err(classify_io(&io::Error::last_os_error()));
     }
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
     // A full listen queue must not hang a sampling cycle.
-    stream.set_nonblocking(true)?;
+    stream.set_nonblocking(true).map_err(|e| classify_io(&e))?;
     // SAFETY: addr is initialized, live and covers exactly size bytes.
     if unsafe {
         libc::connect(
@@ -47,17 +130,30 @@ fn connect(socket: &str) -> io::Result<UnixStream> {
         )
     } != 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(classify_io(&io::Error::last_os_error()));
     }
-    stream.set_nonblocking(false)?;
+    stream.set_nonblocking(false).map_err(|e| classify_io(&e))?;
     Ok(stream)
 }
 
-fn decode(raw: &[u8]) -> Option<Value> {
-    let split = raw.windows(4).position(|s| s == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&raw[..split]).ok()?;
-    if split > 16384 || head.split_whitespace().nth(1)? != "200" {
-        return None;
+fn decode_http(raw: &[u8]) -> Result<Value, DockerErr> {
+    let split = raw
+        .windows(4)
+        .position(|s| s == b"\r\n\r\n")
+        .ok_or(DockerErr::DaemonUnreachable)?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|_| DockerErr::DaemonUnreachable)?;
+    if split > 16384 {
+        return Err(DockerErr::DaemonUnreachable);
+    }
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .ok_or(DockerErr::DaemonUnreachable)?;
+    if matches!(status, "401" | "403") {
+        return Err(DockerErr::PermissionDenied);
+    }
+    if status != "200" {
+        return Err(DockerErr::DaemonUnreachable);
     }
     let mut bytes = &raw[split + 4..];
     let mut body = Vec::new();
@@ -66,18 +162,27 @@ fn decode(raw: &[u8]) -> Option<Value> {
         .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
     {
         loop {
-            let n = bytes.windows(2).position(|s| s == b"\r\n")?;
+            let n = bytes
+                .windows(2)
+                .position(|s| s == b"\r\n")
+                .ok_or(DockerErr::DaemonUnreachable)?;
             let size = usize::from_str_radix(
-                std::str::from_utf8(&bytes[..n]).ok()?.split(';').next()?,
+                std::str::from_utf8(&bytes[..n])
+                    .map_err(|_| DockerErr::DaemonUnreachable)?
+                    .split(';')
+                    .next()
+                    .ok_or(DockerErr::DaemonUnreachable)?,
                 16,
             )
-            .ok()?;
+            .map_err(|_| DockerErr::DaemonUnreachable)?;
             bytes = &bytes[n + 2..];
             if size == 0 {
                 break;
             }
-            body.extend_from_slice(bytes.get(..size)?);
-            bytes = bytes[size..].strip_prefix(b"\r\n")?;
+            body.extend_from_slice(bytes.get(..size).ok_or(DockerErr::DaemonUnreachable)?);
+            bytes = bytes[size..]
+                .strip_prefix(b"\r\n")
+                .ok_or(DockerErr::DaemonUnreachable)?;
         }
         bytes = &body;
     } else if let Some(n) = head.lines().find_map(|l| {
@@ -85,44 +190,87 @@ fn decode(raw: &[u8]) -> Option<Value> {
             .strip_prefix("content-length:")
             .map(str::to_owned)
     }) {
-        if n.trim().parse::<usize>().ok()? != bytes.len() {
-            return None;
+        if n.trim()
+            .parse::<usize>()
+            .map_err(|_| DockerErr::DaemonUnreachable)?
+            != bytes.len()
+        {
+            return Err(DockerErr::DaemonUnreachable);
         }
     }
-    serde_json::from_slice(bytes).ok()
+    serde_json::from_slice(bytes).map_err(|_| DockerErr::DaemonUnreachable)
 }
 
-fn get(socket: &str, path: &str, end: Instant, cap: usize) -> Option<Value> {
-    use std::os::fd::AsRawFd;
-    let mut s = connect(socket).ok()?;
-    s.set_write_timeout(Some(end.checked_duration_since(Instant::now())?))
-        .ok()?;
-    write!(
-        s,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )
-    .ok()?;
+#[cfg(test)]
+fn decode(raw: &[u8]) -> Option<Value> {
+    decode_http(raw).ok()
+}
+
+fn read_fd_bounded<S: Read + std::os::fd::AsRawFd>(
+    stream: &mut S,
+    end: Instant,
+    cap: usize,
+) -> Result<Value, DockerErr> {
     let mut buf = [0; 8192];
     let mut raw = Vec::new();
     let mut fd = libc::pollfd {
-        fd: s.as_raw_fd(),
+        fd: stream.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     loop {
-        let millis = end.checked_duration_since(Instant::now())?.as_millis() as i32;
+        let millis = end
+            .checked_duration_since(Instant::now())
+            .ok_or(DockerErr::DaemonUnreachable)?
+            .as_millis() as i32;
         // SAFETY: fd refers to the live stream, array length is exactly one.
         if unsafe { libc::poll(&mut fd, 1, millis) } <= 0 {
-            return None;
+            return Err(DockerErr::DaemonUnreachable);
         }
-        let n = s.read(&mut buf).ok()?;
+        let n = stream.read(&mut buf).map_err(|e| classify_io(&e))?;
         if n == 0 {
-            return decode(&raw);
+            return decode_http(&raw);
         }
         if raw.len() + n > cap {
-            return None;
+            return Err(DockerErr::DaemonUnreachable);
         }
         raw.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn get(endpoint: &Endpoint, path: &str, end: Instant, cap: usize) -> Result<Value, DockerErr> {
+    let budget = end
+        .checked_duration_since(Instant::now())
+        .ok_or(DockerErr::DaemonUnreachable)?;
+    match endpoint {
+        Endpoint::Unix(socket) => {
+            let mut s = connect_unix(socket)?;
+            s.set_write_timeout(Some(budget))
+                .map_err(|e| classify_io(&e))?;
+            write!(
+                s,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .map_err(|e| classify_io(&e))?;
+            read_fd_bounded(&mut s, end, cap)
+        }
+        Endpoint::Tcp(addr) => {
+            let sock = addr
+                .to_socket_addrs()
+                .map_err(|_| DockerErr::DaemonUnreachable)?
+                .next()
+                .ok_or(DockerErr::DaemonUnreachable)?;
+            let mut s = TcpStream::connect_timeout(&sock, budget)
+                .map_err(|_| DockerErr::DaemonUnreachable)?;
+            s.set_write_timeout(Some(budget))
+                .map_err(|_| DockerErr::DaemonUnreachable)?;
+            write!(
+                s,
+                "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )
+            .map_err(|_| DockerErr::DaemonUnreachable)?;
+            read_fd_bounded(&mut s, end, cap)
+        }
     }
 }
 
@@ -233,30 +381,35 @@ fn ports(v: &Value) -> String {
         .join(", ")
 }
 
-fn report(socket: &str, end: Instant) -> Option<String> {
-    let list = get(socket, "/containers/json?all=1", end, 2 << 20)?;
-    let list = list.as_array()?;
+fn report(endpoint: &Endpoint, end: Instant) -> Result<String, DockerErr> {
+    let list = get(endpoint, "/containers/json?all=1", end, 2 << 20)?;
+    let list = list.as_array().ok_or(DockerErr::DaemonUnreachable)?;
     if list.len() > 1024 {
-        return None;
+        return Err(DockerErr::DaemonUnreachable);
     }
     let mut out = format!("{HEADER}DOCKER_OK\n");
     let mut ids = Vec::new();
     for c in list {
-        let id = c["Id"].as_str()?;
+        let id = c["Id"].as_str().ok_or(DockerErr::DaemonUnreachable)?;
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
+            return Err(DockerErr::DaemonUnreachable);
         }
-        let name = clean(c["Names"][0].as_str()?.trim_start_matches('/'));
-        let state = clean(c["State"].as_str()?);
-        let image = clean(c["Image"].as_str()?);
-        let status = clean(c["Status"].as_str()?);
-        let date = created(&c["Created"])?;
+        let name = clean(
+            c["Names"][0]
+                .as_str()
+                .ok_or(DockerErr::DaemonUnreachable)?
+                .trim_start_matches('/'),
+        );
+        let state = clean(c["State"].as_str().ok_or(DockerErr::DaemonUnreachable)?);
+        let image = clean(c["Image"].as_str().ok_or(DockerErr::DaemonUnreachable)?);
+        let status = clean(c["Status"].as_str().ok_or(DockerErr::DaemonUnreachable)?);
+        let date = created(&c["Created"]).ok_or(DockerErr::DaemonUnreachable)?;
         out.push_str(&format!(
             "{id}\t{name}\t{image}\t{state}\t{status}\t{}\t{date}\n",
             ports(&c["Ports"])
         ));
         if out.len() > 512 << 10 {
-            return None;
+            return Err(DockerErr::DaemonUnreachable);
         }
         if state == "running" {
             ids.push(id);
@@ -265,7 +418,7 @@ fn report(socket: &str, end: Instant) -> Option<String> {
     if !ids.is_empty() {
         out.push_str("===AEGIS_DOCKER_STATS===\n");
     }
-    let mut prev = PREVIOUS.lock().ok()?;
+    let mut prev = PREVIOUS.lock().map_err(|_| DockerErr::DaemonUnreachable)?;
     let mut next = HashMap::new();
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -280,7 +433,7 @@ fn report(socket: &str, end: Instant) -> Option<String> {
                     }
                     let path = format!("/containers/{id}/stats?stream=false&one-shot=true");
                     let deadline = end.min(Instant::now() + Duration::from_millis(750));
-                    if let Some(v) = get(socket, &path, deadline, 128 << 10) {
+                    if let Ok(v) = get(endpoint, &path, deadline, 128 << 10) {
                         rows.push((
                             id,
                             cpu(&v["cpu_stats"]),
@@ -303,15 +456,14 @@ fn report(socket: &str, end: Instant) -> Option<String> {
         }
     });
     *prev = next;
-    Some(out)
+    Ok(out)
 }
 
 pub fn sample() -> String {
-    if std::fs::metadata(SOCKET).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return format!("{HEADER}DOCKER_NONE\n");
+    match resolve_endpoint().and_then(|ep| report(&ep, Instant::now() + Duration::from_secs(3))) {
+        Ok(out) => out,
+        Err(err) => format!("{HEADER}{}\n", err.marker()),
     }
-    report(SOCKET, Instant::now() + Duration::from_secs(3))
-        .unwrap_or_else(|| format!("{HEADER}DOCKER_ERR\n"))
 }
 
 #[cfg(test)]
@@ -320,11 +472,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn bounded_http() {
+    fn bounded_http_and_error_classification() {
         assert_eq!(decode(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n1\r\n]\r\n0\r\n\r\n"),Some(json!([])));
-        assert!(decode(b"HTTP/1.1 403 Denied\r\n\r\n[]").is_none());
+        assert_eq!(decode_http(b"HTTP/1.1 403 Denied\r\n\r\n[]"), Err(DockerErr::PermissionDenied));
+        assert_eq!(decode_http(b"HTTP/1.1 500 Err\r\n\r\n[]"), Err(DockerErr::DaemonUnreachable));
         assert!(decode(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n[]").is_none());
         assert!(decode(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFF\r\n[]").is_none());
+
+        assert_eq!(
+            parse_docker_host("unix:///var/run/docker.sock"),
+            Ok(Endpoint::Unix("/var/run/docker.sock".into()))
+        );
+        assert_eq!(
+            parse_docker_host("/run/docker.sock"),
+            Ok(Endpoint::Unix("/run/docker.sock".into()))
+        );
+        assert_eq!(
+            parse_docker_host("tcp://127.0.0.1:2375"),
+            Ok(Endpoint::Tcp("127.0.0.1:2375".into()))
+        );
+        assert_eq!(
+            parse_docker_host("ssh://remote"),
+            Err(DockerErr::DaemonUnreachable)
+        );
+        assert_eq!(
+            report(
+                &Endpoint::Unix("/tmp/opslink-nonexistent-docker.sock".into()),
+                Instant::now() + Duration::from_secs(1),
+            ),
+            Err(DockerErr::SocketMissing)
+        );
     }
 
     #[test]
@@ -361,7 +538,7 @@ mod tests {
             }
             requests
         });
-        let result = report(&path, end);
+        let result = report(&Endpoint::Unix(path.clone()), end);
         std::fs::remove_file(path).unwrap();
         assert_eq!(
             server.join().unwrap(),

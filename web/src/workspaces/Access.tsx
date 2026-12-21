@@ -22,6 +22,7 @@ const delegatable = [
   'monitor.read',
   'events.read',
   'cloud.read',
+  'cloud.write',
   'cloud.sync',
   'cloud.propose',
   'plan.read',
@@ -33,7 +34,8 @@ function Permissions({ options, checked = [] }: { options: string[]; checked?: s
     'inventory.read': '查看资源',
     'inventory.manage': '管理资源',
     'monitor.read': '查看监控',
-    'cloud.read': '查看云账户、资源和同步状态',
+    'cloud.read': '云 API 只读与账号列表',
+    'cloud.write': '云 API 写入与控制',
     'cloud.sync': '代同步云资源',
     'cloud.propose': '提交云变更',
     'cloud.manage': '管理云账户',
@@ -453,11 +455,11 @@ export function Access({ keys }: { keys: boolean }) {
                     ]
                   }
                 />
-                {active.permissions.includes('cloud.read') && (
+                {(active.permissions.includes('cloud.read') || active.permissions.includes('cloud.write')) && (
                   <p>
                     {t(
-                      '服务账户和密钥均需授予 cloud.read。MCP 和 REST 只能查看双方共同授权组中的脱敏云账户、已同步资源和同步状态。固定主机 ID 不限制云资源范围。',
-                      'Grant cloud.read to both the service account and the key. MCP and REST can read masked accounts, synced resources and sync status only in groups allowed by both. Static host IDs do not limit cloud access.',
+                      '服务账户和密钥均需授予 cloud.read / cloud.write。权限变更立即生效，MCP 与 REST 动态暴露 cloud_accounts_list 和 cloud_api_call，固定主机 ID 不限制云访问。',
+                      'Grant cloud.read / cloud.write to both the service account and key. Changes take effect immediately across MCP and REST (cloud_accounts_list & cloud_api_call). Static host IDs do not restrict cloud access.',
                     )}
                   </p>
                 )}
@@ -475,8 +477,8 @@ export function Access({ keys }: { keys: boolean }) {
               </label>
               <p>
                 {t(
-                  '留空时动态跟随组内主机。plan.create 需要固定主机。cloud.read 支持两种范围，cloud.sync 和 cloud.propose 需留空。',
-                  'Leave blank to follow hosts in the groups. plan.create requires fixed hosts. cloud.read supports either mode. Leave blank for cloud.sync and cloud.propose.',
+                  '留空时动态跟随组内主机。plan.create 需要固定主机。cloud.read / cloud.write 支持两种范围，cloud.sync 和 cloud.propose 需留空。',
+                  'Leave blank to follow hosts in the groups. plan.create requires fixed hosts. cloud.read and cloud.write support either mode. Leave blank for cloud.sync and cloud.propose.',
                 )}
               </p>
               <label>

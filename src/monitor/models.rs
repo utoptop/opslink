@@ -102,6 +102,9 @@ pub enum DockerStatus {
     Unknown,
     Unsupported,
     NotInstalled,
+    SocketMissing,
+    PermissionDenied,
+    DaemonUnreachable,
     ConnectionFailed,
     Empty,
     Available,
@@ -112,6 +115,15 @@ impl DockerStatus {
     // may embed endpoint URLs, certificate paths or credentials.
     const CONNECTION_ERRORS: &'static [(&'static str, &'static str)] = &[
         ("DOCKER_ERR", "Docker 守护进程不可用或无权限"),
+        ("DOCKER_SOCKET_MISSING", "Docker 套接字未挂载或不存在"),
+        (
+            "DOCKER_PERMISSION_DENIED",
+            "Docker 套接字无访问权限，请检查属组或挂载权限",
+        ),
+        (
+            "DOCKER_DAEMON_UNREACHABLE",
+            "无法连接 Docker 守护进程，请检查服务是否运行",
+        ),
         ("DOCKER_ERR_DENIED", "Docker 访问被拒绝，请检查采集用户的套接字权限"),
         ("DOCKER_ERR_MISSING", "未找到 Docker 套接字或连接配置文件"),
         ("DOCKER_ERR_CONTEXT", "Docker 上下文不存在，请检查采集用户的配置"),
@@ -137,8 +149,32 @@ impl DockerStatus {
             (Some(true), _, Some(0)) => Self::Empty,
             (Some(true), _, Some(_)) => Self::Available,
             (Some(false), Some("未发现 Docker CLI"), _) => Self::NotInstalled,
+            (
+                Some(false),
+                Some("Docker 套接字未挂载或不存在" | "未找到 Docker 套接字或连接配置文件"),
+                _,
+            ) => Self::SocketMissing,
+            (
+                Some(false),
+                Some(
+                    "Docker 套接字无访问权限，请检查属组或挂载权限"
+                    | "Docker 访问被拒绝，请检查采集用户的套接字权限",
+                ),
+                _,
+            ) => Self::PermissionDenied,
+            (
+                Some(false),
+                Some(
+                    "无法连接 Docker 守护进程，请检查服务是否运行"
+                    | "无法连接 Docker 守护进程，请检查服务和连接地址"
+                    | "Docker 端点拒绝连接，请检查守护进程"
+                    | "Docker 连接或查询超时",
+                ),
+                _,
+            ) => Self::DaemonUnreachable,
             (Some(false), Some(reason), _)
-                if Self::CONNECTION_ERRORS.iter().any(|(_, msg)| *msg == reason) => {
+                if Self::CONNECTION_ERRORS.iter().any(|(_, msg)| *msg == reason) =>
+            {
                 Self::ConnectionFailed
             }
             (Some(false), Some("当前平台或 Docker CLI 不支持采集"), _) => {

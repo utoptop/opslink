@@ -24,7 +24,7 @@ const catalog: Record<string, string[]> = {
   projects: ['projects_list', 'releases_list'],
   terminal: ['terminal_list', 'terminal_tail', 'terminal_send'],
   network: ['network_probe'],
-  logs: ['container_logs', 'service_logs', 'task_logs'],
+  logs: ['container_logs', 'service_logs', 'task_logs', 'job_logs'],
   'cloud.read': ['cloud_accounts_list', 'cloud_api_call'],
   'cloud.write': ['cloud_api_call'],
   shell: ['server_exec'],

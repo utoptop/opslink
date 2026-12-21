@@ -140,7 +140,21 @@ async fn change(
         access::normalize_scopes(&mut scopes);hosts.sort();hosts.dedup();
         let mut a=k.access.clone();
         if let Some(value)=r.host_tags{a.host_tags=value;}
+        let tools_provided = r.tools.is_some();
         if let Some(value)=r.tools{a.tools=value;}
+        if !tools_provided && !a.tools.is_empty() {
+            let added_read = scopes.iter().any(|s| s == "cloud.read")
+                && !k.scopes.iter().any(|s| s == "cloud.read");
+            let added_write = scopes.iter().any(|s| s == "cloud.write")
+                && !k.scopes.iter().any(|s| s == "cloud.write");
+            if added_read {
+                a.tools.push("cloud_accounts_list".into());
+                a.tools.push("cloud_api_call".into());
+            }
+            if added_write {
+                a.tools.push("cloud_api_call".into());
+            }
+        }
         if let Some(value)=r.actions{a.actions=value;}
         if let Some(value)=r.priority{a.priority=value;}
         if let Some(value)=r.disabled{a.disabled=value;}

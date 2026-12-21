@@ -15,6 +15,15 @@ pub(super) fn normalize_scopes(scopes: &mut Vec<String>) {
     scopes.sort();
     scopes.dedup();
 }
+pub(super) fn normalize_tools(tools: &mut Vec<String>) {
+    for tool in tools.iter_mut() {
+        if matches!(tool.as_str(), "cloud_resources_list" | "cloud_sync_status") {
+            *tool = "cloud_api_call".into();
+        }
+    }
+    tools.sort();
+    tools.dedup();
+}
 pub(super) fn normal() -> u8 {
     1
 }
@@ -50,9 +59,11 @@ impl Access {
             // Existing v21 keys without an extension keep their original scope.
             return Ok(Self::default());
         };
+        let mut tools: Vec<String> = serde_json::from_str(&row.get::<_, String>(offset + 1)?)?;
+        normalize_tools(&mut tools);
         Ok(Self {
             host_tags: serde_json::from_str(&tags)?,
-            tools: serde_json::from_str(&row.get::<_, String>(offset + 1)?)?,
+            tools,
             actions: serde_json::from_str(&row.get::<_, String>(offset + 2)?)?,
             priority: row.get(offset + 3)?,
             disabled: row.get(offset + 4)?,
@@ -91,8 +102,7 @@ impl Access {
     pub fn validate(&mut self, hosts: &[String], scopes: &[String], direct: bool) -> AppResult<()> {
         self.host_tags.sort();
         self.host_tags.dedup();
-        self.tools.sort();
-        self.tools.dedup();
+        normalize_tools(&mut self.tools);
         for ops in self.actions.values_mut() {
             ops.sort();
             ops.dedup()
@@ -392,16 +402,16 @@ mod tests {
             }
         }
 
-        // 4. Write without request_id fails with 400
-        let missing_req = catalog::dispatch(
+        // 4. Write without request_id auto-generates an idempotent request_id and enters approval for high-risk deletes
+        let auto_del = catalog::dispatch(
             &st,
             &write_key,
             "cloud_api_call",
-            json!({"account_id":"cf-1","method":"DELETE","path":"/zones/z1/dns_records/r1"}),
+            json!({"account_id":"cf-1","method":"DELETE","path":"/zones/z1/dns_records/r0"}),
         )
-        .await
-        .unwrap_err();
-        assert_eq!(missing_req.status_code(), StatusCode::BAD_REQUEST);
+        .await?;
+        assert_eq!(auto_del["status"], "pending");
+        assert!(auto_del["request_id"].as_str().is_some_and(|s| s.starts_with("cloud-")));
 
         // 5. High-risk deletes default to OpsLink panel approval, support idempotency, request_status, and audit redaction
         let del_args = json!({
@@ -469,6 +479,184 @@ mod tests {
         assert!(details_json.contains("/zones/z1/dns_records/r1"));
         assert!(details_json.contains("[REDACTED]"));
         assert!(!details_json.contains("top-secret-password-value"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cloud_service_account_instant_activation_error_codes_and_logs() -> AppResult<()> {
+        let db = Database::open_in_memory()?;
+        let st = AppState::new(crate::config::Config::from_env(), db.clone());
+        st.vault
+            .setup(&db, zeroize::Zeroizing::new("local-fixture-pass".into()))
+            .await?;
+        let cf_aad = json!(["opslink-cloud-v1","personal","cf-1","default","cloudflare","",[],null]).to_string();
+        let cf_cipher = st
+            .vault
+            .encrypt(
+                cf_aad.as_bytes(),
+                &json!({"token":"cf-secret-token-abcdef"}).to_string(),
+            )
+            .await?;
+        let big_log = format!("ok line\npassword=super-secret-value\n{}", "L".repeat(40_000));
+        db.with_conn(move |c| {
+            c.execute_batch(r#"
+                INSERT INTO users(username,role,password) VALUES('owner','admin','');
+                INSERT OR IGNORE INTO ws_members(ws,username,role,group_ids) VALUES('personal','owner','owner','[]');
+                INSERT INTO hosts(id,name,hostname,port,username,auth_type,created_at,updated_at)
+                VALUES('h-allowed','Allowed','127.0.0.1',22,'root','password','',''),
+                      ('h-other','Other','127.0.0.2',22,'root','password','','');
+                INSERT INTO client_keys(id,owner,name,digest,hint,scopes,expires,direct)
+                VALUES('k-logs','owner','Logs Key','d-logs','olk_l','["monitor","logs","cloud.read"]',unixepoch()+3600,0);
+                INSERT INTO client_targets VALUES('k-logs','h-allowed');
+                INSERT INTO client_access(key_id,tools) VALUES('k-logs','["hosts_list","host_metrics","cloud_resources_list","container_logs","job_logs"]');
+                INSERT INTO ws_services(ws,id,name,permissions,group_ids)
+                VALUES('personal','svc-1','Svc','["cloud.read","cloud.write"]','["default"]');
+                INSERT INTO ws_keys(id,ws,service_id,name,hint,digest,expires,permissions,group_ids,host_ids)
+                VALUES('wk-1','personal','svc-1','Static Cloud Key','ows_1','digest-wk1',unixepoch()+3600,'["cloud.read"]','["default"]','["h-allowed"]');
+            "#)?;
+            c.execute(
+                "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,encrypted,enabled,status) VALUES('personal','cf-1','default','CF','cloudflare','',?,1,'synced')",
+                [&cf_cipher],
+            )?;
+            c.execute(
+                "INSERT INTO jobs(id,kind,target,actor,finished,status,report) VALUES(101,'compose.up','h-allowed · web','owner',unixepoch(),'success',?)",
+                [&big_log],
+            )?;
+            c.execute(
+                "INSERT INTO jobs(id,kind,target,actor,finished,status,report) VALUES(102,'compose.up','h-other · web','owner',unixepoch(),'success','other secret')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+
+        // 1. Legacy cloud_resources_list in client_access.tools auto-migrates to cloud_api_call
+        let logs_key = db.with_conn(|c| active(c, "k-logs")).await?;
+        assert!(catalog::allowed(&logs_key, "cloud_api_call"));
+        assert!(catalog::allowed(&logs_key, "job_logs"));
+        assert!(catalog::allowed(&logs_key, "container_logs"));
+
+        // 2. Unknown host_id / unknown tool / unknown cloud account_id -> 404 NOT_FOUND;
+        //    unauthorized existing host_id / job_id -> 403 CLIENT_SCOPE
+        assert_eq!(
+            catalog::dispatch(&st, &logs_key, "nonexistent_tool", json!({}))
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            catalog::dispatch(&st, &logs_key, "host_metrics", json!({"host_id": "no-such-host"}))
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            catalog::dispatch(&st, &logs_key, "host_metrics", json!({"host_id": "h-other"}))
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            catalog::dispatch(
+                &st,
+                &logs_key,
+                "cloud_api_call",
+                json!({"account_id": "no-such-acct", "method": "GET", "path": "/zones"})
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 3. job_logs: 404 unknown job, 403 other host's job, 200 redacted & truncated <= 32 KiB
+        assert_eq!(
+            catalog::dispatch(&st, &logs_key, "job_logs", json!({"job_id": 999}))
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            catalog::dispatch(&st, &logs_key, "job_logs", json!({"job_id": 102}))
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::FORBIDDEN
+        );
+        let jlog = catalog::dispatch(&st, &logs_key, "job_logs", json!({"job_id": 101})).await?;
+        assert_eq!(jlog["truncated"], true);
+        assert!(jlog["returned_bytes"].as_u64().unwrap() <= 32_768);
+        assert!(!jlog["log"].as_str().unwrap().contains("super-secret-value"));
+        assert!(jlog["log"].as_str().unwrap().contains("[REDACTED]"));
+
+        // 4. container_logs validates tail/since/filter safely
+        catalog::validate(
+            &logs_key,
+            "container_logs",
+            &json!({"host_id":"h-allowed","container_id":"abcd1234","tail":100,"since":"10m","filter":"err"}),
+        )?;
+        assert!(
+            catalog::validate(
+                &logs_key,
+                "container_logs",
+                &json!({"host_id":"h-allowed","container_id":"abcd1234","since":"10m;rm -rf /"}),
+            )
+            .is_err()
+        );
+
+        // 5. Workspace service key (`ows_`) with static host_ids: editing cloud.write takes effect immediately
+        let (wk_id, r0, w0) = db
+            .with_conn(|c| crate::api::workspaces::client_cloud_auth(c, "digest-wk1"))
+            .await?;
+        assert_eq!((wk_id.as_str(), r0, w0), ("wk-1", true, false));
+        db.with_conn(|c| {
+            c.execute(
+                "UPDATE ws_keys SET permissions='[\"cloud.read\",\"cloud.write\"]' WHERE id='wk-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+        let (_, r1, w1) = db
+            .with_conn(|c| crate::api::workspaces::client_cloud_auth(c, "digest-wk1"))
+            .await?;
+        assert_eq!((r1, w1), (true, true));
+        let ws_key = Key {
+            id: "workspace:wk-1".into(),
+            workspace_proof: Some("digest-wk1".into()),
+            scopes: vec!["cloud.read".into(), "cloud.write".into()],
+            ..Key::default()
+        };
+        let ws_accounts = catalog::dispatch(&st, &ws_key, "cloud_accounts_list", json!({})).await?;
+        assert_eq!(ws_accounts["accounts"][0]["allowed_levels"], json!(["read", "write"]));
+
+        // 6. probe.py returns explicit dependency_missing when command is absent
+        let py = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap_or("python3");
+        let probe_out = std::process::Command::new(py)
+            .env("PATH", "/nonexistent")
+            .args([
+                "-c",
+                include_str!("probe.py"),
+                "traceroute",
+                "1.1.1.1",
+                "443",
+                "4",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(probe_out.status.success());
+        let parsed_probe: Value = serde_json::from_slice(&probe_out.stdout)?;
+        assert_eq!(parsed_probe["ok"], false);
+        assert_eq!(parsed_probe["error"], "dependency_missing");
+        assert!(parsed_probe["missing_command"].as_str().unwrap().starts_with("traceroute"));
         Ok(())
     }
 }

@@ -100,7 +100,10 @@ pub(super) async fn start(
         .get_host(id.clone())
         .await?
         .ok_or_else(|| AppError::NotFound("Unknown host".into()))?;
-    if req["stamp"] != h.updated_at || req["confirm"] != h.name || !req["docker"].is_boolean() {
+    if req["stamp"] != h.updated_at
+        || req["confirm"] != h.name
+        || !(req["docker"].is_boolean() || req["docker"].is_null())
+    {
         return Err(AppError::Conflict("请刷新并核对主机和部署选项".into()));
     }
     let (registration, digest) = agent::new_key();
@@ -111,13 +114,13 @@ pub(super) async fn start(
         let expires:i64=c.query_row("SELECT expires FROM agent_installs WHERE job=?",[job], |row|row.get(0))?;
         Ok((job,expires))
     }).await?;
-    let docker=req["docker"]==true;
+    let docker = req["docker"].as_bool().unwrap_or(true);
     let render=|template:&str,extra:&str| template.replace("__VERSION__",env!("CARGO_PKG_VERSION"))
         .replace("__ID__",&job.to_string()).replace("__REG__",&registration)
         .replace("__URL__",&url).replace("__DOCKER__",if docker {extra} else {""});
     let run=render(include_str!("../../agent/docker-run.txt"),
-        r#"--group-add "$(stat -c %g /var/run/docker.sock)" --mount type=bind,src=/var/run/docker.sock,dst=/run/docker.sock,readonly "#);
+        r#"--group-add "$(stat -c %g /var/run/docker.sock)" --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock,readonly "#);
     let compose=render(include_str!("../../agent/docker-compose.yml"),
-        "      - type: bind\n        source: /var/run/docker.sock\n        target: /run/docker.sock\n        read_only: true\n        bind:\n          create_host_path: false\n    group_add: [\"\x24{OPSLINK_DOCKER_GID:?Set Docker socket group ID}\"]");
+        "      - type: bind\n        source: /var/run/docker.sock\n        target: /var/run/docker.sock\n        read_only: true\n        bind:\n          create_host_path: false\n    group_add: [\"\x24{OPSLINK_DOCKER_GID:?Set Docker socket group ID}\"]");
     Ok(Json(json!({"run":run,"compose":compose,"job":job,"status":"running","expires":expires})))
 }

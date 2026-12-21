@@ -36,12 +36,16 @@ fn resolve_actor(c: &Connection, principal: &str, service: bool) -> AppResult<(A
     }
 }
 
-pub(in crate::api) fn client_cloud_auth(c: &Connection, digest: &str) -> AppResult<(String, bool)> {
+pub(in crate::api) fn client_cloud_auth(
+    c: &Connection,
+    digest: &str,
+) -> AppResult<(String, bool, bool)> {
     let (actor, ws) = service_actor(c, digest)?;
     let rights = access(c, &actor, &ws)?;
     Ok((
         actor.name["machine:".len()..].into(),
         rights.permits("cloud.read"),
+        rights.permits("cloud.write"),
     ))
 }
 
@@ -118,7 +122,19 @@ fn read(
     if let Some(id) = args.get("account_id") {
         accounts.retain(|a| id == &a.id);
         if accounts.is_empty() {
-            return Err(denied());
+            let exists = id.as_str().is_some_and(|raw| {
+                c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws=? AND id=?)",
+                    params![ws, raw],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            });
+            return Err(if exists {
+                denied()
+            } else {
+                AppError::NotFound("Unknown cloud account_id".into())
+            });
         }
     }
     if let Some(provider) = args.get("provider") {
@@ -822,11 +838,24 @@ fn load_authorized_account(
     account_id: &str,
 ) -> AppResult<(Actor, Account, String, Option<String>)> {
     let (actor, ws) = resolve_actor(c, principal, service)?;
-    let accounts = store::authorized(c, &actor, &ws)?;
-    let account = accounts
-        .into_iter()
-        .find(|a| a.id == account_id)
-        .ok_or_else(denied)?;
+    let rights = access(c, &actor, &ws)?;
+    if !rights.permits("cloud.read") && !rights.permits("cloud.write") {
+        return Err(denied());
+    }
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws=? AND id=?)",
+        params![ws, account_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::NotFound(format!(
+            "Unknown cloud account_id: {account_id}"
+        )));
+    }
+    let account = store::load(c, &ws, account_id)?;
+    if !rights.group(&account.group_id) {
+        return Err(denied());
+    }
     if account.live().is_err() {
         return Err(AppError::Structured {
             status: axum::http::StatusCode::FORBIDDEN,
@@ -888,13 +917,18 @@ pub(in crate::api) async fn execute_cloud_call(
         .await?;
 
     let plain = if service {
-        let cipher = delegated.ok_or(AppError::VaultLocked)?;
-        account
-            .service(st)
-            .await?
-            .decrypt(account.aad().as_bytes(), &cipher)
-            .await
-            .map_err(|_| AppError::VaultLocked)?
+        if let Some(cipher) = delegated {
+            account
+                .service(st)
+                .await?
+                .decrypt(account.aad().as_bytes(), &cipher)
+                .await
+                .map_err(|_| AppError::VaultLocked)?
+        } else if st.vault.is_unlocked().await {
+            st.vault.decrypt(account.aad().as_bytes(), &encrypted).await?
+        } else {
+            return Err(AppError::VaultLocked);
+        }
     } else if st.vault.is_unlocked().await {
         st.vault.decrypt(account.aad().as_bytes(), &encrypted).await?
     } else if !plan.is_write

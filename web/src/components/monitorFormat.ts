@@ -64,6 +64,12 @@ export function dockerState(status: string | undefined, zh: boolean) {
       return zh ? '状态未知' : 'Unknown';
     case 'not_installed':
       return zh ? '未安装' : 'No CLI';
+    case 'socket_missing':
+      return zh ? '套接字缺失' : 'Socket missing';
+    case 'permission_denied':
+      return zh ? '无套接字权限' : 'Permission denied';
+    case 'daemon_unreachable':
+      return zh ? '守护进程不可达' : 'Daemon unreachable';
     case 'unsupported':
       return zh ? '不支持' : 'Unsupported';
     case 'connection_failed':
