@@ -1,0 +1,341 @@
+.du-card {
+  container: usage / inline-size;
+  --du-inset: clamp(14px, 2.2vw, 26px);
+  padding: var(--du-inset);
+  background:
+    linear-gradient(145deg, color-mix(in srgb, var(--bg-elevated) 27%, transparent), transparent 58%),
+    var(--mon-surface);
+  font-variant-numeric: tabular-nums;
+}
+.du-head,
+.du-title p,
+.du-readout,
+.du-readout > span {
+  display: flex;
+  align-items: center;
+}
+.du-head {
+  justify-content: space-between;
+  gap: 14px 18px;
+  flex-wrap: wrap;
+}
+.du-title h3 {
+  font-size: clamp(18px, 2.2cqw, 24px);
+  font-weight: 670;
+  letter-spacing: -0.035em;
+  line-height: 1.3;
+}
+.du-title p {
+  gap: 8px;
+  color: var(--text-muted);
+  margin-top: 5px;
+  font-size: 13px;
+}
+.du-title i {
+  border-radius: 50%;
+  width: 3px;
+  height: 3px;
+  background: currentColor;
+  opacity: 0.6;
+}
+.du-actions {
+  justify-content: flex-end;
+}
+.du-actions .mon-select,
+.du-actions .du-filter {
+  background: var(--bg-input);
+}
+.du-actions .du-filter {
+  width: clamp(155px, 19cqw, 230px);
+}
+.du-readout {
+  font-size: 12px;
+  gap: 8px 20px;
+  margin-top: 18px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+.du-readout > span {
+  gap: 8px;
+}
+.du-readout b {
+  font-size: 14px;
+  color: var(--text-primary);
+  font-weight: 590;
+}
+.du-readout time {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+.du-readout button {
+  color: var(--accent);
+  max-width: 100%;
+  min-height: 26px;
+  padding: 2px 8px;
+}
+.du-readout button span {
+  color: inherit;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.du-body {
+  --plot-height: clamp(230px, 25cqw, 340px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 24px;
+}
+.du-body.has-rank {
+  grid-template-columns: minmax(225px, 26%) minmax(0, 1fr);
+  gap: 18px;
+}
+.du-body .container-list {
+  padding-right: 10px;
+  border-right: 1px solid var(--mon-line);
+  max-height: calc(var(--plot-height) + 36px);
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.du-body .container-list button {
+  grid-template-columns: 8px minmax(0, 1fr) max-content;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.du-body .container-list button span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.du-body .container-list button i {
+  height: 14px;
+  width: 5px;
+  border-radius: 3px;
+}
+.du-body .container-list button b {
+  font: inherit;
+  font-weight: 590;
+}
+.du-body .container-trend {
+  min-width: 0;
+}
+.du-frame {
+  border-radius: 8px;
+  padding: 8px 3px 32px 78px;
+  outline: none;
+}
+.du-plot {
+  position: relative;
+  height: var(--plot-height);
+  width: 100%;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+.du-grid {
+  position: absolute;
+  width: 100%;
+  height: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+.du-grid:first-child {
+  background: var(--border-strong);
+}
+.du-grid span {
+  position: absolute;
+  right: calc(100% + 12px);
+  white-space: nowrap;
+  transform: translateY(-50%);
+}
+.du-plot > svg {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.du-time.chart-legend {
+  height: 17px;
+  max-height: none;
+  overflow: visible;
+  position: absolute;
+  width: 100%;
+  top: calc(100% + 11px);
+  color: inherit;
+  font-size: inherit;
+  pointer-events: none;
+}
+.du-time span {
+  position: absolute;
+  top: 0;
+  white-space: nowrap;
+}
+.container-hint {
+  z-index: 95;
+  position: fixed;
+  pointer-events: none;
+  transform-origin: top left;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
+  backdrop-filter: blur(15px);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  box-shadow:
+    0 18px 46px #0004,
+    0 3px 9px #0001;
+  padding: 0 16px;
+  border-radius: 15px;
+}
+.container-hint.pinned {
+  border-color: var(--accent-ring);
+}
+.container-hint header,
+.container-hint li,
+.container-hint footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.45;
+}
+.container-hint header,
+.container-hint footer {
+  padding: 11px 0;
+  font-size: 14px;
+}
+.container-hint header {
+  border-bottom: 1px solid var(--border-subtle);
+  font-weight: 620;
+}
+.container-hint header b {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.container-hint header small {
+  color: var(--accent);
+}
+.container-hint footer {
+  border-top: 1px solid var(--border-subtle);
+  font-weight: 560;
+}
+.container-hint footer strong {
+  font-size: 15px;
+}
+.container-hint ul {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  column-gap: 24px;
+  padding: 7px 0;
+}
+.container-hint li {
+  min-height: 27px;
+}
+.container-hint i {
+  flex: none;
+  width: 6px;
+  height: 15px;
+  border-radius: 3px;
+}
+.container-hint span {
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+.container-hint strong {
+  white-space: nowrap;
+  margin-left: auto;
+  font-weight: 610;
+}
+.container-hint.dense {
+  font-size: 11px;
+}
+.container-hint.dense li {
+  min-height: 17px;
+  line-height: 1.25;
+}
+.container-hint.dense i {
+  height: 11px;
+}
+@container usage (max-width:815px) {
+  .du-actions {
+    justify-content: start;
+    flex-wrap: wrap;
+  }
+  .du-body.has-rank {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .du-body.has-rank .container-list {
+    border-right: 0;
+    max-height: 180px;
+  }
+  .du-body.has-rank .container-trend {
+    grid-row: 1;
+  }
+  .du-head {
+    gap: 12px;
+    align-items: flex-start;
+  }
+  .du-actions .du-filter {
+    flex: 1;
+  }
+}
+@container usage (max-width:560px) {
+  .du-title p {
+    font-size: 12px;
+  }
+  .du-readout {
+    margin-top: 14px;
+    gap: 6px 14px;
+  }
+  .du-readout time {
+    width: 100%;
+    margin-left: 0;
+  }
+  .du-actions {
+    width: 100%;
+    gap: 6px;
+  }
+  .du-actions .mon-select {
+    flex: 1;
+    max-width: 100%;
+    min-width: 68px;
+  }
+  .du-actions .du-filter {
+    flex-basis: 100%;
+  }
+  .du-actions .mon-btn {
+    gap: 4px;
+    padding-inline: 8px;
+  }
+  .du-actions .mon-choices button {
+    min-width: 30px;
+    padding-inline: 6px;
+  }
+  .du-body {
+    --plot-height: 205px;
+    margin-top: 18px;
+  }
+  .du-frame {
+    padding-left: 60px;
+    padding-bottom: 27px;
+  }
+  .du-plot {
+    font-size: 10.5px;
+  }
+  .du-grid span {
+    right: calc(100% + 6px);
+  }
+  .du-readout b {
+    font-size: 13px;
+  }
+}
+@container usage (max-width:290px) {
+  .du-actions .mon-select {
+    flex-basis: 100%;
+  }
+  .du-actions .du-rank {
+    margin-left: auto;
+  }
+}

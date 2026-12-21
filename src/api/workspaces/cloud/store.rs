@@ -1,0 +1,340 @@
+use super::*;
+use providers::Inventory;
+
+const COLUMNS:&str="SELECT a.ws,a.id,a.group_id,a.name,a.provider,a.region,a.extra,a.enabled,a.version,a.expires,a.last_sync,a.next_sync,
+ CASE WHEN NOT a.enabled THEN 'disabled' WHEN a.expires<=unixepoch() THEN 'expired'
+ WHEN a.lease_until>unixepoch() THEN 'syncing' WHEN a.lease IS NOT NULL THEN 'interrupted' ELSE a.status END,
+ a.delegated IS NOT NULL,
+ (SELECT count(*) FROM ws_cloud_items i JOIN ws_resources r ON i.ws=r.ws AND i.resource=r.id WHERE i.ws=a.ws AND i.account=a.id AND r.state!='missing'), a.summary,a.service_id,a.interval_secs,a.scheduled_at
+ FROM ws_cloud_accounts a";
+fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    let parse = |i| {
+        rusqlite::Error::InvalidColumnType(
+            i,
+            "invalid account JSON".into(),
+            rusqlite::types::Type::Text,
+        )
+    };
+    Ok(Account {
+        ws: r.get(0)?,
+        id: r.get(1)?,
+        group_id: r.get(2)?,
+        name: r.get(3)?,
+        provider: r.get(4)?,
+        region: r.get(5)?,
+        extra: serde_json::from_str(&r.get::<_, String>(6)?).map_err(|_| parse(6))?,
+        enabled: r.get(7)?,
+        version: r.get(8)?,
+        expires: r.get(9)?,
+        last_sync: r.get(10)?,
+        next_sync: r.get(11)?,
+        status: r.get(12)?,
+        delegated: r.get(13)?,
+        count: r.get(14)?,
+        service_id: r.get(16)?,
+        interval_secs: r.get(17)?,
+        scheduled_at: r.get(18)?,
+        summary: serde_json::from_str(&r.get::<_, String>(15)?).map_err(|_| parse(15))?,
+    })
+}
+pub(super) fn load(c: &Connection, ws: &str, id: &str) -> AppResult<Account> {
+    c.query_row(
+        &format!("{COLUMNS} WHERE a.ws=? AND a.id=?"),
+        params![ws, id],
+        row,
+    )
+    .optional()?
+    .ok_or_else(denied)
+}
+pub(super) fn list(c: &Connection, actor: &Actor, ws: &str) -> AppResult<Value> {
+    require(c, actor, ws, "cloud.read", None)?;
+    let access = super::super::access(c, actor, ws)?;
+    let mut accounts = Vec::new();
+    let mut stmt = c.prepare(&format!("{COLUMNS} WHERE a.ws=? ORDER BY a.name,a.id"))?;
+    for item in stmt.query_map([ws], row)? {
+        let account = item?;
+        if access.group(&account.group_id) {
+            accounts.push(account)
+        }
+    }
+    Ok(json!({"accounts":accounts,"providers":providers()}))
+}
+pub(super) fn detail(
+    c: &Connection,
+    actor: &Actor,
+    ws: &str,
+    id: &str,
+    cursor: Option<String>,
+) -> AppResult<Value> {
+    require(c, actor, ws, "cloud.read", None)?;
+    let a = load(c, ws, id)?;
+    require(c, actor, ws, "cloud.read", Some(&a.group_id))?;
+    let mut after = "";
+    if let Some(token) = &cursor {
+        let (v, rid) = token.split_once(':').ok_or_else(bad)?;
+        if v!=a.version.to_string()||!c.query_row("SELECT EXISTS(SELECT 1 FROM ws_cloud_items WHERE ws=? AND account=? AND resource=?)",params![ws,id,rid],|r|r.get::<_,bool>(0))?{return Err(conflict())}
+        after = rid;
+    }
+    let mut stmt=c.prepare("SELECT r.id,r.kind,r.name,r.external_id,r.state,i.details FROM ws_cloud_items i JOIN ws_resources r ON r.ws=i.ws AND r.id=i.resource
+        WHERE i.ws=? AND i.account=? AND r.group_id=? AND i.resource>? ORDER BY i.resource LIMIT 101")?;
+    let mut rows = stmt.query(params![ws, id, a.group_id, after])?;
+    let mut items = Vec::new();
+    let mut last = String::new();
+    let mut next = None;
+    while let Some(r) = rows.next()? {
+        if items.len() == 100 {
+            next = Some(format!("{}:{last}", a.version));
+            break;
+        }
+        last = r.get(0)?;
+        let details: Value = serde_json::from_str(&r.get::<_, String>(5)?)?;
+        items.push(
+            json!({"id":last,"kind":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,
+            "external_id":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"details":details}),
+        );
+    }
+    Ok(json!({"account":a,"items":items,"next_cursor":next}))
+}
+pub(super) fn manage(c: &Connection, actor: &Actor, a: &Account) -> AppResult<()> {
+    require(c, actor, &a.ws, "cloud.manage", Some(&a.group_id))?;
+    if actor.session.is_none()
+        || !matches!(
+            super::super::access(c, actor, &a.ws)?.role.as_str(),
+            "owner" | "admin"
+        )
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+pub(super) fn create(
+    c: &Connection,
+    actor: &Actor,
+    a: &Account,
+    encrypted: String,
+) -> AppResult<Value> {
+    let tx = c.unchecked_transaction()?;
+    manage(&tx, actor, a)?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ws_groups WHERE ws=? AND id=?)",
+        params![a.ws, a.group_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(denied());
+    }
+    if tx.query_row(
+        "SELECT count(*) FROM ws_cloud_accounts WHERE ws=?",
+        [&a.ws],
+        |r| r.get::<_, i64>(0),
+    )? >= 128
+    {
+        return Err(busy());
+    }
+    if tx.execute("INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,extra,expires,encrypted) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+        params![a.ws,a.id,a.group_id,a.name,a.provider,a.region,json!(a.extra).to_string(),a.expires,encrypted])?!=1{return Err(conflict())}
+    audit(&tx, actor, &a.ws, "cloud.create", &a.id, "success")?;
+    tx.commit()?;
+    Ok(json!({"account":a}))
+}
+pub(super) fn modify(
+    c: &Connection,
+    actor: &Actor,
+    a: &Account,
+    change: Change,
+    sealed: Option<String>,
+) -> AppResult<Value> {
+    let tx = c.unchecked_transaction()?;
+    manage(&tx, actor, a)?;
+    if tx.execute("UPDATE ws_cloud_accounts SET version=version+1,lease=NULL,lease_until=NULL WHERE ws=? AND id=? AND version=?",params![a.ws,a.id,a.version])?!=1{return Err(conflict())}
+    let key = params![a.ws, a.id];
+    let result = match change.action.as_str() {
+        "remove" => {
+            tx.execute("DELETE FROM ws_resources WHERE ws=?1 AND id IN (SELECT resource FROM ws_cloud_items WHERE ws=?1 AND account=?2)",key)?;
+            tx.execute("DELETE FROM ws_cloud_accounts WHERE ws=? AND id=?", key)?;
+            json!({"removed":true})
+        }
+        action => {
+            match action {
+                "rename" => {
+                    if tx.execute(
+                        "UPDATE OR IGNORE ws_cloud_accounts SET name=? WHERE ws=? AND id=?",
+                        params![change.name, a.ws, a.id],
+                    )? != 1
+                    {
+                        return Err(conflict());
+                    }
+                }
+                "rotate" => {
+                    tx.execute("UPDATE ws_cloud_accounts SET encrypted=?,expires=?,delegated=NULL,service_id=NULL,scheduled_at=NULL,interval_secs=0,status='unverified',summary='{}' WHERE ws=? AND id=?",params![sealed,change.expires,a.ws,a.id])?;
+                }
+                "disable" => {
+                    tx.execute(
+                        "UPDATE ws_cloud_accounts SET enabled=0,delegated=NULL,service_id=NULL,scheduled_at=NULL,interval_secs=0 WHERE ws=? AND id=?",
+                        key,
+                    )?;
+                }
+                "enable" => {
+                    tx.execute(
+                        "UPDATE ws_cloud_accounts SET enabled=1 WHERE ws=? AND id=?",
+                        key,
+                    )?;
+                }
+                "grant" | "revoke" => {
+                    if action == "grant" {
+                        a.live()?
+                    }
+                    if let Some(s) = change.service_id.as_deref() {
+                        service(&tx, a, s)?
+                    }
+                    tx.execute(
+                        "UPDATE ws_cloud_accounts SET delegated=?1,service_id=?2,interval_secs=coalesce(?3,0),scheduled_at=unixepoch()+?3 WHERE ws=?4 AND id=?5",
+                        params![sealed,change.service_id,change.interval_secs,a.ws,a.id],
+                    )?;
+                }
+                _ => return Err(bad()),
+            }
+            json!({"account":load(&tx,&a.ws,&a.id)?})
+        }
+    };
+    audit(
+        &tx,
+        actor,
+        &a.ws,
+        &format!("cloud.{}", change.action),
+        &a.id,
+        "success",
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn service(c: &Connection, a: &Account, s: &str) -> AppResult<()> {
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM ws_services WHERE ws=?1 AND id=?2 AND disabled=0 AND 'cloud.sync' IN(SELECT value FROM json_each(permissions)) AND ?3 IN(SELECT value FROM json_each(group_ids)))",params![a.ws,s,a.group_id],|r|r.get::<_,bool>(0))?{return Err(denied())}
+    Ok(())
+}
+pub(super) fn can_sync(c: &Connection, actor: &Actor, a: &Account) -> AppResult<()> {
+    a.live()?;
+    if actor.session.is_some() {
+        manage(c, actor, a)
+    } else {
+        if let Some(s) = actor.name.strip_prefix("cloud-service:") {
+            if actor.proof.is_some()
+                || a.service_id.as_deref() != Some(s)
+                || !a.delegated
+                || a.interval_secs < 300
+            {
+                return Err(denied());
+            }
+            return service(c, a, s);
+        }
+        require(c, actor, &a.ws, "cloud.sync", Some(&a.group_id))?;
+        if let Some(s) = a.service_id.as_deref() {
+            let key = actor.name.strip_prefix("machine:").ok_or_else(denied)?;
+            if !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM ws_keys WHERE ws=? AND id=? AND service_id=?)",
+                params![a.ws, key, s],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(denied());
+            }
+        }
+        if !a.delegated {
+            return Err(AppError::VaultLocked);
+        }
+        Ok(())
+    }
+}
+pub(super) fn begin(c: &Connection, actor: &Actor, a: &Account, lease: &str) -> AppResult<()> {
+    let tx = c.unchecked_transaction()?;
+    can_sync(&tx, actor, a)?;
+    if tx.execute("UPDATE ws_cloud_accounts SET lease=?1,lease_until=unixepoch()+90,next_sync=unixepoch()+30,scheduled_at=iif(interval_secs>0,unixepoch()+interval_secs,NULL)
+        WHERE ws=?2 AND id=?3 AND version=?4 AND enabled=1 AND coalesce(lease_until,0)<=unixepoch() AND next_sync<=unixepoch()
+        AND (SELECT count(*) FROM ws_cloud_accounts WHERE ws=?2 AND lease_until>unixepoch())<2",params![lease,a.ws,a.id,a.version])?!=1{return Err(busy())}
+    audit(&tx, actor, &a.ws, "cloud.sync", &a.id, "running")?;
+    tx.commit()?;
+    Ok(())
+}
+pub(super) fn check(c: &Connection, actor: &Actor, a: &Account, lease: &str) -> AppResult<()> {
+    can_sync(c, actor, a)?;
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws=? AND id=? AND version=? AND lease=? AND lease_until>unixepoch() AND enabled=1 AND (? OR delegated IS NOT NULL))",params![a.ws,a.id,a.version,lease,actor.session.is_some()],|r|r.get::<_,bool>(0))?{return Err(conflict())}
+    Ok(())
+}
+pub(super) fn finish(
+    c: &Connection,
+    actor: &Actor,
+    a: &Account,
+    lease: &str,
+    result: AppResult<Inventory>,
+) -> AppResult<Value> {
+    let mut tx = c.unchecked_transaction()?;
+    let published = check(&tx, actor, a, lease).and(result).and_then(|inv| {
+        let count = inv.items.len();
+        let save = tx.savepoint()?;
+        publish(&save, a, inv)?;
+        save.commit()?;
+        Ok(count)
+    });
+    let output = match published {
+        Ok(count) => {
+            audit(&tx, actor, &a.ws, "cloud.sync", &a.id, "success")?;
+            Ok(json!({"status":"synced","count":count,"version":a.version+1}))
+        }
+        Err(e) => {
+            tx.execute("UPDATE ws_cloud_accounts SET lease=NULL,lease_until=NULL,status='failed',next_sync=unixepoch()+(30 << min(failures,6)),failures=min(failures+1,6) WHERE ws=? AND id=? AND lease=?",params![a.ws,a.id,lease])?;
+            audit(&tx, actor, &a.ws, "cloud.sync", &a.id, "failed")?;
+            Err(e)
+        }
+    };
+    tx.commit()?;
+    output
+}
+
+// The caller holds a transaction. Preserve local IDs and labels. A missed page must never
+// reconcile as deletion. Records missing from a complete run remain as historical metadata.
+pub(super) fn publish(c: &Connection, a: &Account, inv: Inventory) -> AppResult<()> {
+    let mut prior = std::collections::HashMap::new();
+    let mut stmt=c.prepare("SELECT i.source_id,r.id,r.name,r.state,i.details FROM ws_cloud_items i JOIN ws_resources r ON i.ws=r.ws AND i.resource=r.id WHERE i.ws=? AND i.account=? AND (r.state!='missing' OR i.source_id IN (SELECT value FROM json_each(?)))")?;
+    let keys = json!(inv.items.keys().collect::<Vec<_>>()).to_string();
+    let mut rows = stmt.query(params![a.ws, a.id, keys])?;
+    while let Some(r) = rows.next()? {
+        prior.insert(
+            r.get::<_, String>(0)?,
+            (
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ),
+        );
+    }
+    let mut add=c.prepare_cached("INSERT INTO ws_resources(ws,id,group_id,kind,name,external_id,state) VALUES (?,?,?,?,?,?,?)")?;
+    let mut link = c.prepare_cached(
+        "INSERT INTO ws_cloud_items(ws,account,resource,source_id,details) VALUES (?,?,?,?,?)",
+    )?;
+    for (source, item) in inv.items {
+        let details = item.details.to_string();
+        if let Some((rid, name, state, old)) = prior.remove(&source) {
+            if name != item.name || state != item.state || old != details {
+                c.execute("UPDATE ws_resources SET name=?,state=?,updated=unixepoch(),version=version+1 WHERE ws=? AND id=?",params![item.name,item.state,a.ws,rid])?;
+                c.execute(
+                    "UPDATE ws_cloud_items SET details=? WHERE ws=? AND account=? AND resource=?",
+                    params![details, a.ws, a.id, rid],
+                )?;
+            }
+        } else {
+            let rid = Uuid::new_v4().to_string();
+            let external = format!("{}:{}", a.id, source);
+            add.execute(params![
+                a.ws, rid, a.group_id, item.kind, item.name, external, item.state
+            ])?;
+            link.execute(params![a.ws, a.id, rid, source, details])?;
+        }
+    }
+    for (_, (rid, _, state, _)) in prior {
+        if state != "missing" {
+            c.execute("UPDATE ws_resources SET state='missing',updated=unixepoch(),version=version+1 WHERE ws=? AND id=?",params![a.ws,rid])?;
+        }
+    }
+    c.execute("UPDATE ws_cloud_accounts SET lease=NULL,lease_until=NULL,failures=0,version=version+1,status='synced',last_sync=unixepoch(),next_sync=unixepoch()+30,summary=? WHERE ws=? AND id=?",params![inv.summary.to_string(),a.ws,a.id])?;
+    Ok(())
+}

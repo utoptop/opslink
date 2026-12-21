@@ -1,0 +1,421 @@
+.auth-screen {
+  align-items: safe center;
+  grid-template-columns: minmax(0, 1fr);
+}
+.auth-card.onboarding {
+  width: min(100%, 512px);
+  padding: 26px 30px;
+}
+.onboarding > .mb-7 {
+  display: flex;
+  gap: 15px;
+  margin-bottom: 20px;
+}
+.onboarding .vault-mark {
+  width: 46px;
+  height: 46px;
+  flex: none;
+  margin-bottom: 0;
+}
+.onboarding h1 {
+  font-size: 21px;
+}
+.admin-enroll,
+.admin-enroll label,
+.otp-enroll {
+  display: grid;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+  color: var(--text-secondary);
+}
+.admin-enroll {
+  gap: 14px;
+}
+.admin-enroll > div {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.admin-enroll input,
+.otp-enroll input {
+  min-width: 0;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 10px 12px;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.admin-enroll input:focus {
+  outline: 2px solid var(--accent-ring);
+}
+.otp-enroll {
+  text-align: center;
+  justify-items: center;
+  padding: 15px 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  margin-top: 8px;
+}
+.otp-enroll svg {
+  max-width: 100%;
+  border-radius: 10px;
+  background: white;
+}
+.otp-enroll summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.otp-enroll .seed {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.otp-enroll input {
+  letter-spacing: 0.35em;
+  text-align: center;
+  width: 180px;
+}
+.model-hub {
+  max-width: 1030px;
+  height: min(86dvh, 775px);
+  overflow: hidden;
+  color: var(--text-primary);
+}
+.hub-body {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  font-size: 13px;
+}
+.hub-body > aside {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 0;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-subtle);
+  padding: 18px 12px;
+}
+.hub-body > aside button,
+.hub-body footer {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  color: var(--text-secondary);
+  padding: 12px;
+  width: 100%;
+  border-radius: 10px;
+}
+.hub-body > aside svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+.hub-body > aside button:hover,
+.hub-stats button:hover {
+  background: var(--bg-elevated);
+}
+.hub-body > aside button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.hub-body > aside button b,
+.hub-body > aside button i {
+  margin-left: auto;
+  font-size: 11px;
+}
+.hub-body > aside button i,
+.container-list i {
+  height: 7px;
+  width: 7px;
+  border-radius: 100%;
+  background: var(--border-strong);
+}
+.hub-body > aside button i.enabled {
+  background: var(--accent);
+}
+.hub-body > aside h4 {
+  color: var(--text-muted);
+  font-size: 11px;
+  margin: 22px 12px 6px;
+  letter-spacing: 0.06em;
+}
+.hub-shortcuts {
+  overflow: auto;
+  min-height: 0;
+}
+.hub-monogram {
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  font-weight: 650;
+  flex: none;
+  background: var(--bg-card);
+  color: var(--accent);
+}
+.hub-shortcuts small,
+.hub-stats small,
+.hub-provider .font-mono-code {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-weight: 400;
+}
+.hub-body footer {
+  margin-top: auto;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.hub-body footer svg,
+.hub-note svg {
+  color: var(--accent);
+  flex: none;
+}
+.hub-pane {
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 26px 30px;
+  background: var(--bg-canvas);
+  overflow-wrap: anywhere;
+}
+.hub-pane :is(input, select) {
+  min-width: 0;
+  min-height: 39px;
+  font-size: 12px;
+}
+.hub-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+.hub-title h3 {
+  font-size: 19px;
+  letter-spacing: -0.02em;
+  font-weight: 650;
+}
+.hub-title p,
+.hub-note p {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+.hub-title button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 9px 14px;
+  font-size: 12px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+.hub-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.hub-stats > * {
+  background: var(--bg-panel);
+  text-align: left;
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.hub-stats strong,
+.hub-provider .font-mono-code strong {
+  font:
+    500 13px/1.8 ui-monospace,
+    monospace;
+  color: var(--text-secondary);
+}
+.hub-stats strong {
+  display: block;
+  margin-top: 3px;
+  color: var(--accent);
+}
+.hub-provider {
+  background: var(--bg-card);
+  border-radius: 15px;
+  border: 1px solid var(--border-subtle);
+  padding: 18px;
+  margin-bottom: 12px;
+}
+.hub-provider > div:first-child {
+  flex-wrap: wrap;
+}
+.hub-provider button,
+.hub-save button {
+  min-height: 34px;
+}
+.hub-note {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 16px;
+  margin: 18px 0;
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+.hub-note svg {
+  width: 18px;
+  height: 18px;
+}
+.hub-note button {
+  margin-top: 9px;
+  font-size: 12px;
+  color: var(--accent);
+}
+.hub-form .hub-note {
+  background: var(--accent-soft);
+  padding: 10px 14px;
+}
+.hub-form .hub-note p {
+  color: var(--text-secondary);
+}
+.hub-save {
+  position: sticky;
+  bottom: -26px;
+  padding: 12px 0;
+  background: var(--bg-canvas);
+  border-top: 1px solid var(--border-subtle);
+  z-index: 2;
+}
+.mount-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 14px;
+  align-items: baseline;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.mount-line strong,
+.mount-line span {
+  min-width: 0;
+  font-family: ui-monospace, monospace;
+}
+.mount-line b,
+.mount-line small {
+  text-align: right;
+  white-space: nowrap;
+}
+.mount-line b {
+  color: var(--accent);
+}
+.mount-line small,
+.mount-line span {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.container-list {
+  max-height: 292px;
+  overflow: auto;
+  padding-right: 3px;
+}
+.container-list button {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) 22% minmax(62px, auto);
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  font-size: 11px;
+  padding: 7px;
+  position: relative;
+  border-radius: 6px;
+}
+.container-list button:hover {
+  background: var(--bg-elevated);
+}
+.container-list button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.container-list b {
+  font:
+    500 10px ui-monospace,
+    monospace;
+  text-align: right;
+  white-space: nowrap;
+}
+.container-list svg {
+  height: 22px;
+  width: 100%;
+}
+.container-list .bar {
+  position: absolute;
+  bottom: 0;
+  height: 2px;
+  border-radius: 3px;
+  opacity: 0.46;
+}
+.chart-legend {
+  max-height: 88px;
+  overflow-y: auto;
+}
+@media (max-width: 760px) {
+  .hub-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .hub-body > aside {
+    flex-direction: row;
+    padding: 8px;
+    gap: 6px;
+  }
+  .hub-body > aside :is(h4, .hub-shortcuts, footer) {
+    display: none;
+  }
+  .hub-body > aside button {
+    padding: 9px;
+    font-size: 12px;
+    gap: 5px;
+  }
+  .hub-pane {
+    padding: 16px;
+  }
+  .hub-form .grid,
+  .admin-enroll > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .hub-form .col-span-2 {
+    grid-column: auto;
+  }
+  .hub-save {
+    bottom: -16px;
+  }
+  .model-hub {
+    height: 94dvh;
+  }
+  .hub-stats > * {
+    padding: 10px;
+  }
+  .hub-title {
+    gap: 8px;
+  }
+  .auth-card.onboarding {
+    padding: 22px;
+  }
+  .mount-line {
+    gap: 3px;
+  }
+  .mount-line small {
+    grid-column: 1/-1;
+    text-align: left;
+  }
+}

@@ -1,0 +1,159 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskMount {
+    pub filesystem: String,
+    pub mount_point: String,
+    pub total_kb: u64,
+    pub used_kb: u64,
+    pub available_kb: u64,
+    pub used_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetInterfaceMetric {
+    pub interface: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes_per_sec: Option<f64>,
+    pub tx_bytes_per_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub proto: String,
+    pub local_addr: String,
+    pub process: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerInfo {
+    pub id: String,
+    pub short_id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub ports: String,
+    pub created_at: String,
+    pub cpu_percent: Option<String>,
+    pub mem_usage: Option<String>,
+    pub mem_percent: Option<String>,
+    pub net_io: Option<String>,
+    pub block_io: Option<String>,
+    pub pids: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostSnapshot {
+    #[serde(default)]
+    pub unavailable: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub collection_ms: Option<u64>,
+    pub host_id: String,
+    pub sampled_at: String,
+    pub os_info: String,
+    pub uptime_secs: Option<f64>,
+    #[serde(default)]
+    pub temperature_c: Option<f64>,
+    #[serde(default)]
+    pub disk_read_bps: Option<f64>,
+    #[serde(default)]
+    pub disk_write_bps: Option<f64>,
+    pub cpu_cores: Option<u32>,
+    pub cpu_percent: Option<f64>,
+    pub load1: Option<f64>,
+    pub load5: Option<f64>,
+    pub load15: Option<f64>,
+    pub mem_total_kb: u64,
+    pub mem_available_kb: u64,
+    pub mem_used_kb: u64,
+    pub mem_used_percent: f64,
+    pub swap_total_kb: Option<u64>,
+    pub swap_used_kb: Option<u64>,
+    pub swap_used_percent: Option<f64>,
+    #[serde(deserialize_with = "capacity_mounts")]
+    pub disks: Vec<DiskMount>,
+    pub networks: Vec<NetInterfaceMetric>,
+    pub net_rx_bps: Option<f64>,
+    pub net_tx_bps: Option<f64>,
+    pub ports: Vec<ListeningPort>,
+    #[serde(default)]
+    pub docker_status: DockerStatus,
+    pub docker_available: bool,
+    pub docker_error: Option<String>,
+    pub containers: Vec<ContainerInfo>,
+}
+
+/// Stable capability codes. The human-readable reason never includes CLI stderr.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockerStatus {
+    #[default]
+    Unknown,
+    Unsupported,
+    NotInstalled,
+    ConnectionFailed,
+    Empty,
+    Available,
+}
+
+impl DockerStatus {
+    pub fn from_sample(available: Option<bool>, error: Option<&str>, count: Option<usize>) -> Self {
+        match (available, error, count) {
+            (Some(true), _, Some(0)) => Self::Empty,
+            (Some(true), _, Some(_)) => Self::Available,
+            (Some(false), Some("未发现 Docker CLI"), _) => Self::NotInstalled,
+            (Some(false), Some("Docker 守护进程不可用或无权限"), _) => {
+                Self::ConnectionFailed
+            }
+            (Some(false), Some("当前平台或 Docker CLI 不支持采集"), _) => {
+                Self::Unsupported
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn capacity_mounts<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<DiskMount>, D::Error> {
+    let mut mounts = Vec::<DiskMount>::deserialize(de)?;
+    let mut seen = std::collections::HashSet::new();
+    mounts.retain(|d| {
+        d.total_kb > 0
+            && super::collector::capacity_device(&d.filesystem, &d.mount_point)
+            && seen.insert(d.mount_point.clone())
+    });
+    Ok(mounts)
+}
+impl HostSnapshot {
+    pub(super) fn valid_memory(&self) -> bool {
+        (1..=i64::MAX as u64).contains(&self.mem_total_kb)
+            && self.swap_total_kb.is_none_or(|v| v <= i64::MAX as u64)
+    }
+
+    pub fn normalize_cached(mut self) -> Self {
+        if self.docker_available || self.docker_status == DockerStatus::Unknown {
+            self.docker_status = DockerStatus::from_sample(
+                Some(self.docker_available),
+                self.docker_error
+                    .as_deref()
+                    .or_else(|| self.unavailable.get("docker").map(String::as_str)),
+                Some(self.containers.len()),
+            );
+        }
+        self
+    }
+    pub fn disk_max_percent(&self) -> f64 {
+        self.disks
+            .iter()
+            .map(|d| d.used_percent)
+            .fold(0.0_f64, f64::max)
+    }
+
+    pub fn container_running_count(&self) -> usize {
+        self.containers
+            .iter()
+            .filter(|c| c.state.eq_ignore_ascii_case("running"))
+            .count()
+    }
+}

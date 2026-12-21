@@ -1,0 +1,122 @@
+# OpsLink | Copy this template to opslink.toml and mount it read-only.
+# Allow access to the server account only (container UID 65532).
+# Restart the service after editing. Use --check-config to validate.
+[server]
+bind = "0.0.0.0:8080"
+data_dir = "/data"
+# Required for GitHub/Google. Use the browser-facing HTTPS origin, not a callback path.
+public_url = ""                 # e.g. https://ops.example.org
+log = "aegis_ssh=info,tower_http=info"
+
+[auth]
+# Optional 32-byte random hex key for SSO vault wrapping. Default auto-generates data_dir/sso.key.
+# sso_key = "..." # keep separate from backup.key and include in offline recovery material
+secure_cookie = false           # enable on HTTPS; public_url https also enforces Secure
+login_cache_secs = 1800         # 0 disables persistent sign-in
+vault_idle_secs = 1800
+session_ttl_secs = 86400
+require_totp = false            # enroll all accounts before enabling
+
+[database]
+# OpsLink's own storage. Keep sqlite unless explicitly switching to an isolated PostgreSQL primary.
+engine = "sqlite"
+# url = "postgresql://user:password@db.example.org:5432/opslink?sslmode=verify-full"
+
+[github]
+# Account sign-in ONLY. Repository access uses a separate GitHub App.
+# 先在上方 [server] 填好 public_url，再同时填写下面两项，否则服务会拒绝启动。
+# OAuth App callback: https://ops.example.org/api/v1/auth/sso/github/callback
+# Project connections never read these credentials.
+client_id = ""
+client_secret = ""
+
+# Optional alternative to the in-app GitHub App registration wizard.
+# [github_app]
+# app_id = 12345
+# slug = "your-app-slug"
+# client_id = "your-github-app-client-id"
+# client_secret = "your-github-app-client-secret"
+# private_key = """-----BEGIN RSA PRIVATE KEY-----
+# ...
+# -----END RSA PRIVATE KEY-----"""
+# GitHub App callback: https://ops.example.org/api/v1/projects/github/callback
+
+[google]
+# 先在上方 [server] 填好 public_url，再同时填写下面两项。
+# OIDC callback: https://ops.example.org/api/v1/auth/sso/google/callback
+client_id = ""
+client_secret = ""
+
+[cloudflare]
+turnstile_site_key = ""
+turnstile_secret = ""
+turnstile_host = ""
+access_team = ""
+access_aud = ""
+
+[monitor]
+background_secs = 20            # 15..300
+websocket_secs = 2              # 1..30
+# Raw samples and resolved alerts, in hours. A separate 30-day archive
+# retains one representative snapshot per host per half hour.
+retention_hours = 24            # 1..720
+
+[inspection]
+type = "openai"
+url = ""
+model = ""
+key = ""
+
+[notifications]
+webhook = ""
+feishu = ""
+wecom = ""
+telegram = ""
+telegram_chat = ""
+
+[backup]
+key = ""                        # 64 hex characters, keep a separate offline copy
+
+[agent]
+enabled = true
+auto_resume = true
+compact_snapshot = true
+approval_ttl = 900
+# Leave optional limits unset to use the existing per-task policies.
+# default_ai_mode = "deep_diagnostic"
+# max_rounds = 24
+# max_tool_calls = 64
+# max_parallel_tools = 3
+# max_duration = 7200
+# max_active = 1200
+# max_input = 512000
+# max_output = 64000
+# token_budget = 640000
+# max_retries = 2
+# max_no_progress = 3
+# context_tokens = 128000
+# cost_budget = 0
+# input_per_million = 0
+# output_per_million = 0
+# USD per million tokens
+# [agent.model_prices."example-model"]
+# input = 2.0
+# output = 8.0
+# cache_read = 0.5
+# cache_write = 2.0
+
+[diagnostics]
+enabled = false
+# [diagnostics.targets."HOST_UUID"."@host"]
+# socket = "/run/haproxy/admin.sock"
+# config = "/etc/haproxy/haproxy.cfg"
+# allow_patch = false
+# allow_reload = false
+
+# Opt-in collector, client SSH and result grants. Each grant requires admin enrollment.
+# Mount a distinct 32-byte random binary secret outside server.data_dir, read-only,
+# readable by the service UID only (0400 or 0600). Never reuse service.key.
+# Approve each key/host pair separately in Account > API clients after pinning SSH.
+[unattended]
+enabled = false
+# key_file = "/run/secrets/opslink-unattended"

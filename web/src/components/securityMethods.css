@@ -1,0 +1,200 @@
+.security-remember,
+.security-providers > div,
+.security-providers button,
+.security-code,
+.security-form header,
+.security-form footer,
+.security-method,
+.security-methods h3,
+.security-methods > header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.security-remember {
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.auth-card .security-remember input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.security-remember small,
+.security-methods small,
+.security-providers > .provider-divider {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.security-remember small,
+.security-methods > header small,
+.security-form header button,
+.security-form footer button {
+  margin-left: auto;
+}
+.security-providers > .provider-divider {
+  margin: 14px 0 0;
+}
+.security-providers > .provider-divider::before,
+.security-providers > .provider-divider::after {
+  content: '';
+  height: 1px;
+  background: var(--border-subtle);
+  flex: 1;
+}
+.security-providers button {
+  border-radius: 11px;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  flex: 1;
+  padding: 10px;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 550;
+}
+.security-providers button[data-switch='true'] {
+  color: var(--accent);
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+  flex: 1.5;
+}
+@media (max-width: 440px) {
+  .security-providers > div:has([data-switch='true']) {
+    flex-direction: column;
+  }
+  .security-providers button {
+    width: 100%;
+  }
+}
+.security-providers button:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.security-providers button:disabled {
+  opacity: 0.6;
+}
+.security-letter {
+  font-family: system-ui, sans-serif;
+  font-size: 17px;
+  font-weight: 750;
+  line-height: 1;
+}
+.auth-card .security-code {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.security-code span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.security-code span svg {
+  color: var(--accent);
+}
+.security-code input {
+  width: 100%;
+  text-align: center;
+  font-size: 20px;
+  letter-spacing: 0.45em;
+  font-variant-numeric: tabular-nums;
+  padding: 13px 9px 13px calc(9px + 0.45em);
+}
+.ops .security-methods {
+  margin-block: 16px;
+}
+.security-grid,
+.security-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(245px, 100%), 1fr));
+  gap: 10px;
+  margin-top: 15px;
+}
+.security-method {
+  border: 1px solid var(--border-subtle);
+  border-radius: 13px;
+  padding: 13px;
+  background: var(--bg-canvas);
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.security-method > div {
+  display: grid;
+  gap: 3px;
+  flex: 1;
+  min-width: 80px;
+}
+.security-method > span {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  background: var(--bg-panel);
+  border-radius: 10px;
+  color: var(--text-secondary);
+  margin-right: 4px;
+}
+.security-method[data-linked='true'] > span {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.security-method b {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.ops .security-method button {
+  font-size: 12px;
+  padding: 6px 8px;
+}
+.ops .security-method button.security-unlink {
+  background: none;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+.ops .security-method button.security-unlink:hover {
+  color: #f78b8b;
+}
+.ops .security-methods h3 {
+  margin: 0;
+}
+.security-form {
+  padding-top: 15px;
+  margin-top: 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+.security-form footer {
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.security-form [role='alert'] {
+  color: #f78b8b;
+  font-size: 12px;
+}
+.security-form input {
+  width: 100%;
+}
+.security-form .otp-enroll {
+  max-width: 420px;
+}
+.security-form label {
+  min-width: 0;
+}
+@media (max-width: 550px) {
+  .ops .security-methods {
+    padding: 12px;
+  }
+  .security-method {
+    padding: 10px;
+  }
+}
+.ops .security-methods + details.ops-panel + .ops-split {
+  margin-top: 16px;
+}
+.ops .security-methods ~ .ops-split form.ops-panel > .ops-flex:last-child {
+  margin-top: 12px;
+}

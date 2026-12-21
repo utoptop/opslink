@@ -1,0 +1,688 @@
+{
+ "/api/v1/workspaces/{id}/failover": {
+  "get": {
+   "operationId": "listFailoverPolicies",
+   "summary": "List owner-scoped dual-stack DNS advisories",
+   "parameters": [
+    {
+     "in": "path",
+     "name": "id",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "security": [
+    {
+     "webSession": []
+    }
+   ],
+   "x-openai-isConsequential": false,
+   "x-permissions": "policy.manage, cloud.read, monitor.read, inventory.read, workspace owner",
+   "x-read-only": true,
+   "responses": {
+    "200": {
+     "description": "OK",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "items": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "id": {
+             "type": "string"
+            },
+            "policy": {
+             "type": "object",
+             "properties": {
+              "dns4": {
+               "type": "string"
+              },
+              "dns6": {
+               "type": "string"
+              },
+              "primary": {
+               "type": "string"
+              },
+              "backup": {
+               "type": "string"
+              },
+              "witness": {
+               "type": "string"
+              },
+              "key_id": {
+               "type": "string"
+              },
+              "primary_v4": {
+               "type": "string",
+               "format": "ipv4"
+              },
+              "primary_v6": {
+               "type": "string",
+               "format": "ipv6"
+              },
+              "backup_v4": {
+               "type": "string",
+               "format": "ipv4"
+              },
+              "backup_v6": {
+               "type": "string",
+               "format": "ipv6"
+              },
+              "threshold": {
+               "type": "integer",
+               "minimum": 2,
+               "maximum": 10
+              },
+              "recovery_threshold": {
+               "type": "integer",
+               "minimum": 2,
+               "maximum": 10
+              },
+              "cooldown_secs": {
+               "type": "integer",
+               "minimum": 120,
+               "maximum": 86400
+              }
+             },
+             "required": [
+              "dns4",
+              "dns6",
+              "primary",
+              "backup",
+              "witness",
+              "key_id",
+              "primary_v4",
+              "primary_v6",
+              "backup_v4",
+              "backup_v6",
+              "threshold",
+              "recovery_threshold",
+              "cooldown_secs"
+             ],
+             "additionalProperties": false
+            },
+            "status": {
+             "type": "string"
+            },
+            "completed_rounds": {
+             "type": "integer"
+            },
+            "last_round": {
+             "type": "integer"
+            },
+            "cooldown_until": {
+             "type": "integer"
+            },
+            "recommendation": {
+             "enum": [
+              null,
+              "review_restore",
+              "review_failover"
+             ]
+            },
+            "requires_approval": {
+             "type": "boolean"
+            }
+           },
+           "required": [
+            "id",
+            "policy",
+            "status",
+            "completed_rounds",
+            "last_round",
+            "cooldown_until",
+            "recommendation",
+            "requires_approval"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "advisory_only": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "items",
+         "advisory_only"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "400": {
+     "description": "Invalid dual-stack policy",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "401": {
+     "description": "Authentication required",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "403": {
+     "description": "Owner or scope check failed",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "409": {
+     "description": "Reused key or stale DNS",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "423": {
+     "description": "Vault is locked",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "post": {
+   "operationId": "createFailoverPolicy",
+   "summary": "Register a local read-only DNS policy on a dedicated probe key",
+   "parameters": [
+    {
+     "in": "path",
+     "name": "id",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "security": [
+    {
+     "webSession": []
+    }
+   ],
+   "x-openai-isConsequential": true,
+   "x-permissions": "policy.manage, cloud.read, monitor.read, inventory.read, workspace owner",
+   "x-read-only": false,
+   "requestBody": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "schema": {
+       "type": "object",
+       "properties": {
+        "dns4": {
+         "type": "string"
+        },
+        "dns6": {
+         "type": "string"
+        },
+        "primary": {
+         "type": "string"
+        },
+        "backup": {
+         "type": "string"
+        },
+        "witness": {
+         "type": "string"
+        },
+        "key_id": {
+         "type": "string"
+        },
+        "primary_v4": {
+         "type": "string",
+         "format": "ipv4"
+        },
+        "primary_v6": {
+         "type": "string",
+         "format": "ipv6"
+        },
+        "backup_v4": {
+         "type": "string",
+         "format": "ipv4"
+        },
+        "backup_v6": {
+         "type": "string",
+         "format": "ipv6"
+        },
+        "threshold": {
+         "type": "integer",
+         "minimum": 2,
+         "maximum": 10
+        },
+        "recovery_threshold": {
+         "type": "integer",
+         "minimum": 2,
+         "maximum": 10
+        },
+        "cooldown_secs": {
+         "type": "integer",
+         "minimum": 120,
+         "maximum": 86400
+        }
+       },
+       "required": [
+        "dns4",
+        "dns6",
+        "primary",
+        "backup",
+        "witness",
+        "key_id",
+        "primary_v4",
+        "primary_v6",
+        "backup_v4",
+        "backup_v6",
+        "threshold",
+        "recovery_threshold",
+        "cooldown_secs"
+       ],
+       "additionalProperties": false
+      }
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "description": "OK",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "string"
+         },
+         "status": {
+          "type": "string"
+         },
+         "advisory_only": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "id",
+         "status",
+         "advisory_only"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "400": {
+     "description": "Invalid dual-stack policy",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "401": {
+     "description": "Authentication required",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "403": {
+     "description": "Owner or scope check failed",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "409": {
+     "description": "Reused key or stale DNS",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "423": {
+     "description": "Vault is locked",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "/api/v1/workspaces/{id}/failover/{policy}": {
+  "delete": {
+   "operationId": "removeFailoverPolicy",
+   "summary": "Remove a local advisory policy",
+   "parameters": [
+    {
+     "in": "path",
+     "name": "id",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "in": "path",
+     "name": "policy",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "security": [
+    {
+     "webSession": []
+    }
+   ],
+   "x-openai-isConsequential": true,
+   "x-permissions": "policy.manage, cloud.read, monitor.read, inventory.read, workspace owner",
+   "x-read-only": false,
+   "responses": {
+    "200": {
+     "description": "OK",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "removed": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "removed"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "400": {
+     "description": "Invalid dual-stack policy",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "401": {
+     "description": "Authentication required",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "403": {
+     "description": "Owner or scope check failed",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "409": {
+     "description": "Reused key or stale DNS",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    },
+    "423": {
+     "description": "Vault is locked",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ]
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

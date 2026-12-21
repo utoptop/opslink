@@ -1,0 +1,58 @@
+.pg-fields,
+.pg-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(202px, 100%), 1fr));
+  gap: 16px;
+}
+.pg-values > div,
+.pg-info {
+  display: grid;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.pg-values dt,
+.pg-info {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.pg-values dd {
+  font-weight: 520;
+}
+.pg-info {
+  padding: 14px;
+  background: var(--bg-canvas);
+  border-radius: 9px;
+}
+.pg-info code {
+  color: var(--text-primary);
+  user-select: all;
+}
+.pg-live {
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 520;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  padding: 3px 8px;
+}
+.pg-live[data-status='healthy'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.pg-live:is([data-status='unhealthy'], [data-status='unknown'], [data-status='missing']) {
+  color: var(--proj-danger);
+}
+.pg-detail summary {
+  cursor: pointer;
+  font-weight: 530;
+  color: var(--text-secondary);
+}
+.pg-detail[open] summary {
+  margin-bottom: 12px;
+}
+.pg-form .proj-actions {
+  justify-content: flex-end;
+}
+.pg-form .proj-actions button {
+  white-space: normal;
+}

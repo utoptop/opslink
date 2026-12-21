@@ -1,0 +1,5 @@
+# Only for an isolated Compose project with an empty data directory and a local image.
+services:
+  aegis-ssh:
+    image: opslink-test:3.0.1
+    pull_policy: never

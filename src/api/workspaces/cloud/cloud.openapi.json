@@ -1,0 +1,2047 @@
+{
+ "/api/v1/workspaces/{id}/cloud": {
+  "get": {
+   "operationId": "listCloudAccounts",
+   "summary": "List supported capabilities and authorized connectors",
+   "security": [
+    {
+     "webSession": []
+    },
+    {
+     "workspaceBearer": []
+    }
+   ],
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "x-permissions": "cloud.read",
+   "x-openai-isConsequential": false,
+   "x-read-only": true,
+   "responses": {
+    "200": {
+     "description": "OK",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "accounts": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "ws": {
+             "type": "string"
+            },
+            "id": {
+             "type": "string"
+            },
+            "group_id": {
+             "type": "string"
+            },
+            "name": {
+             "type": "string"
+            },
+            "provider": {
+             "type": "string",
+             "enum": [
+              "cloudflare",
+              "netcup",
+              "aliyun",
+              "tencent"
+             ]
+            },
+            "region": {
+             "type": "string"
+            },
+            "extra": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            },
+            "enabled": {
+             "type": "boolean"
+            },
+            "version": {
+             "type": "integer"
+            },
+            "expires": {
+             "type": [
+              "integer",
+              "null"
+             ],
+             "description": "Unix timestamp, seconds"
+            },
+            "last_sync": {
+             "type": [
+              "integer",
+              "null"
+             ],
+             "description": "Unix timestamp, seconds"
+            },
+            "next_sync": {
+             "type": "integer"
+            },
+            "status": {
+             "type": "string",
+             "enum": [
+              "unverified",
+              "expired",
+              "disabled",
+              "syncing",
+              "interrupted",
+              "synced",
+              "failed",
+              "locked"
+             ]
+            },
+            "delegated": {
+             "type": "boolean"
+            },
+            "service_id": {
+             "type": [
+              "string",
+              "null"
+             ]
+            },
+            "interval_secs": {
+             "type": "integer"
+            },
+            "scheduled_at": {
+             "type": [
+              "integer",
+              "null"
+             ],
+             "description": "Unix timestamp, seconds"
+            },
+            "count": {
+             "type": "integer"
+            },
+            "summary": {
+             "type": "object",
+             "properties": {
+              "counts": {
+               "type": "object",
+               "additionalProperties": {
+                "type": "integer"
+               }
+              },
+              "real_balance_fen": {
+               "type": "number"
+              },
+              "security_groups_max": {
+               "type": "integer"
+              },
+              "allocated_disk_gib": {
+               "type": [
+                "integer",
+                "null"
+               ]
+              },
+              "billing_month": {
+               "type": "string"
+              },
+              "billing_ready": {
+               "type": "boolean"
+              },
+              "real_total_cost": {
+               "type": [
+                "string",
+                "null"
+               ]
+              }
+             },
+             "required": [],
+             "additionalProperties": false
+            }
+           },
+           "required": [
+            "ws",
+            "id",
+            "group_id",
+            "name",
+            "provider",
+            "region",
+            "extra",
+            "enabled",
+            "version",
+            "expires",
+            "last_sync",
+            "next_sync",
+            "status",
+            "delegated",
+            "service_id",
+            "interval_secs",
+            "scheduled_at",
+            "count",
+            "summary"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "providers": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "provider": {
+             "type": "string",
+             "enum": [
+              "cloudflare",
+              "netcup",
+              "aliyun",
+              "tencent"
+             ]
+            },
+            "label": {
+             "type": "string"
+            },
+            "fields": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            },
+            "capabilities": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            },
+            "optional": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            }
+           },
+           "required": [
+            "provider",
+            "label",
+            "fields",
+            "capabilities",
+            "optional"
+           ],
+           "additionalProperties": false
+          }
+         }
+        },
+        "required": [
+         "accounts",
+         "providers"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "400": {
+     "description": "Invalid parameters",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "401": {
+     "description": "Invalid credential",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "403": {
+     "description": "Workspace or group scope denied",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "409": {
+     "description": "Version conflict, refresh first",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "423": {
+     "description": "Vault or service grant locked",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "429": {
+     "description": "Rate limit or sync cooldown",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "502": {
+     "description": "Upstream failed. Previous snapshot retained.",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "post": {
+   "operationId": "createCloudAccount",
+   "summary": "Create a local connector using a vault-unlocked administrator session",
+   "security": [
+    {
+     "webSession": []
+    }
+   ],
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "x-permissions": "cloud.manage",
+   "x-openai-isConsequential": true,
+   "x-read-only": false,
+   "responses": {
+    "200": {
+     "description": "OK",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "account": {
+          "type": "object",
+          "properties": {
+           "ws": {
+            "type": "string"
+           },
+           "id": {
+            "type": "string"
+           },
+           "group_id": {
+            "type": "string"
+           },
+           "name": {
+            "type": "string"
+           },
+           "provider": {
+            "type": "string",
+            "enum": [
+             "cloudflare",
+             "netcup",
+             "aliyun",
+             "tencent"
+            ]
+           },
+           "region": {
+            "type": "string"
+           },
+           "extra": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           "enabled": {
+            "type": "boolean"
+           },
+           "version": {
+            "type": "integer"
+           },
+           "expires": {
+            "type": [
+             "integer",
+             "null"
+            ],
+            "description": "Unix timestamp, seconds"
+           },
+           "last_sync": {
+            "type": [
+             "integer",
+             "null"
+            ],
+            "description": "Unix timestamp, seconds"
+           },
+           "next_sync": {
+            "type": "integer"
+           },
+           "status": {
+            "type": "string",
+            "enum": [
+             "unverified",
+             "expired",
+             "disabled",
+             "syncing",
+             "interrupted",
+             "synced",
+             "failed",
+             "locked"
+            ]
+           },
+           "delegated": {
+            "type": "boolean"
+           },
+           "service_id": {
+            "type": [
+             "string",
+             "null"
+            ]
+           },
+           "interval_secs": {
+            "type": "integer"
+           },
+           "scheduled_at": {
+            "type": [
+             "integer",
+             "null"
+            ],
+            "description": "Unix timestamp, seconds"
+           },
+           "count": {
+            "type": "integer"
+           },
+           "summary": {
+            "type": "object",
+            "properties": {
+             "counts": {
+              "type": "object",
+              "additionalProperties": {
+               "type": "integer"
+              }
+             },
+             "real_balance_fen": {
+              "type": "number"
+             },
+             "security_groups_max": {
+              "type": "integer"
+             },
+             "allocated_disk_gib": {
+              "type": [
+               "integer",
+               "null"
+              ]
+             },
+             "billing_month": {
+              "type": "string"
+             },
+             "billing_ready": {
+              "type": "boolean"
+             },
+             "real_total_cost": {
+              "type": [
+               "string",
+               "null"
+              ]
+             }
+            },
+            "required": [],
+            "additionalProperties": false
+           }
+          },
+          "required": [
+           "ws",
+           "id",
+           "group_id",
+           "name",
+           "provider",
+           "region",
+           "extra",
+           "enabled",
+           "version",
+           "expires",
+           "last_sync",
+           "next_sync",
+           "status",
+           "delegated",
+           "service_id",
+           "interval_secs",
+           "scheduled_at",
+           "count",
+           "summary"
+          ],
+          "additionalProperties": false
+         }
+        },
+        "required": [
+         "account"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "400": {
+     "description": "Invalid parameters",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "401": {
+     "description": "Invalid credential",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "403": {
+     "description": "Workspace or group scope denied",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "409": {
+     "description": "Version conflict, refresh first",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "423": {
+     "description": "Vault or service grant locked",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "429": {
+     "description": "Rate limit or sync cooldown",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "502": {
+     "description": "Upstream failed. Previous snapshot retained.",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   },
+   "requestBody": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "schema": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 96
+        },
+        "provider": {
+         "type": "string",
+         "enum": [
+          "cloudflare",
+          "netcup",
+          "aliyun",
+          "tencent"
+         ]
+        },
+        "group_id": {
+         "type": "string"
+        },
+        "region": {
+         "type": "string",
+         "description": "Cloudflare account ID (optional except R2), Netcup legacy DNS zone or literal scp for Server Control Panel with credential.token and expires, or ECS/CVM region."
+        },
+        "credential": {
+         "writeOnly": true,
+         "oneOf": [
+          {
+           "type": "object",
+           "properties": {
+            "token": {
+             "type": "string",
+             "writeOnly": true,
+             "minLength": 8,
+             "maxLength": 4096,
+             "format": "password"
+            }
+           },
+           "required": [
+            "token"
+           ],
+           "additionalProperties": false
+          },
+          {
+           "type": "object",
+           "properties": {
+            "key": {
+             "type": "string",
+             "writeOnly": true,
+             "minLength": 8,
+             "maxLength": 4096,
+             "format": "password"
+            },
+            "secret": {
+             "type": "string",
+             "writeOnly": true,
+             "minLength": 8,
+             "maxLength": 4096,
+             "format": "password"
+            },
+            "token": {
+             "type": "string",
+             "writeOnly": true,
+             "minLength": 8,
+             "maxLength": 4096,
+             "format": "password"
+            }
+           },
+           "required": [
+            "key",
+            "secret"
+           ],
+           "additionalProperties": false
+          },
+          {
+           "type": "object",
+           "properties": {
+            "key": {
+             "type": "string",
+             "writeOnly": true,
+             "minLength": 8,
+             "maxLength": 4096,
+             "format": "password"
+            },
+            "secret": {
+             "type": "string",
+             "writeOnly": true,
+             "minLength": 8,
+             "maxLength": 4096,
+             "format": "password"
+            },
+            "customer": {
+             "type": "string",
+             "writeOnly": true,
+             "pattern": "^[0-9]{1,20}$"
+            }
+           },
+           "required": [
+            "key",
+            "secret",
+            "customer"
+           ],
+           "additionalProperties": false
+          }
+         ]
+        },
+        "extra": {
+         "type": "array",
+         "items": {
+          "type": "string",
+          "enum": [
+           "r2",
+           "disks",
+           "quota",
+           "balance",
+           "billing",
+           "budgets"
+          ]
+         }
+        },
+        "expires": {
+         "type": [
+          "integer",
+          "null"
+         ],
+         "description": "Unix timestamp, seconds"
+        }
+       },
+       "required": [
+        "name",
+        "provider",
+        "group_id",
+        "credential"
+       ],
+       "additionalProperties": false
+      }
+     }
+    }
+   }
+  }
+ },
+ "/api/v1/workspaces/{id}/cloud/{account}": {
+  "get": {
+   "operationId": "readCloudInventory",
+   "summary": "Read up to 100 cached items including missing records",
+   "security": [
+    {
+     "webSession": []
+    },
+    {
+     "workspaceBearer": []
+    }
+   ],
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "account",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "cursor",
+     "in": "query",
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "x-permissions": "cloud.read",
+   "x-openai-isConsequential": false,
+   "x-read-only": true,
+   "responses": {
+    "200": {
+     "description": "OK",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "account": {
+          "type": "object",
+          "properties": {
+           "ws": {
+            "type": "string"
+           },
+           "id": {
+            "type": "string"
+           },
+           "group_id": {
+            "type": "string"
+           },
+           "name": {
+            "type": "string"
+           },
+           "provider": {
+            "type": "string",
+            "enum": [
+             "cloudflare",
+             "netcup",
+             "aliyun",
+             "tencent"
+            ]
+           },
+           "region": {
+            "type": "string"
+           },
+           "extra": {
+            "type": "array",
+            "items": {
+             "type": "string"
+            }
+           },
+           "enabled": {
+            "type": "boolean"
+           },
+           "version": {
+            "type": "integer"
+           },
+           "expires": {
+            "type": [
+             "integer",
+             "null"
+            ],
+            "description": "Unix timestamp, seconds"
+           },
+           "last_sync": {
+            "type": [
+             "integer",
+             "null"
+            ],
+            "description": "Unix timestamp, seconds"
+           },
+           "next_sync": {
+            "type": "integer"
+           },
+           "status": {
+            "type": "string",
+            "enum": [
+             "unverified",
+             "expired",
+             "disabled",
+             "syncing",
+             "interrupted",
+             "synced",
+             "failed",
+             "locked"
+            ]
+           },
+           "delegated": {
+            "type": "boolean"
+           },
+           "service_id": {
+            "type": [
+             "string",
+             "null"
+            ]
+           },
+           "interval_secs": {
+            "type": "integer"
+           },
+           "scheduled_at": {
+            "type": [
+             "integer",
+             "null"
+            ],
+            "description": "Unix timestamp, seconds"
+           },
+           "count": {
+            "type": "integer"
+           },
+           "summary": {
+            "type": "object",
+            "properties": {
+             "counts": {
+              "type": "object",
+              "additionalProperties": {
+               "type": "integer"
+              }
+             },
+             "real_balance_fen": {
+              "type": "number"
+             },
+             "security_groups_max": {
+              "type": "integer"
+             },
+             "allocated_disk_gib": {
+              "type": [
+               "integer",
+               "null"
+              ]
+             },
+             "billing_month": {
+              "type": "string"
+             },
+             "billing_ready": {
+              "type": "boolean"
+             },
+             "real_total_cost": {
+              "type": [
+               "string",
+               "null"
+              ]
+             }
+            },
+            "required": [],
+            "additionalProperties": false
+           }
+          },
+          "required": [
+           "ws",
+           "id",
+           "group_id",
+           "name",
+           "provider",
+           "region",
+           "extra",
+           "enabled",
+           "version",
+           "expires",
+           "last_sync",
+           "next_sync",
+           "status",
+           "delegated",
+           "service_id",
+           "interval_secs",
+           "scheduled_at",
+           "count",
+           "summary"
+          ],
+          "additionalProperties": false
+         },
+         "items": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "id": {
+             "type": "string"
+            },
+            "kind": {
+             "type": "string",
+             "enum": [
+              "cloud_domain",
+              "cloud_dns",
+              "cloud_bucket",
+              "cloud_instance",
+              "cloud_network",
+              "cloud_ip",
+              "cloud_disk",
+              "cloud_budget"
+             ]
+            },
+            "external_id": {
+             "type": "string"
+            },
+            "name": {
+             "type": "string"
+            },
+            "state": {
+             "type": "string"
+            },
+            "details": {
+             "type": "object",
+             "properties": {
+              "zone_id": {
+               "type": "string"
+              },
+              "type": {
+               "type": "string"
+              },
+              "address": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "ttl": {
+               "type": [
+                "integer",
+                "null"
+               ]
+              },
+              "proxied": {
+               "type": [
+                "boolean",
+                "null"
+               ]
+              },
+              "location": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "storage_class": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "size_gib": {
+               "type": [
+                "integer",
+                "null"
+               ]
+              },
+              "vpc_id": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "instance_id": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "addresses": {
+               "type": "array",
+               "items": {
+                "type": "string"
+               }
+              },
+              "instance_type": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "ssh": {
+               "type": "string"
+              },
+              "cycle": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "quota": {
+               "type": [
+                "string",
+                "null"
+               ]
+              },
+              "progress": {
+               "type": [
+                "string",
+                "null"
+               ]
+              }
+             },
+             "required": [],
+             "additionalProperties": false
+            }
+           },
+           "required": [
+            "id",
+            "kind",
+            "external_id",
+            "name",
+            "state",
+            "details"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "next_cursor": {
+          "type": [
+           "string",
+           "null"
+          ]
+         }
+        },
+        "required": [
+         "account",
+         "items",
+         "next_cursor"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "400": {
+     "description": "Invalid parameters",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "401": {
+     "description": "Invalid credential",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "403": {
+     "description": "Workspace or group scope denied",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "409": {
+     "description": "Version conflict, refresh first",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "423": {
+     "description": "Vault or service grant locked",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "429": {
+     "description": "Rate limit or sync cooldown",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "502": {
+     "description": "Upstream failed. Previous snapshot retained.",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "post": {
+   "operationId": "updateCloudAccount",
+   "summary": "Manage local account or refresh inventory. Service keys can only sync delegated accounts.",
+   "security": [
+    {
+     "webSession": []
+    },
+    {
+     "workspaceBearer": []
+    }
+   ],
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "account",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "x-permissions": "cloud.manage or delegated cloud.sync",
+   "x-openai-isConsequential": true,
+   "x-read-only": false,
+   "responses": {
+    "200": {
+     "description": "OK",
+     "content": {
+      "application/json": {
+       "schema": {
+        "oneOf": [
+         {
+          "type": "object",
+          "properties": {
+           "account": {
+            "type": "object",
+            "properties": {
+             "ws": {
+              "type": "string"
+             },
+             "id": {
+              "type": "string"
+             },
+             "group_id": {
+              "type": "string"
+             },
+             "name": {
+              "type": "string"
+             },
+             "provider": {
+              "type": "string",
+              "enum": [
+               "cloudflare",
+               "netcup",
+               "aliyun",
+               "tencent"
+              ]
+             },
+             "region": {
+              "type": "string"
+             },
+             "extra": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             },
+             "enabled": {
+              "type": "boolean"
+             },
+             "version": {
+              "type": "integer"
+             },
+             "expires": {
+              "type": [
+               "integer",
+               "null"
+              ],
+              "description": "Unix timestamp, seconds"
+             },
+             "last_sync": {
+              "type": [
+               "integer",
+               "null"
+              ],
+              "description": "Unix timestamp, seconds"
+             },
+             "next_sync": {
+              "type": "integer"
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "unverified",
+               "expired",
+               "disabled",
+               "syncing",
+               "interrupted",
+               "synced",
+               "failed",
+               "locked"
+              ]
+             },
+             "delegated": {
+              "type": "boolean"
+             },
+             "service_id": {
+              "type": [
+               "string",
+               "null"
+              ]
+             },
+             "interval_secs": {
+              "type": "integer"
+             },
+             "scheduled_at": {
+              "type": [
+               "integer",
+               "null"
+              ],
+              "description": "Unix timestamp, seconds"
+             },
+             "count": {
+              "type": "integer"
+             },
+             "summary": {
+              "type": "object",
+              "properties": {
+               "counts": {
+                "type": "object",
+                "additionalProperties": {
+                 "type": "integer"
+                }
+               },
+               "real_balance_fen": {
+                "type": "number"
+               },
+               "security_groups_max": {
+                "type": "integer"
+               },
+               "allocated_disk_gib": {
+                "type": [
+                 "integer",
+                 "null"
+                ]
+               },
+               "billing_month": {
+                "type": "string"
+               },
+               "billing_ready": {
+                "type": "boolean"
+               },
+               "real_total_cost": {
+                "type": [
+                 "string",
+                 "null"
+                ]
+               }
+              },
+              "required": [],
+              "additionalProperties": false
+             }
+            },
+            "required": [
+             "ws",
+             "id",
+             "group_id",
+             "name",
+             "provider",
+             "region",
+             "extra",
+             "enabled",
+             "version",
+             "expires",
+             "last_sync",
+             "next_sync",
+             "status",
+             "delegated",
+             "service_id",
+             "interval_secs",
+             "scheduled_at",
+             "count",
+             "summary"
+            ],
+            "additionalProperties": false
+           }
+          },
+          "required": [
+           "account"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "removed": {
+            "const": true
+           }
+          },
+          "required": [
+           "removed"
+          ],
+          "additionalProperties": false
+         },
+         {
+          "type": "object",
+          "properties": {
+           "status": {
+            "const": "synced"
+           },
+           "version": {
+            "type": "integer"
+           },
+           "count": {
+            "type": "integer"
+           }
+          },
+          "required": [
+           "status",
+           "version",
+           "count"
+          ],
+          "additionalProperties": false
+         }
+        ]
+       }
+      }
+     }
+    },
+    "400": {
+     "description": "Invalid parameters",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "401": {
+     "description": "Invalid credential",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "403": {
+     "description": "Workspace or group scope denied",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "409": {
+     "description": "Version conflict, refresh first",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "423": {
+     "description": "Vault or service grant locked",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "429": {
+     "description": "Rate limit or sync cooldown",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    },
+    "502": {
+     "description": "Upstream failed. Previous snapshot retained.",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "error": {
+          "type": "string"
+         },
+         "details": {}
+        },
+        "required": [
+         "code",
+         "error"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   },
+   "requestBody": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "schema": {
+       "oneOf": [
+        {
+         "type": "object",
+         "properties": {
+          "version": {
+           "type": "integer"
+          },
+          "action": {
+           "type": "string",
+           "enum": [
+            "enable",
+            "disable",
+            "revoke",
+            "remove",
+            "sync",
+            "grant"
+           ]
+          }
+         },
+         "required": [
+          "version",
+          "action"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "version": {
+           "type": "integer"
+          },
+          "action": {
+           "type": "string",
+           "enum": [
+            "grant"
+           ]
+          },
+          "service_id": {
+           "type": "string"
+          },
+          "interval_secs": {
+           "type": "integer",
+           "minimum": 300,
+           "maximum": 86400
+          }
+         },
+         "required": [
+          "version",
+          "action",
+          "service_id",
+          "interval_secs"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "version": {
+           "type": "integer"
+          },
+          "action": {
+           "type": "string",
+           "enum": [
+            "rename"
+           ]
+          },
+          "name": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "version",
+          "action",
+          "name"
+         ],
+         "additionalProperties": false
+        },
+        {
+         "type": "object",
+         "properties": {
+          "version": {
+           "type": "integer"
+          },
+          "action": {
+           "type": "string",
+           "enum": [
+            "rotate"
+           ]
+          },
+          "credential": {
+           "writeOnly": true,
+           "oneOf": [
+            {
+             "type": "object",
+             "properties": {
+              "token": {
+               "type": "string",
+               "writeOnly": true,
+               "minLength": 8,
+               "maxLength": 4096,
+               "format": "password"
+              }
+             },
+             "required": [
+              "token"
+             ],
+             "additionalProperties": false
+            },
+            {
+             "type": "object",
+             "properties": {
+              "key": {
+               "type": "string",
+               "writeOnly": true,
+               "minLength": 8,
+               "maxLength": 4096,
+               "format": "password"
+              },
+              "secret": {
+               "type": "string",
+               "writeOnly": true,
+               "minLength": 8,
+               "maxLength": 4096,
+               "format": "password"
+              },
+              "token": {
+               "type": "string",
+               "writeOnly": true,
+               "minLength": 8,
+               "maxLength": 4096,
+               "format": "password"
+              }
+             },
+             "required": [
+              "key",
+              "secret"
+             ],
+             "additionalProperties": false
+            },
+            {
+             "type": "object",
+             "properties": {
+              "key": {
+               "type": "string",
+               "writeOnly": true,
+               "minLength": 8,
+               "maxLength": 4096,
+               "format": "password"
+              },
+              "secret": {
+               "type": "string",
+               "writeOnly": true,
+               "minLength": 8,
+               "maxLength": 4096,
+               "format": "password"
+              },
+              "customer": {
+               "type": "string",
+               "writeOnly": true,
+               "pattern": "^[0-9]{1,20}$"
+              }
+             },
+             "required": [
+              "key",
+              "secret",
+              "customer"
+             ],
+             "additionalProperties": false
+            }
+           ]
+          },
+          "expires": {
+           "type": [
+            "integer",
+            "null"
+           ],
+           "description": "Unix timestamp, seconds"
+          }
+         },
+         "required": [
+          "action",
+          "version",
+          "credential"
+         ],
+         "additionalProperties": false
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,282 @@
+use crate::{
+    error::AppResult,
+    security::identity::{denied, env},
+};
+use axum::{extract::Request, middleware::Next, response::Response};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+static JWKS: Mutex<Option<(Instant, Value)>> = Mutex::const_new(None);
+fn decode(v: &str) -> AppResult<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(v).map_err(|_| denied())
+}
+async fn validate(token: &str, team: &str, aud: &str) -> AppResult<()> {
+    let (signed, sig) = token.rsplit_once('.').ok_or_else(denied)?;
+    let (header, payload) = signed.split_once('.').ok_or_else(denied)?;
+    let header: Value = serde_json::from_slice(&decode(header)?).map_err(|_| denied())?;
+    let kid = header["kid"].as_str().ok_or_else(denied)?;
+    if header["alg"] != "RS256" {
+        return Err(denied());
+    }
+    let issuer = format!("https://{team}.cloudflareaccess.com");
+    let mut cache = JWKS.lock().await;
+    if cache
+        .as_ref()
+        .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(300))
+    {
+        let data = reqwest::Client::new()
+            .get(format!("{issuer}/cdn-cgi/access/certs"))
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .map_err(|_| denied())?
+            .error_for_status()
+            .map_err(|_| denied())?
+            .json::<Value>()
+            .await
+            .map_err(|_| denied())?;
+        *cache = Some((Instant::now(), data));
+    }
+    let keys = &cache.as_ref().ok_or_else(denied)?.1;
+    let key = keys["keys"]
+        .as_array()
+        .and_then(|list| list.iter().find(|k| k["kid"] == kid && k["kty"] == "RSA"))
+        .ok_or_else(denied)?;
+    let n = decode(key["n"].as_str().ok_or_else(denied)?)?;
+    let e = decode(key["e"].as_str().ok_or_else(denied)?)?;
+    drop(cache);
+    RsaPublicKeyComponents { n, e }
+        .verify(
+            &RSA_PKCS1_2048_8192_SHA256,
+            signed.as_bytes(),
+            &decode(sig)?,
+        )
+        .map_err(|_| denied())?;
+    let p: Value = serde_json::from_slice(&decode(payload)?).map_err(|_| denied())?;
+    let now = chrono::Utc::now().timestamp();
+    if p["iss"] != issuer
+        || p["exp"].as_i64().unwrap_or_default() <= now
+        || p["nbf"].as_i64().unwrap_or_default() > now
+        || !(p["aud"] == aud
+            || p["aud"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == aud)))
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+fn trusted_origin(req: &Request, public: Option<&str>) -> bool {
+    let path = req.uri().path();
+    if !path.starts_with("/api/") || path == "/api/v1/health" {
+        return true;
+    }
+    // Callback transactions have independent state, cookie and PKCE checks.
+    if req.method() == axum::http::Method::GET
+        && matches!(
+            path,
+            "/api/v1/auth/sso/google/callback"
+                | "/api/v1/auth/sso/github/callback"
+                | "/api/v1/projects/github/callback"
+                | "/api/v1/projects/github/manifest/callback"
+        )
+    {
+        return true;
+    }
+    let headers = req.headers();
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|v| v == "cross-site" || v == "same-site")
+    {
+        return false;
+    }
+    let mut origins = headers.get_all("origin").iter();
+    // Non-browser clients and same-origin GETs normally omit Origin.
+    let Some(raw) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = raw.to_str() else {
+        return false;
+    };
+    let Ok(u) = url::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || origin != u.origin().ascii_serialization() {
+        return false;
+    }
+    if let Some(configured) = public {
+        return url::Url::parse(configured).is_ok_and(|expected| expected.origin() == u.origin());
+    }
+    // Local installation without a public URL. Never trust forwarded headers.
+    let mut hosts = headers.get_all("host").iter();
+    let Some(host) = hosts.next().and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    hosts.next().is_none()
+        && host.eq_ignore_ascii_case(&u[url::Position::BeforeHost..url::Position::AfterPort])
+}
+fn authorize(req: &Request) -> impl std::future::Future<Output = AppResult<()>> + Send + use<> {
+    let trusted = trusted_origin(req, env("OPSLINK_PUBLIC_URL").as_deref());
+    let health = req.uri().path() == "/api/v1/health";
+    let token = req.headers().get("cf-access-jwt-assertion").cloned();
+    async move {
+        if !trusted {
+            return Err(crate::error::AppError::Structured {
+                status: axum::http::StatusCode::FORBIDDEN,
+                code: "ORIGIN_DENIED".into(),
+                message: "Request origin denied".into(),
+                details: Value::Null,
+            });
+        }
+        let team = env("OPSLINK_ACCESS_TEAM");
+        let aud = env("OPSLINK_ACCESS_AUD");
+        if (team.is_some() || aud.is_some()) && !health {
+            let team = team
+                .filter(|v| v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .ok_or_else(denied)?;
+            let token = token
+                .as_ref()
+                .and_then(|h| h.to_str().ok())
+                .ok_or_else(denied)?;
+            validate(token, &team, &aud.ok_or_else(denied)?).await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Recent {
+    elapsed: std::collections::VecDeque<(u64, u16)>,
+    total: u64,
+}
+static RECENT: std::sync::LazyLock<std::sync::Mutex<Recent>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn performance() -> Value {
+    let (mut samples, total) = {
+        let r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        (r.elapsed.clone().into_iter().collect::<Vec<_>>(), r.total)
+    };
+    samples.sort_unstable();
+    let n = samples.len();
+    let pct = |p: usize| {
+        samples
+            .get((n * p).div_ceil(100).saturating_sub(1))
+            .map(|(us, _)| *us as f64 / 1000.)
+    };
+    serde_json::json!({"requests_since_start":total,"recent":n,"p50_ms":pct(50),"p95_ms":pct(95),"p99_ms":pct(99),"client_errors":samples.iter().filter(|(_,s)|(400..500).contains(s)).count(),"server_errors":samples.iter().filter(|(_,s)|*s>=500).count(),"scope":"server_time_to_headers"})
+}
+
+pub async fn layer(req: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let path = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
+    use axum::{http::HeaderValue, response::IntoResponse};
+    let api = req.uri().path().starts_with("/api/");
+    let workspace = req.uri().path().starts_with("/api/v1/workspaces");
+    let mut response = match authorize(&req).await {
+        Ok(()) => next.run(req).await,
+        Err(e) => e.into_response(),
+    };
+    // Extractor errors can contain reflected input. Keep secret-bearing
+    // workspace requests on the same sanitized error envelope.
+    if workspace
+        && matches!(response.status().as_u16(), 400 | 413 | 415 | 422)
+        && !response
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"))
+    {
+        response = crate::error::AppError::Structured {
+            status: response.status(),
+            code: "INVALID_WORKSPACE_INPUT".into(),
+            message: "Invalid request. Check the JSON schema, size and query parameters.".into(),
+            details: Value::Null,
+        }
+        .into_response();
+    }
+    if api {
+        let id = uuid::Uuid::new_v4().to_string();
+        let status = response.status().as_u16();
+        let us = started.elapsed().as_micros() as u64;
+        if let Ok(h) = HeaderValue::from_str(&id) {
+            response.headers_mut().insert("x-request-id", h);
+        }
+        let route = path.as_ref().map(|v| v.as_str()).unwrap_or("unmatched");
+        tracing::debug!(request_id=%id, route, status,elapsed_us=us,"API response");
+        let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        if r.elapsed.len() == 2048 {
+            r.elapsed.pop_front();
+        }
+        r.elapsed.push_back((us, status));
+        r.total = r.total.saturating_add(1);
+    }
+    let error = !response.status().is_success();
+    let headers = response.headers_mut();
+    if api || error {
+        headers.insert("cache-control", HeaderValue::from_static("no-store"));
+    }
+    headers.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert("content-security-policy",HeaderValue::from_static(concat!(
+        "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; ",
+        "script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; ",
+        "style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; ",
+        "worker-src 'self' blob:; connect-src 'self' https://challenges.cloudflare.com; ",
+        "form-action 'self' https://github.com"
+    )));
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::HeaderValue};
+    #[test]
+    fn checks_browser_and_ws_origins() {
+        let mut req = Request::builder()
+            .uri("/api/v1/hosts")
+            .method("POST")
+            .header("host", "127.0.0.1:8080")
+            .body(Body::empty())
+            .unwrap();
+        let public = Some("https://ops.example.org/");
+        assert!(trusted_origin(&req, None));
+        req.headers_mut()
+            .insert("origin", HeaderValue::from_static("http://127.0.0.1:8080"));
+        assert!(trusted_origin(&req, None));
+        assert!(!trusted_origin(&req, public));
+        req.headers_mut().insert(
+            "origin",
+            HeaderValue::from_static("https://ops.example.org"),
+        );
+        assert!(trusted_origin(&req, public));
+        req.headers_mut().append(
+            "origin",
+            HeaderValue::from_static("https://other.example.org"),
+        );
+        assert!(!trusted_origin(&req, public));
+        req.headers_mut().remove("origin");
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+        assert!(!trusted_origin(&req, public));
+        *req.method_mut() = axum::http::Method::GET;
+        req.headers_mut()
+            .insert("upgrade", HeaderValue::from_static("websocket"));
+        assert!(!trusted_origin(&req, public));
+        *req.uri_mut() = "/api/v1/auth/sso/github/callback".parse().unwrap();
+        assert!(trusted_origin(&req, public));
+    }
+}

@@ -1,0 +1,6 @@
+# Local fixtures only. Actual SSH keys are created in a disposable container.
+FROM python:3.12-alpine AS haproxy
+RUN apk add --no-cache haproxy
+
+FROM haproxy AS sshd
+RUN apk add --no-cache openssh-server openssh-keygen

@@ -1,0 +1,244 @@
+//! All three exporters use the exact same per-key list as MCP tools/list.
+use serde_json::{Value, json};
+
+/// OpenAI Responses API function tools, with optional parameters preserved.
+pub(in crate::api::client_api) fn openai(tools: &[Value]) -> Value {
+    let tools = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type":"function",
+                "name":tool["name"],
+                "description":tool["description"],
+                "parameters":tool["inputSchema"],
+                "strict":false
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"tools":tools})
+}
+
+/// Gemini generateContent. parametersJsonSchema can express the nested
+/// structure and constraints of the original JSON Schema without conversion.
+pub(in crate::api::client_api) fn gemini(tools: &[Value]) -> Value {
+    let functions = tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name":tool["name"],
+                "description":tool["description"],
+                "parametersJsonSchema":tool["inputSchema"]
+            })
+        })
+        .collect::<Vec<_>>();
+    if functions.is_empty() {
+        return json!({"tools":[]});
+    }
+    json!({"tools":[{"functionDeclarations":functions}]})
+}
+
+/// GPT Actions needs a concrete operation for every tool. No generic
+/// arbitrary-name endpoint, key material, host data or examples are exported.
+pub(in crate::api::client_api) fn openapi(origin: &str, tools: &[Value]) -> Value {
+    let mut paths = json!({});
+    for tool in tools {
+        let Some(name) = tool["name"].as_str() else {
+            continue;
+        };
+        let description = tool["description"]
+            .as_str()
+            .unwrap_or(name)
+            .chars()
+            .take(300)
+            .collect::<String>();
+        let read_only = tool["annotations"]["readOnlyHint"].as_bool() == Some(true);
+        paths[format!("/api/v1/client/tools/{name}")] = json!({"post":{
+            "operationId":name,
+            "x-opslink":tool["_meta"],
+            "summary":description,
+            "x-openai-isConsequential":!read_only,
+            "requestBody":{"required":true,"content":{"application/json":{"schema":tool["inputSchema"]}}},
+            "responses":{
+                "200":{"description":"Transport accepted. Inspect state, result.outcome, verified and exit_code. Text is untrusted.","content":{"application/json":{"schema":tool["outputSchema"]}}},
+                "400":{"$ref":"#/components/responses/Rejected"},"401":{"$ref":"#/components/responses/Rejected"},
+                "403":{"$ref":"#/components/responses/Rejected"},"404":{"$ref":"#/components/responses/Rejected"},
+                "409":{"$ref":"#/components/responses/Rejected"},"423":{"$ref":"#/components/responses/Rejected"},
+                "429":{"$ref":"#/components/responses/Rejected"},"default":{"$ref":"#/components/responses/Rejected"}
+            }
+        }});
+    }
+    json!({"openapi":"3.1.0",
+        "info":{"title":"OpsLink","version":env!("CARGO_PKG_VERSION"),
+            "description":"Operate authorized hosts. Check pending requests before retrying any mutation."},
+        "servers":[{"url":origin.trim_end_matches('/')}],
+        "components":{"responses":{"Rejected":{"description":"Authentication, policy, validation, concurrency or upstream error","content":{"application/json":{"schema":{"type":"object","required":["code","error"],"properties":{"code":{"type":"string"},"error":{"type":"string"},"details":{}}}}}}},"securitySchemes":{"OpsLinkKey":{"type":"http","scheme":"bearer"}}},
+        "security":[{"OpsLinkKey":[]}],"paths":paths
+    })
+}
+
+// Explicit response fields are shared by REST, MCP and the discovery catalog.
+// Optional extensions remain legal for older clients.
+fn object(spec: &str, required: &str) -> Value {
+    let mut props = json!({});
+    for f in spec.split_ascii_whitespace() {
+        let (name, kind) = f.split_once(':').unwrap_or((f, "s"));
+        let t = match kind.trim_end_matches('?') {
+            "i" => "integer",
+            "n" => "number",
+            "b" => "boolean",
+            "o" => "object",
+            _ => "string",
+        };
+        props[name] = if kind.ends_with('?') {
+            json!({"type":[t,"null"]})
+        } else {
+            json!({"type":t})
+        };
+    }
+    json!({"type":"object","properties":props,"required":required.split_ascii_whitespace().collect::<Vec<_>>()})
+}
+fn array(items: Value) -> Value {
+    json!({"type":"array","items":items})
+}
+fn list(field: &str, row: Value) -> Value {
+    json!({"type":"object","properties":{(field):array(row)},"required":[field]})
+}
+const OUTPUT: &str = "exit_code:i? stdout stderr truncated:b stdout_bytes:i stderr_bytes:i stdout_truncated:b stderr_truncated:b untrusted:b";
+const FRESH: &str = "sampled_at:s? age_secs:i? stale_after_secs:i freshness collection_status error_reason:s? collection_ms:i?";
+pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
+    let mut schema = match name {
+        "hosts_list" => list("hosts", object("host_id name", "host_id name")),
+        "fleet_status" => {
+            let mut v = object("generated_at stale_after_secs:i", "hosts generated_at");
+            v["properties"]["hosts"] = array(object(
+                &format!(
+                    "{FRESH} host_id name cpu_percent:n? mem_used_percent:n? disk_max_percent:n? net_rx_bps:n? net_tx_bps:n? containers_running:i? containers_total:i? docker_available:b? docker_status"
+                ),
+                "host_id name freshness collection_status",
+            ));
+            v
+        }
+        "host_metrics" => {
+            let mut v = object(
+                &format!(
+                    "{FRESH} host_id os_info uptime_secs:n? temperature_c:n? disk_read_bps:n? disk_write_bps:n? cpu_cores:i? cpu_percent:n? load1:n? load5:n? load15:n? mem_total_kb:i? mem_available_kb:i? mem_used_kb:i? mem_used_percent:n? swap_total_kb:i? swap_used_kb:i? swap_used_percent:n? net_rx_bps:n? net_tx_bps:n? docker_available:b docker_status unavailable:o"
+                ),
+                "host_id sampled_at freshness collection_status",
+            );
+            v["properties"]["disks"] = array(object(
+                "filesystem mount_point total_kb:i used_kb:i available_kb:i used_percent:n",
+                "mount_point",
+            ));
+            v["properties"]["networks"] = array(object(
+                "interface rx_bytes:i tx_bytes:i rx_bytes_per_sec:n? tx_bytes_per_sec:n?",
+                "interface",
+            ));
+            v
+        }
+        "containers_list" => {
+            let mut v = object(
+                &format!("{FRESH} docker_available:b docker_status"),
+                "sampled_at docker_available containers",
+            );
+            v["properties"]["containers"] = array(object(
+                "id short_id name image state status ports created_at cpu_percent:s? mem_usage:s? mem_percent:s? net_io:s? block_io:s? pids:s?",
+                "id name state",
+            ));
+            v
+        }
+        "metrics_history" => {
+            let mut v = object(
+                &format!(
+                    "{FRESH} page_sampled_at:s? page_age_secs:i? page_freshness from to next_cursor:s? representative_samples:i"
+                ),
+                "items aggregates",
+            );
+            v["properties"]["freshness"]["description"] =
+                json!("Latest monitored host sample, independent of requested dates or cursor.");
+            v["properties"]["page_freshness"]["description"] = json!(
+                "Age classification of the newest item in this page. Missing for an empty page."
+            );
+            v["properties"]["items"] = array(object(
+                "sampled_at source cpu:n? ram:n? disk:n? rx:n? tx:n? containers:i?",
+                "sampled_at",
+            ));
+            v["properties"]["aggregates"] = json!({"type":"object","additionalProperties":object("min:n? max:n? avg:n? count:i","count min max avg")});
+            v
+        }
+        "jobs_list" => list(
+            "items",
+            object("id:i kind status started:i finished:i?", "id status"),
+        ),
+        "incidents_list" => list(
+            "items",
+            object(
+                "id:i metric severity message started_at resolved_at:s?",
+                "id metric",
+            ),
+        ),
+        "projects_list" => list(
+            "items",
+            object(
+                "id type name project environment repo ref status last_backup:i?",
+                "id type name",
+            ),
+        ),
+        "releases_list" => list(
+            "items",
+            object(
+                "id service_id:s? repo revision status created:i",
+                "id status",
+            ),
+        ),
+        "terminal_list" => list(
+            "terminals",
+            object(
+                "terminal_id host_id host_name shared:b control_enabled:b shared_since:s? last_output_at:s? buffered_lines:i buffered_bytes:i",
+                "terminal_id host_id",
+            ),
+        ),
+        "terminal_tail" => {
+            json!({"type":"object","required":["output"],"properties":{"output":object("terminal_id host_id host_name control_enabled:b shared_since:s? last_output_at:s? total_buffered_lines:i returned_lines:i output_redacted read_only_notice","terminal_id output_redacted")}})
+        }
+        "server_diagnose" | "compose_list" => object(
+            &format!("{OUTPUT} docker_status"),
+            "exit_code stdout stderr truncated",
+        ),
+        "service_preview" => object(
+            "id project revision fingerprint repo action service_id",
+            "id project revision fingerprint repo service_id",
+        ),
+        "network_probe" => {
+            let mut v = object(
+                "host_id target_id untrusted:b probe ok:b family port:i record_type dns_ms:n dns_status total_ms:n error tcp_ms:n? connection_success_pct:n verified:b not_before not_after tls_ms:n http_status:i ttfb_ms:n min_ms:n max_ms:n avg_ms:n deviation_ms:n deviation_kind loss_pct:n destination_loss_pct:n? responding_hops:i intermediate_loss_may_be_rate_limited:b",
+                "host_id target_id probe ok total_ms",
+            );
+            v["properties"]["records"] = array(json!({"type":"string"}));
+            v["properties"]["hops"] =
+                array(object("hop:i address loss_pct:n avg_ms:n?", "hop address"));
+            v
+        }
+        _ => {
+            let mut v = object(
+                "id key_id request_id host_id tool created:i finished:i? mode expires_at:i phase:s? priority:i queue_ms:i? child_job:i? svc:b result_locked:b next untrusted:b",
+                "id request_id host_id tool status state created",
+            );
+            v["properties"]["status"] = json!({"enum":["pending","running","success","failed","unknown","expired","rejected"]});
+            v["properties"]["state"] = json!({"enum":["queued","pending_approval","running","success","failed","unknown","timeout","cancelled"]});
+            let mut r = object(
+                &format!(
+                    "{OUTPUT} outcome error message verified:b sent:b exit_verified:b terminal_id output_before:i content size:i cwd job:i job_id:i service_id host_id status async:b state project action"
+                ),
+                "",
+            );
+            r["properties"]["entries"] = array(object(
+                "name path kind size:i permissions:i permissions_octal permissions_rwx uid:i? gid:i? modified_at:s?",
+                "name path",
+            ));
+            v["properties"]["result"] = r;
+            v
+        }
+    };
+    schema["title"] = json!(name);
+    schema
+}

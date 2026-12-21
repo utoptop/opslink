@@ -1,0 +1,93 @@
+[package]
+name = "aegis-ssh"
+version = "3.0.1"
+edition = "2024"
+description = "High-performance, low-memory self-hosted SSH ops and AI collaboration platform"
+license = "MIT"
+
+[dependencies]
+# Async runtime & web server
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.12", features = ["cookie"] }
+tower-http = { version = "0.6", features = ["trace", "limit"] }
+futures-util = "0.3"
+
+# Pure-Rust async SSH & SFTP (using ring backend to avoid cmake/aws-lc-rs overhead and stay lightweight)
+russh = { version = "0.66", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0"
+
+# Embedded SQLite with WAL
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# Vault & Shadowsocks cryptography & zeroization
+argon2 = { version = "0.6", features = ["zeroize"] }
+aes = "0.9"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+zeroize = { version = "1.9", features = ["derive"] }
+sha2 = "0.10"
+sha1 = "0.11"
+ring = "0.17"
+data-encoding = "2.11"
+subtle = "2.6"
+md-5 = "0.11"
+hkdf = "0.13"
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
+rand = "0.10"
+base64 = "0.22"
+
+# Frontend asset embedding
+rust-embed = { version = "8.14", features = ["compression"] }
+mime_guess = "2.0"
+
+# Serialization, errors, logging, IDs, time
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
+thiserror = "2.0"
+anyhow = "1.0"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+time = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+bytes = "1.10"
+hex = "0.4"
+regex = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks", "json", "stream", "http2", "charset"] }
+url = "2.5"
+
+# PostgreSQL primary store with an isolated working directory.
+tempfile = "3.20"
+sqlx-core = { version = "0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki"] }
+sqlx-postgres = { version = "0.8.6", default-features = false }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tokio-tungstenite = "0.26"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

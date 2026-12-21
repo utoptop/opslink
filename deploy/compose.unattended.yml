@@ -1,0 +1,10 @@
+# Opt-in override. Paths are relative to the base Compose file.
+services:
+  aegis-ssh:
+    volumes:
+      - type: bind
+        source: /etc/opslink-secrets/unattended-v1
+        target: /run/secrets/opslink-unattended
+        read_only: true
+        bind:
+          create_host_path: false

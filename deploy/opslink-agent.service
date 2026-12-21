@@ -1,0 +1,26 @@
+[Unit]
+Description=OpsLink Linux metrics agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opslink-agent
+Group=opslink-agent
+EnvironmentFile=/etc/opslink/agent.env
+Environment=OPSLINK_TOKEN_FILE=/etc/opslink/token
+ExecStart=/usr/bin/python3 -I -B /opt/opslink/opslink-agent.py
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

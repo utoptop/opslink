@@ -1,0 +1,530 @@
+/* Keep the resource columns aligned as hosts, readings and sort order change. */
+.fleet {
+  container: fleet / inline-size;
+  position: relative;
+  --fleet-rule: color-mix(in srgb, var(--mon-line) 74%, transparent);
+}
+.fleet .mon-hd {
+  padding-block: 19px;
+}
+.fleet h2 {
+  letter-spacing: -0.035em;
+  font-size: 20px;
+  line-height: 1.35;
+  font-weight: 665;
+}
+.fleet .mon-search {
+  width: clamp(175px, 21cqw, 280px);
+}
+.fleet .fleet-add span {
+  color: inherit;
+}
+.fleet .fleet-mobile-sort {
+  display: none;
+}
+.fleet-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.fleet-table :is(td, th) {
+  text-align: center;
+  font-weight: 500;
+}
+.fleet-table .fleet-name {
+  text-align: left;
+  padding-left: var(--mon-edge);
+}
+.fleet-table .fleet-cpu,
+.fleet-table .fleet-ram,
+.fleet-table .fleet-disk {
+  width: 10.6%;
+}
+.fleet-table .fleet-load {
+  width: 10%;
+}
+.fleet-table .fleet-net {
+  width: 13%;
+}
+.fleet-table .fleet-time {
+  width: 10%;
+}
+.fleet-table .fleet-containers {
+  width: 9%;
+}
+.fleet-table .fleet-tools {
+  width: 8.5%;
+  padding-right: 10px;
+}
+.fleet-table thead th {
+  background: color-mix(in srgb, var(--bg-elevated) 52%, var(--mon-surface));
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  border-block: 1px solid var(--mon-line);
+  white-space: nowrap;
+}
+.fleet-table thead button {
+  padding-block: 12px;
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  font-weight: 570;
+  width: 100%;
+}
+.fleet-table thead .fleet-name button {
+  justify-content: flex-start;
+}
+.fleet-table thead button svg:last-child {
+  opacity: 0.53;
+}
+.fleet-table thead button:hover,
+.fleet-table thead th:not([aria-sort='none']) button {
+  color: var(--accent);
+}
+.fleet-table thead th:not([aria-sort='none']) button svg:last-child {
+  opacity: 1;
+}
+.mon-server {
+  --health: var(--accent);
+  cursor: pointer;
+  transition: background 0.16s;
+}
+.mon-server[data-state='failed'] {
+  --health: var(--mon-red);
+}
+.mon-server:is([data-state='alert'], [data-state='stale']) {
+  --health: var(--mon-warning);
+}
+.mon-server:is([data-state='cached'], [data-state='empty'], [data-state='wait']) {
+  --health: var(--text-muted);
+}
+.mon-server:not(:last-child) > * {
+  border-bottom: 1px solid var(--fleet-rule);
+}
+.mon-server:where(:hover, :focus-within) {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+.mon-server .fleet-identity {
+  display: flex;
+  width: 100%;
+  text-align: left;
+  align-items: center;
+  gap: 12px;
+  line-height: 1.45;
+  padding-block: 16px;
+}
+.fleet-identity i {
+  background: var(--health);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--health) 10%, transparent);
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+}
+.fleet-identity span {
+  min-width: 0;
+}
+.fleet-identity :is(strong, small) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fleet-identity strong {
+  font-size: 14.5px;
+  font-weight: 625;
+  letter-spacing: -0.012em;
+}
+.fleet-identity small {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  margin-top: 3px;
+  font-weight: 450;
+}
+.mon-server:hover .fleet-identity strong {
+  color: var(--accent);
+}
+/* The liquid surface follows the actual reading. The surrounding tint stays visible at 0%. */
+.fleet-meter .liquid {
+  margin-inline: auto;
+  width: min(84%, 98px);
+  min-height: 0;
+  height: 35px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--liquid) 6%, var(--bg-input));
+  border-color: color-mix(in srgb, var(--liquid) 28%, var(--bg-elevated));
+}
+.fleet-meter .liquid b {
+  font-size: 13.5px;
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+.fleet-meter .liquid span,
+.fleet-table td > small {
+  display: none;
+}
+.fleet-meter .water {
+  opacity: 0.54;
+  background: linear-gradient(var(--liquid), color-mix(in srgb, var(--liquid) 51%, transparent));
+}
+.fleet-meter .water svg {
+  height: 7px;
+  top: -6px;
+}
+.fleet-ram .water svg {
+  animation-duration: 6.1s;
+  animation-direction: reverse;
+}
+.fleet-disk .water svg {
+  animation-duration: 4.3s;
+}
+.mon-server:nth-child(3n + 1) .water svg {
+  animation-delay: -1.5s;
+}
+.mon-server:nth-child(3n + 2) .water svg {
+  animation-delay: -3s;
+}
+.fleet-meter .liquid:has(.water[hidden]) {
+  border-color: var(--mon-line);
+  background: var(--bg-input);
+}
+.fleet-load strong {
+  font-size: 13px;
+  font-weight: 565;
+}
+.fleet-load span,
+.fleet-time time {
+  display: block;
+  color: var(--text-muted);
+  font-weight: 450;
+  font-size: 11px;
+  margin-top: 2px;
+}
+.fleet-net span {
+  display: flex;
+  align-items: center;
+  margin-inline: auto;
+  width: min(100%, 102px);
+  gap: 6px;
+  line-height: 1.7;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.fleet-net svg {
+  height: 13px;
+  width: 13px;
+  color: var(--accent);
+  flex: none;
+}
+.fleet-net span + span svg {
+  color: var(--mon-over);
+}
+.fleet-container-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  color: var(--text-primary);
+  padding: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.fleet-container-link svg {
+  margin-right: 6px;
+  color: var(--text-muted);
+}
+.fleet-container-link span {
+  color: var(--text-muted);
+  font-weight: 460;
+}
+.fleet-container-link:hover,
+.fleet-container-link[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.fleet-container-link[aria-pressed='true'] svg {
+  color: var(--accent);
+}
+.fleet-time strong {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--health);
+}
+.fleet-tools div {
+  display: flex;
+  justify-content: center;
+  gap: 5px;
+}
+.fleet-tools .mon-icon-btn {
+  color: var(--text-secondary);
+}
+.fleet-tools .mon-icon-btn:last-child {
+  color: var(--accent);
+}
+.fleet-tools .mon-icon-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+@container fleet (max-width:1000px) {
+  .fleet-table thead button {
+    gap: 4px;
+  }
+  .fleet-net span {
+    font-size: 11.5px;
+    gap: 3px;
+    width: min(100%, 95px);
+  }
+  .fleet-tools div {
+    gap: 0;
+  }
+  .fleet-container-link svg {
+    display: none;
+  }
+  .fleet-table .fleet-tools {
+    padding-right: 6px;
+  }
+  .fleet-meter .liquid {
+    width: 88%;
+  }
+}
+@container fleet (max-width:895px) {
+  .fleet-table thead button svg:first-child {
+    display: none;
+  }
+  .fleet-table .fleet-tools {
+    width: 68px;
+  }
+  .fleet-table .fleet-time {
+    width: 84px;
+  }
+  .fleet-table .fleet-net {
+    width: 98px;
+  }
+  .fleet-table .fleet-containers {
+    width: 60px;
+  }
+  .fleet-table .fleet-load {
+    width: 80px;
+  }
+  .fleet-identity strong {
+    font-size: 13.5px;
+  }
+  .fleet-identity small {
+    font-size: 10.5px;
+  }
+  .fleet-meter .liquid b {
+    font-size: 12.5px;
+  }
+  .fleet .fleet-add span {
+    display: none;
+  }
+}
+@container fleet (max-width:720px) {
+  .fleet .mon-hd {
+    padding-block: 14px;
+    gap: 12px;
+  }
+  .fleet h2 {
+    font-size: 17px;
+  }
+  .fleet .mon-controls {
+    width: 100%;
+    gap: 6px;
+  }
+  .fleet .mon-controls :is(.mon-select, .mon-btn) {
+    min-height: 32px;
+    padding-inline: 7px;
+    font-size: 11.5px;
+    gap: 4px;
+  }
+  .fleet .mon-controls .mon-search {
+    flex: 1;
+    width: auto;
+  }
+  .fleet .fleet-mobile-sort {
+    display: flex;
+    max-width: 112px;
+  }
+  .fleet .fleet-add {
+    position: absolute;
+    top: 10px;
+    right: var(--mon-edge);
+  }
+  .fleet .fleet-add span {
+    display: inline;
+  }
+  .fleet-table,
+  .fleet-table tbody {
+    display: block;
+  }
+  .fleet-table thead {
+    display: none;
+  }
+  .mon-server {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas:
+      'identity identity time'
+      'cpu ram disk'
+      'load net containers'
+      'actions actions actions';
+    padding: 14px var(--mon-edge) 8px;
+    column-gap: 12px;
+    row-gap: 12px;
+    border-top: 1px solid var(--mon-line);
+    align-items: center;
+  }
+  .fleet .mon-server > :is(th, td) {
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+  }
+  .fleet-name {
+    grid-area: identity;
+  }
+  .mon-server .fleet-identity {
+    padding-block: 0;
+  }
+  .fleet-identity strong {
+    font-size: 15px;
+  }
+  .fleet-identity small {
+    font-size: 11.5px;
+  }
+  .fleet-cpu {
+    grid-area: cpu;
+  }
+  .fleet-ram {
+    grid-area: ram;
+  }
+  .fleet-disk {
+    grid-area: disk;
+  }
+  .fleet-net {
+    grid-area: net;
+  }
+  .fleet-time {
+    grid-area: time;
+    justify-self: end;
+    text-align: right;
+  }
+  .fleet-tools {
+    grid-area: actions;
+  }
+  .fleet-tools div {
+    justify-content: flex-end;
+    gap: 5px;
+  }
+  .fleet-load {
+    grid-area: load;
+  }
+  .fleet-containers {
+    grid-area: containers;
+  }
+  .fleet .fleet-meter .liquid {
+    width: 100%;
+  }
+  .fleet-meter .liquid b {
+    font-size: 13px;
+  }
+  .fleet-table td > small {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 5px;
+  }
+  .fleet-table .fleet-load small {
+    display: inline;
+    margin-right: 5px;
+  }
+  .fleet-net span {
+    font-size: 11px;
+  }
+  .fleet-container-link svg {
+    display: block;
+  }
+}
+@container fleet (max-width:535px) {
+  .fleet .mon-controls .mon-search {
+    flex-basis: 100%;
+  }
+  .fleet .mon-controls {
+    justify-content: space-between;
+  }
+  .mon-server {
+    gap: 11px 8px;
+    grid-template-areas:
+      'identity identity time'
+      'cpu ram disk'
+      'load net containers'
+      'load net actions';
+  }
+  .fleet-tools div {
+    justify-content: center;
+  }
+  .fleet-container-link {
+    padding: 2px;
+  }
+}
+@container fleet (max-width:345px) {
+  .fleet .mon-controls .mon-btn svg {
+    display: none;
+  }
+  .fleet .mon-controls :is(.mon-btn, .mon-select) {
+    font-size: 11px;
+    padding-inline: 5px;
+  }
+  .fleet .mon-controls .mon-select {
+    max-width: 80px;
+  }
+  .mon-server {
+    column-gap: 5px;
+  }
+  .fleet-net span {
+    font-size: 10px;
+  }
+  .fleet-load span {
+    font-size: 10px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mon-server {
+    transition: none;
+  }
+}
+
+.mon-server:is([data-state='offline'], [data-state='ssh_unreachable']) {
+  --health: var(--mon-red);
+}
+.mon-server[data-state='vault_locked'] {
+  --health: var(--mon-warning);
+}
+.mon-server[data-state='unknown'] {
+  --health: var(--text-muted);
+}
+.mon-server[data-stale='true'] .fleet-meter .water {
+  opacity: 0.18;
+  filter: grayscale(1);
+}
+.mon-server[data-stale='true'] .water svg {
+  animation: none;
+}
+.fleet-table .fleet-time .fleet-reason {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 10px;
+  color: var(--health);
+  margin: 1px auto 0;
+}
+.fleet-table .fleet-time {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}

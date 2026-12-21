@@ -1,0 +1,552 @@
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { WebglAddon } from '@xterm/addon-webgl';
+import { Eye, RefreshCw, ShieldCheck, Sparkles, Zap } from 'lucide-react';
+import {
+  redactTerminal,
+  terminalExcerpt,
+  terminalTail,
+  type ExcerptSource,
+  type TerminalExcerpt,
+} from './TerminalContext';
+import { buildTerminalWsUrl } from '../lib/api';
+import { useTheme } from '../lib/themes';
+import { useI18n } from '../lib/i18n';
+import type { HostKeyMismatchDetails } from '../types';
+
+export interface TerminalLiveMeta {
+  terminalId: string | null;
+  status: 'connecting' | 'connected' | 'closed' | 'error';
+  sharedWithAi: boolean;
+  aiControlEnabled: boolean;
+}
+
+export interface TerminalPaneHandle {
+  sendText: (text: string) => boolean;
+  fillDraft: (text: string, expected: string) => boolean;
+  getExcerpt: (source: ExcerptSource) => TerminalExcerpt | null;
+  setShared: (enabled: boolean) => void;
+  setAiControl: (enabled: boolean) => void;
+  focus: () => void;
+  fit: () => void;
+}
+
+interface TerminalPaneProps {
+  hostId: string;
+  reconnectKey: number;
+  visible: boolean;
+  onAsk: (source: ExcerptSource) => void;
+  focused: boolean;
+  onMetaChange?: (meta: TerminalLiveMeta) => void;
+  onHostKeyMismatch: (details: HostKeyMismatchDetails) => void;
+  onSessionStateChange?: () => void;
+  onRequestReconnect: () => void;
+}
+
+type ConnStatus = 'connecting' | 'connected' | 'closed' | 'error';
+
+export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(function TerminalPane(
+  {
+    hostId,
+    reconnectKey,
+    visible,
+    focused,
+    onAsk,
+    onMetaChange,
+    onHostKeyMismatch,
+    onSessionStateChange,
+    onRequestReconnect,
+  },
+  ref,
+) {
+  const { theme } = useTheme();
+  const { t, locale } = useI18n();
+  const command = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState('');
+  const [notice, setNotice] = useState('');
+  const [selected, setSelected] = useState(false);
+  const focusedRef = useRef(false);
+  focusedRef.current = focused;
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const encoderRef = useRef(new TextEncoder());
+  const xtermThemeRef = useRef(theme.xterm);
+  xtermThemeRef.current = theme.xterm;
+
+  const mismatchCbRef = useRef(onHostKeyMismatch);
+  const stateCbRef = useRef(onSessionStateChange);
+  const tRef = useRef(t);
+  mismatchCbRef.current = onHostKeyMismatch;
+  stateCbRef.current = onSessionStateChange;
+  tRef.current = t;
+
+  const [status, setStatus] = useState<ConnStatus>('connecting');
+  const [statusNote, setStatusNote] = useState(() => t('term.connecting'));
+  const [fingerprint, setFingerprint] = useState<string | null>(null);
+  const [terminalId, setTerminalId] = useState<string | null>(null);
+  const [sharedWithAi, setSharedWithAi] = useState(false);
+  const [aiControlEnabled, setAiControlEnabled] = useState(false);
+
+  const metaCbRef = useRef(onMetaChange);
+  metaCbRef.current = onMetaChange;
+
+  useEffect(() => {
+    metaCbRef.current?.({
+      terminalId,
+      status,
+      sharedWithAi,
+      aiControlEnabled,
+    });
+  }, [terminalId, status, sharedWithAi, aiControlEnabled]);
+
+  const sendShareWs = (enabled: boolean) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !terminalId) return;
+    ws.send(JSON.stringify({ type: 'share', enabled }));
+  };
+
+  const toggleAiShare = () => {
+    sendShareWs(!sharedWithAi);
+  };
+
+  const sendAiControlWs = (enabled: boolean) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !terminalId) return;
+    ws.send(JSON.stringify({ type: 'ai_control', enabled }));
+  };
+
+  // Live-sync xterm.js color palette whenever user switches theme without reconnecting!
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = theme.xterm;
+    }
+  }, [theme]);
+
+  useImperativeHandle(ref, () => ({
+    sendText: (text: string) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || status !== 'connected') return false;
+      ws.send(encoderRef.current.encode(text));
+      termRef.current?.focus();
+      return true;
+    },
+    getExcerpt: (source) => {
+      const term = termRef.current;
+      if (!term) return null;
+      return terminalExcerpt(
+        source,
+        source === 'command' ? draft : source === 'selection' ? term.getSelection() : terminalTail(term),
+      );
+    },
+    fillDraft: (text, expected) => {
+      if (status !== 'connected' || terminalId !== expected || wsRef.current?.readyState !== WebSocket.OPEN)
+        return false;
+      if (
+        draft &&
+        draft !== text &&
+        !window.confirm(
+          locale === 'zh' ? '用这条建议替换命令栏的草稿？' : 'Replace the current command draft?',
+        )
+      )
+        return false;
+      setDraft(text.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, ''));
+      command.current?.focus();
+      setNotice('');
+      return true;
+    },
+    setShared: (enabled: boolean) => {
+      sendShareWs(enabled);
+    },
+    setAiControl: (enabled: boolean) => {
+      sendAiControlWs(enabled);
+    },
+    focus: () => {
+      termRef.current?.focus();
+    },
+    fit: () => {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        // ignore fit while hidden
+      }
+    },
+  }));
+
+  useEffect(() => {
+    if (visible) {
+      const id = requestAnimationFrame(() => {
+        try {
+          fitRef.current?.fit();
+          if (focusedRef.current) termRef.current?.focus();
+        } catch {
+          // ignore
+        }
+      });
+      return () => cancelAnimationFrame(id);
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    setStatus('connecting');
+    setStatusNote(tRef.current('term.connecting'));
+    setFingerprint(null);
+    setTerminalId(null);
+    setSharedWithAi(false);
+    setAiControlEnabled(false);
+
+    const term = new Terminal({
+      cursorBlink: true,
+      fontSize: 13,
+      lineHeight: 1.25,
+      scrollback: 10000,
+      fontFamily: '"JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
+      theme: xtermThemeRef.current,
+    });
+
+    const fitAddon = new FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(container);
+
+    let webglAddon: WebglAddon | null = null;
+    try {
+      webglAddon = new WebglAddon();
+      webglAddon.onContextLoss(() => {
+        webglAddon?.dispose();
+        webglAddon = null;
+      });
+      term.loadAddon(webglAddon);
+    } catch {
+      webglAddon = null;
+    }
+
+    try {
+      fitAddon.fit();
+    } catch {
+      // fallback dimensions
+    }
+
+    termRef.current = term;
+    fitRef.current = fitAddon;
+
+    const initialCols = Math.max(10, term.cols || 100);
+    const initialRows = Math.max(4, term.rows || 30);
+    const ws = new WebSocket(buildTerminalWsUrl(hostId, initialCols, initialRows));
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+    // Maintain one incremental decoder per socket. A frame may end halfway
+    // through a code point. Preserve ANSI for xterm, never for protocol errors.
+    const decoder = new TextDecoder('utf-8');
+    const flush = () => {
+      const rest = decoder.decode();
+      if (rest) term.write(rest);
+    };
+
+    const sendResize = (cols: number, rows: number) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+      }
+    };
+
+    const dataDisposable = term.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(encoderRef.current.encode(data));
+      }
+    });
+
+    const resizeDisposable = term.onResize(({ cols, rows }) => {
+      sendResize(cols, rows);
+    });
+
+    const copyToClipboard = (text: string) => {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText(text).catch(() => {});
+        return;
+      }
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        // ignore fallback failure
+      }
+    };
+
+    setDraft('');
+    setSelected(false);
+    const selectionListener = term.onSelectionChange(() => setSelected(term.hasSelection()));
+    let selection = '';
+    const capture = (e: MouseEvent) => {
+      selection = '';
+      if (e.button === 2 || e.ctrlKey) {
+        selection = term.getSelection();
+        if (selection) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }
+    };
+    const stage = (v: string) => {
+      if (wsRef.current !== ws || !container.offsetWidth) return;
+      setDraft(v.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, ''));
+      command.current?.focus();
+      setNotice('');
+    };
+    const handleContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const text = selection || term.getSelection();
+      selection = '';
+      if (text) {
+        copyToClipboard(text);
+        term.clearSelection();
+        stage(text);
+      } else if (navigator.clipboard?.readText)
+        void navigator.clipboard
+          .readText()
+          .then(stage)
+          .catch(() => setNotice('Ctrl / ⌘ + V'));
+      else {
+        command.current?.focus();
+        setNotice('Ctrl / ⌘ + V');
+      }
+    };
+    container.addEventListener('mousedown', capture, true);
+    container.addEventListener('contextmenu', handleContextMenu, true);
+    ws.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        const text = decoder.decode(event.data, { stream: true });
+        if (text) term.write(text);
+        return;
+      }
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data) as {
+            type: string;
+            code?: string;
+            error?: string;
+            details?: unknown;
+            fingerprint?: string;
+            terminal_id?: string;
+            shared?: boolean;
+            control_enabled?: boolean;
+            active_channels?: number;
+            exit_code?: number | null;
+          };
+          if (msg.type === 'ready') {
+            setStatus('connected');
+            setFingerprint(msg.fingerprint ?? null);
+            setTerminalId(msg.terminal_id ?? null);
+            setSharedWithAi(Boolean(msg.shared));
+            setAiControlEnabled(Boolean(msg.control_enabled));
+            setStatusNote(tRef.current('term.ready', { n: msg.active_channels ?? 1 }));
+            if (focusedRef.current) term.focus();
+            sendResize(term.cols, term.rows);
+            stateCbRef.current?.();
+          } else if (msg.type === 'share_state' || msg.type === 'control_state') {
+            setSharedWithAi(Boolean(msg.shared));
+            setAiControlEnabled(Boolean(msg.shared && msg.control_enabled));
+          } else if (msg.type === 'exit') {
+            flush();
+            setStatus('closed');
+            setSharedWithAi(false);
+            setAiControlEnabled(false);
+            const codeText = msg.exit_code != null ? ` (exit ${msg.exit_code})` : '';
+            setStatusNote(tRef.current('term.exited', { code: codeText }));
+            term.writeln(`\r\n\x1b[33m[Session closed${codeText}]\x1b[0m`);
+            stateCbRef.current?.();
+          } else if (msg.type === 'error') {
+            setStatus('error');
+            flush();
+            const note = redactTerminal(msg.error ?? 'SSH session error').replace(/[\r\n]/g, ' ');
+            setStatusNote(note);
+            term.writeln(`\r\n\x1b[31m[Error: ${note}]\x1b[0m`);
+            if (msg.code === 'HOST_KEY_MISMATCH' && msg.details) {
+              mismatchCbRef.current(msg.details as HostKeyMismatchDetails);
+            }
+            stateCbRef.current?.();
+          }
+        } catch {
+          // Unknown text frames are protocol data, never terminal escape sequences.
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      setStatus((prev) => (prev === 'error' ? prev : 'error'));
+      setStatusNote('WebSocket connection error');
+    };
+
+    ws.onclose = () => {
+      flush();
+      setSharedWithAi(false);
+      setAiControlEnabled(false);
+      setStatus((prev) => (prev === 'error' ? prev : 'closed'));
+      stateCbRef.current?.();
+    };
+
+    const observer = new ResizeObserver(() => {
+      if (container.offsetWidth > 0 && container.offsetHeight > 0) {
+        try {
+          fitAddon.fit();
+        } catch {
+          // ignore
+        }
+      }
+    });
+    observer.observe(container);
+
+    return () => {
+      container.removeEventListener('contextmenu', handleContextMenu, true);
+      container.removeEventListener('mousedown', capture, true);
+      observer.disconnect();
+      ws.onclose = ws.onerror = ws.onmessage = null;
+      selectionListener.dispose();
+      dataDisposable.dispose();
+      resizeDisposable.dispose();
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+      wsRef.current = null;
+      webglAddon?.dispose();
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+  }, [hostId, reconnectKey]);
+
+  return (
+    <div className="pty-pane flex h-full w-full flex-col bg-terminal">
+      <div ref={containerRef} className="min-h-0 flex-1 overflow-hidden" />
+      <form
+        className="command-line"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const ws = wsRef.current;
+          if (!draft.trim() || ws?.readyState !== WebSocket.OPEN) return;
+          if (/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(draft)) {
+            setNotice(locale === 'zh' ? '含控制字符，请检查后重试' : 'Remove control characters first');
+            return;
+          }
+          ws.send(encoderRef.current.encode(draft.replace(/[\x00-\x1f\x7f]/g, ' ') + '\r'));
+          setDraft('');
+          termRef.current?.focus();
+        }}
+      >
+        <span>❯</span>
+        <input
+          ref={command}
+          value={draft}
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setNotice('');
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setDraft('');
+              termRef.current?.focus();
+            }
+          }}
+          placeholder={
+            locale === 'zh' ? '输入命令或右键粘贴选区…' : 'Type a command or right-click a selection…'
+          }
+        />
+        {notice}
+        {(selected || draft.trim()) && (
+          <button
+            type="button"
+            className="pty-ask"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onAsk(selected ? 'selection' : 'command')}
+            title={
+              locale === 'zh'
+                ? '将脱敏后的内容添加到 AI 输入框，检查后再发送'
+                : 'Preview this excerpt in Copilot before sending'
+            }
+          >
+            <Sparkles size={13} />
+            {selected
+              ? locale === 'zh'
+                ? '选区问 AI'
+                : 'Ask selection'
+              : locale === 'zh'
+                ? '解释命令'
+                : 'Explain'}
+          </button>
+        )}
+        <button disabled={!draft.trim() || status !== 'connected'}>
+          {locale === 'zh' ? '执行' : 'Send'} ↵
+        </button>
+      </form>
+      <div className="pty-status flex items-center justify-between border-t border-subtle bg-panel px-3 py-1 text-[11px] text-muted">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              status === 'connected'
+                ? 'bg-emerald-400'
+                : status === 'connecting'
+                  ? 'animate-pulse bg-sky-400'
+                  : status === 'error'
+                    ? 'bg-rose-400'
+                    : 'bg-amber-400'
+            }`}
+          />
+          <span className="truncate">{statusNote}</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-2.5">
+          {status === 'connected' && sharedWithAi && (
+            <button
+              type="button"
+              onClick={toggleAiShare}
+              title={locale === 'zh' ? '停止共享并撤销控制' : 'Revoke control and sharing'}
+              className={'pty-revoke' + (aiControlEnabled ? ' active' : '')}
+            >
+              {aiControlEnabled ? <Zap size={12} /> : <Eye size={12} />}
+              {aiControlEnabled
+                ? locale === 'zh'
+                  ? '撤销接管'
+                  : 'Revoke'
+                : locale === 'zh'
+                  ? '停止共享'
+                  : 'Stop sharing'}
+            </button>
+          )}
+          <span className="hidden text-[10px] text-muted opacity-80 xl:inline">
+            {t('term.rightClickHint')}
+          </span>
+          {fingerprint && (
+            <span
+              className="font-mono-code hidden items-center gap-1 text-[10px] text-muted lg:inline-flex"
+              title={`${t('term.verifiedKey')}: ${fingerprint}`}
+            >
+              <ShieldCheck className="h-3 w-3 text-emerald-500/80" />
+              {fingerprint.slice(0, 22)}…
+            </span>
+          )}
+          {(status === 'closed' || status === 'error') && (
+            <button
+              onClick={onRequestReconnect}
+              className="badge-accent flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
+            >
+              <RefreshCw className="h-3 w-3" />
+              {t('term.reconnect')}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});

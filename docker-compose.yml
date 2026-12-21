@@ -1,0 +1,31 @@
+services:
+  aegis-ssh:
+    image: utoptop/opslink:3.0.1
+    read_only: true
+    stop_grace_period: 35s
+    pids_limit: 160
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aegis-ssh
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
+      - type: bind
+        source: ./opslink.toml
+        target: /etc/opslink/opslink.toml
+        read_only: true
+        bind:
+          create_host_path: false
+    command: ["--config", "/etc/opslink/opslink.toml"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
