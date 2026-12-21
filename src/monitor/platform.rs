@@ -46,14 +46,38 @@ fi"#
         }
         "docker" => {
             r#"export LC_ALL=C
+export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"
 case $(uname -s) in Darwin|Linux) ;; *) echo "Docker probe unsupported" >&2; exit 65 ;; esac
-if ! command -v docker >/dev/null; then echo "Docker CLI unavailable" >&2; exit 69; fi
+sock=""
+case "${DOCKER_HOST:-}" in
+  unix://*) sock="${DOCKER_HOST#unix://}" ;;
+  /*) sock="$DOCKER_HOST" ;;
+  "")
+    if [ -e /var/run/docker.sock ]; then sock=/var/run/docker.sock
+    elif [ -e /run/docker.sock ]; then sock=/run/docker.sock
+    fi
+    ;;
+esac
+if ! command -v docker >/dev/null; then
+  if [ -n "$sock" ] && [ -e "$sock" ]; then
+    if [ ! -r "$sock" ] || [ ! -w "$sock" ]; then echo "Docker socket permission denied" >&2; exit 67; fi
+    echo "Docker daemon unreachable (CLI missing)" >&2; exit 75
+  fi
+  echo "Docker socket missing" >&2; exit 66
+fi
 if output=$(docker stats --all --no-stream --format '{{json .}}' 2>&1); then
   printf '%s' "$output"
 else
   case "$output" in
     *"unknown flag"*|*"template parsing error"*|*"not supported"*) echo "Docker CLI unsupported" >&2; exit 65 ;;
-    *) echo "Docker connection or permission failed" >&2; exit 75 ;;
+    *"permission denied"*|*"Permission denied"*|*"access denied"*) echo "Docker socket permission denied" >&2; exit 67 ;;
+    *"no such file or directory"*) echo "Docker socket missing" >&2; exit 66 ;;
+    *)
+      if [ -n "$sock" ] && [ -e "$sock" ] && { [ ! -r "$sock" ] || [ ! -w "$sock" ]; }; then
+        echo "Docker socket permission denied" >&2; exit 67
+      fi
+      echo "Docker daemon unreachable" >&2; exit 75
+      ;;
   esac
 fi"#
         }

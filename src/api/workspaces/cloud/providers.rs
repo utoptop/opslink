@@ -158,9 +158,11 @@ pub(super) async fn collect(a: &Account, rpc: &mut impl Rpc) -> AppResult<Invent
 }
 
 async fn cf_page(rpc: &mut impl Rpc, path: String) -> AppResult<Value> {
+    let hint = transport::cloudflare_permission_hint(&path);
     let v = rpc.call(Operation::Cloudflare(path)).await?;
     if v["success"] != true || !v["result"].is_array() && !v["result"].is_object() {
-        return Err(upstream());
+        let detail = transport::extract_cloudflare_error(&v, hint);
+        return Err(AppError::Upstream(detail));
     }
     Ok(v)
 }
@@ -190,10 +192,10 @@ fn next_cf(v: &Value, page: u64, size: u64) -> AppResult<bool> {
     Ok(count >= size)
 }
 async fn cloudflare(a: &Account, rpc: &mut impl Rpc, inv: &mut Inventory) -> AppResult<()> {
-    let filter = if a.region.is_empty() {
+    let filter = if a.account_id.is_empty() {
         String::new()
     } else {
-        format!("&account.id={}", a.region)
+        format!("&account.id={}", a.account_id)
     };
     let mut page = 1;
     loop {
@@ -202,7 +204,7 @@ async fn cloudflare(a: &Account, rpc: &mut impl Rpc, inv: &mut Inventory) -> App
             let id = text(&zone["id"])?;
             if id.len() != 32
                 || !id.bytes().all(|b| b.is_ascii_hexdigit())
-                || !a.region.is_empty() && zone["account"]["id"] != a.region
+                || !a.account_id.is_empty() && zone["account"]["id"] != a.account_id
             {
                 return Err(shape());
             }
@@ -250,7 +252,7 @@ async fn cloudflare(a: &Account, rpc: &mut impl Rpc, inv: &mut Inventory) -> App
         loop {
             let v = cf_page(
                 rpc,
-                format!("/accounts/{}/r2/buckets?per_page=100{cursor}", a.region),
+                format!("/accounts/{}/r2/buckets?per_page=100{cursor}", a.account_id),
             )
             .await?;
             for bucket in rows(&v["result"]["buckets"])? {

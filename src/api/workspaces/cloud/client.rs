@@ -190,9 +190,11 @@ fn read(
                     "name": redact_sensitive(&a.name),
                     "note": safe_note(a),
                     "region": if a.provider == "cloudflare" { "" } else { &a.region },
+                    "provider_account_id": if a.provider == "cloudflare" { &a.account_id } else { "" },
                     "enabled": a.enabled,
                     "allowed_levels": levels,
                     "status": a.status,
+                    "last_error": a.last_error,
                     "last_sync": a.last_sync,
                     "resource_count": a.count,
                 })
@@ -213,14 +215,22 @@ fn sync_status(a: &Account) -> Value {
             "synced" => Some(true),
             _ => None,
         });
-    let error = (success == Some(false)).then(|| match meta["error"].as_str() {
-        Some("UPSTREAM_ERROR") => {
-            "Cloud request failed. Check region, credentials and provider permissions."
+    let error = (success == Some(false)).then(|| {
+        if let Some(detail) = meta["error_detail"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return detail.to_owned();
         }
-        Some("VAULT_LOCKED") => "Vault locked",
-        Some("WORKSPACE_SCOPE") => "Cloud access denied",
-        Some("CONFLICT") => "Account changed while syncing",
-        _ => "Cloud sync failed",
+        match meta["error"].as_str() {
+            Some("UPSTREAM_ERROR") => {
+                "Cloud request failed. Check region, credentials and provider permissions.".into()
+            }
+            Some("VAULT_LOCKED") => "Vault locked".into(),
+            Some("WORKSPACE_SCOPE") => "Cloud access denied".into(),
+            Some("CONFLICT") => "Account changed while syncing".into(),
+            _ => "Cloud sync failed".into(),
+        }
     });
     json!({"account_id":a.id,"provider":a.provider,"status":a.status,"last_sync":a.last_sync,
         "success":success,"duration_ms":meta["duration_ms"].as_u64(),

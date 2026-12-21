@@ -35,11 +35,24 @@ type Credential = ClientPolicy & {
   last_used: number | null;
   turbo_until: number | null;
 };
+type CloudAccountSummary = {
+  account_id: string;
+  provider: string;
+  name: string;
+  region?: string;
+  provider_account_id?: string;
+  enabled: boolean;
+  status: string;
+  last_error?: string | null;
+  resource_count: number;
+};
 type Board = {
   authenticated?: boolean;
   vault_unlocked?: boolean;
   keys: Credential[];
   requests: Change[];
+  cloud_workspace?: string;
+  cloud_accounts?: CloudAccountSummary[];
   origin: string;
   server_time: number;
 };
@@ -524,6 +537,53 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                     ))}
                 </div>
               </fieldset>
+              <fieldset>
+                <legend>
+                  {t('关联工作空间与云账户', 'Associated workspace & cloud accounts')} ·{' '}
+                  <code>{board?.cloud_workspace || 'personal'}</code>
+                </legend>
+                <p>
+                  {t(
+                    '此处的全局客户端密钥默认绑定个人工作空间（personal）。团队空间的云账户请前往对应工作空间的「服务与密钥」签发 ows_ 密钥。',
+                    'Global client keys are scoped to the personal workspace by default. For team workspace cloud accounts, issue an ows_ key under that workspace.',
+                  )}
+                </p>
+                {board?.cloud_accounts?.length ? (
+                  <div className="ca-choices">
+                    {board.cloud_accounts.map((acc) => (
+                      <span
+                        key={acc.account_id}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.4rem',
+                          padding: '0.35rem 0.6rem',
+                          borderRadius: '6px',
+                          border: '1px solid var(--border, rgba(128,128,128,0.28))',
+                          fontSize: '0.85rem',
+                          opacity: acc.enabled ? 1 : 0.6,
+                        }}
+                      >
+                        <strong>{acc.name}</strong>
+                        <code>{acc.provider}</code>
+                        {acc.provider === 'cloudflare' && acc.provider_account_id && (
+                          <small>ID:{acc.provider_account_id.slice(0, 8)}…</small>
+                        )}
+                        <small>
+                          {acc.enabled ? acc.status : t('已停用', 'disabled')} · {acc.resource_count}
+                        </small>
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p>
+                    {t(
+                      '当前 personal 工作空间暂未绑定云账户，请前往「工作空间 → 云账户」统一添加 Cloudflare / 阿里云 / 腾讯云 / Netcup。',
+                      'No cloud accounts bound in the personal workspace yet. Add Cloudflare / Aliyun / Tencent / Netcup under Workspaces → Cloud accounts.',
+                    )}
+                  </p>
+                )}
+              </fieldset>
               {(scopes.includes('cloud.read') || scopes.includes('cloud.write')) && (
                 <p className={scopes.includes('cloud.write') ? 'ca-warning' : undefined}>
                   {t(
@@ -738,6 +798,23 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                       </strong>{' '}
                       · {k.scopes.map((s) => role[s] || s).join(' · ')}
                     </p>
+                    {(k.scopes.includes('cloud.read') || k.scopes.includes('cloud.write')) && (
+                      <small>
+                        {t('关联云空间', 'Cloud workspace')}: <code>{board.cloud_workspace || 'personal'}</code> ·{' '}
+                        {t(
+                          `可访问 ${board.cloud_accounts?.filter((a) => a.enabled).length ?? 0} 个已启用云账户`,
+                          `${board.cloud_accounts?.filter((a) => a.enabled).length ?? 0} enabled cloud accounts`,
+                        )}
+                        {board.cloud_accounts?.filter((a) => a.enabled).length
+                          ? ' (' +
+                            board.cloud_accounts
+                              .filter((a) => a.enabled)
+                              .map((a) => `${a.name}[${a.provider}]`)
+                              .join(', ') +
+                            ')'
+                          : ''}
+                      </small>
+                    )}
                     {!!k.tools?.length && <p>{k.tools.join(' · ')}</p>}
                     {Object.entries(k.actions || {}).map(([tool, ops]) => (
                       <small key={tool}>

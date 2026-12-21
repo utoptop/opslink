@@ -76,6 +76,9 @@ export function dockerState(status: string | undefined, zh: boolean) {
       return zh ? '连接失败' : 'Failed';
     case 'empty':
       return zh ? '暂无容器' : 'Empty';
+    case 'connected':
+    case 'available':
+      return zh ? '已连接' : 'Connected';
     default:
       return zh ? '不可用' : 'N/A';
   }

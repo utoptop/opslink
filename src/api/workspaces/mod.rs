@@ -22,6 +22,7 @@ pub(super) use cloud::client::{
     CloudCallPlan, client_cloud_accounts, client_cloud_auth, execute_cloud_call,
     prepare_cloud_call, redact_json,
 };
+pub(super) use cloud::migrate_legacy_cloudflare_keys;
 pub(crate) mod failover;
 mod inventory;
 mod plans;

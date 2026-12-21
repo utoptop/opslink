@@ -3,7 +3,6 @@ import {
   ArrowRight,
   ArrowUpRight,
   Check,
-  Cloud,
   ExternalLink,
   GitBranch,
   KeyRound,
@@ -369,11 +368,11 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
     <>
       <header className="proj-title">
         <div>
-          <h2>{t('密钥库', 'Secrets')}</h2>
+          <h2>{t('部署密钥库', 'Deployment secrets')}</h2>
           <p>
             {t(
-              '安全保管服务令牌和部署连接。保存后仅显示名称与验证时间。',
-              'Service tokens and deployment connections. Values are never shown after saving.',
+              '安全保管 Git / 部署凭据。保存后仅显示名称与验证时间。Cloudflare、阿里云、腾讯云、Netcup 等上游云凭据请统一在「工作空间 → 云账户」管理。',
+              'Deployment credentials only (Git / registry). Manage Cloudflare, Aliyun, Tencent and Netcup credentials centrally under Workspaces → Cloud accounts.',
             )}
           </p>
         </div>
@@ -405,7 +404,7 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
         )}
         {rows.map((k) => (
           <article className="proj-key" key={k.id}>
-            <span className="proj-icon">{k.kind === 'cloudflare' ? <Cloud /> : <GitBranch />}</span>
+            <span className="proj-icon"><GitBranch /></span>
             <div className="proj-name">
               <b>{k.label}</b>
               <p>
@@ -469,7 +468,6 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
               {t('服务商', 'Provider')}
               <select disabled={!!editing} value={kind} onChange={(e) => setKind(e.target.value as Kind)}>
                 <option value="github">GitHub</option>
-                <option value="cloudflare">Cloudflare</option>
               </select>
             </label>
             <label>
@@ -480,7 +478,7 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
                 maxLength={60}
                 defaultValue={editing?.label}
                 autoComplete="off"
-                placeholder={kind === 'github' ? 'GitHub · Production' : 'Cloudflare · DNS'}
+                placeholder="GitHub · Production"
               />
             </label>
             <label>
@@ -495,15 +493,10 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
               />
             </label>
             <p>
-              {kind === 'github'
-                ? t(
-                    '推荐细粒度令牌，仅授予目标仓库 Contents 读取权限。',
-                    'Use a fine-grained token with Contents read on selected repositories.',
-                  )
-                : t(
-                    '支持用户 API Token，验证时不会修改 DNS。',
-                    'User API tokens only. Verification never changes DNS records.',
-                  )}
+              {t(
+                '推荐细粒度令牌，仅授予目标仓库 Contents 读取权限。上游云厂商凭据请前往「工作空间 → 云账户」配置。',
+                'Use a fine-grained token with Contents read on selected repositories. Configure cloud provider credentials under Workspaces → Cloud accounts.',
+              )}
             </p>
             <button type="submit" className="proj-primary">
               {busy ? <Loader2 className="animate-spin" /> : <LockKeyhole />}

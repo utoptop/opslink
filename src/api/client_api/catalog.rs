@@ -239,11 +239,23 @@ pub(super) fn dynamic(name: &str) -> bool {
     ALL.iter()
         .any(|t| t.0 == name && (t.1 == "monitor" || t.0 == "hosts_list"))
 }
-fn is_writable_tool(k: &Key, t: &Tool) -> bool {
+fn is_queued_tool(k: &Key, t: &Tool) -> bool {
     t.4 || (t.0 == "cloud_api_call" && k.allows("cloud.write"))
 }
+fn is_mutating_tool(k: &Key, t: &Tool) -> bool {
+    match t.0 {
+        "terminal_send"
+        | "server_exec"
+        | "container_action"
+        | "compose_action"
+        | "postgres_action"
+        | "service_deploy" => true,
+        "cloud_api_call" => k.allows("cloud.write"),
+        _ => false,
+    }
+}
 pub(super) fn writable(k: &Key) -> bool {
-    ALL.iter().any(|t| is_writable_tool(k, t) && visible(k, t))
+    ALL.iter().any(|t| is_queued_tool(k, t) && visible(k, t))
 }
 fn action_field(name: &str) -> Option<&'static str> {
     match name {
@@ -381,11 +393,11 @@ pub(super) fn tools(k: &Key) -> Vec<Value> {
  if let Some(actions)=k.access.actions.get(t.0) && let Some(field)=action_field(t.0) {
     props[field]["enum"]=json!(actions);
  }
- let writable_tool = is_writable_tool(k, t);
- let effect = writable_tool || t.0 == "service_preview";
- let risk = if writable_tool {
+ let mutating = is_mutating_tool(k, t);
+ let read_only = !mutating;
+ let risk = if mutating {
      "high"
- } else if effect || matches!(t.1, "diagnose" | "network" | "terminal" | "logs") {
+ } else if t.4 || matches!(t.1, "diagnose" | "network" | "terminal" | "logs" | "deploy") {
      "moderate"
  } else {
      "low"
@@ -408,8 +420,8 @@ pub(super) fn tools(k: &Key) -> Vec<Value> {
  };
  json!({"name":t.0,"description":t.2,"inputSchema":{"type":"object","properties":props,"required":t.3,"additionalProperties":false},
  "outputSchema":protocol::output_schema(t.0),
- "_meta":{"scope":scope,"risk":risk,"approval":approval,"untrustedOutput":true},
- "annotations":{"readOnlyHint":!effect,"destructiveHint":writable_tool,"idempotentHint":!effect,"openWorldHint":true}})
+ "_meta":{"scope":scope,"risk":risk,"approval":approval,"writes":mutating,"destructive":mutating,"untrustedOutput":true},
+ "annotations":{"readOnlyHint":read_only,"destructiveHint":mutating,"idempotentHint":read_only,"openWorldHint":true}})
  }).collect()
 }
 pub(super) fn arg<'a>(v: &'a Value, f: &str) -> &'a str {
@@ -820,6 +832,11 @@ async fn read(st: &AppState, k: &Key, name: &str, h: &str, args: &Value) -> AppR
             crate::api::monitor::decorate_fleet(st, &mut items).await?;
             for item in &mut items {
                 item["docker_error"] = json!(crate::monitor::models::DockerStatus::safe_error(item["docker_error"].as_str()));
+                if item["docker_available"].as_bool() == Some(true)
+                    && matches!(item["docker_status"].as_str(), Some("available" | "empty" | "unknown") | None)
+                {
+                    item["docker_status"] = json!(crate::monitor::models::DockerStatus::Connected);
+                }
             }
             Ok(
                 json!({"hosts":items,"stale_after_secs":ttl,"generated_at":chrono::Utc::now().to_rfc3339()}),
@@ -930,7 +947,7 @@ async fn read(st: &AppState, k: &Key, name: &str, h: &str, args: &Value) -> AppR
                 }
                 ("service_logs", _) => {
                     let unit = arg(args, "unit");
-                    log_command = format!("journalctl --no-pager --quiet --output=short-iso --lines={lines} --unit={unit}");
+                    log_command = build_service_logs_command(unit, lines);
                     &log_command
                 }
                 ("compose_list", _) => "docker compose ls --all --format json",
@@ -941,6 +958,9 @@ async fn read(st: &AppState, k: &Key, name: &str, h: &str, args: &Value) -> AppR
             let res = ssh
                 .exec_command(command, Duration::from_secs(12), cap)
                 .await?;
+            if name == "service_logs" {
+                return interpret_service_logs(arg(args, "unit"), res);
+            }
             let mut output = if !filter.is_empty() {
                 clean_filtered(res, filter)
             } else {
@@ -950,14 +970,11 @@ async fn read(st: &AppState, k: &Key, name: &str, h: &str, args: &Value) -> AppR
                 use crate::monitor::models::DockerStatus;
                 output["docker_status"] = json!(match output["exit_code"].as_i64() {
                     Some(69) => DockerStatus::NotInstalled,
+                    Some(66) => DockerStatus::SocketMissing,
+                    Some(67) => DockerStatus::PermissionDenied,
                     Some(65) => DockerStatus::Unsupported,
-                    Some(75) => DockerStatus::ConnectionFailed,
-                    Some(0)
-                        if output["stdout"]
-                            .as_str()
-                            .is_some_and(|v| v.trim().is_empty()) =>
-                        DockerStatus::Empty,
-                    Some(0) => DockerStatus::Available,
+                    Some(75) => DockerStatus::DaemonUnreachable,
+                    Some(0) => DockerStatus::Connected,
                     _ => DockerStatus::Unknown,
                 });
             }
@@ -1257,6 +1274,51 @@ fn clean_filtered(out: crate::ssh::ExecOutput, filter: &str) -> Value {
     })
 }
 
+pub(super) fn build_service_logs_command(unit: &str, lines: u64) -> String {
+    format!(
+        "if command -v systemctl >/dev/null 2>&1; then \
+         ls_state=$(systemctl show --property=LoadState --value -- {unit} 2>/dev/null || true); \
+         if [ \"$ls_state\" = \"not-found\" ]; then printf 'OPSLINK_UNIT_NOT_FOUND\\n' >&2; exit 44; fi; \
+         fi; \
+         if ! command -v journalctl >/dev/null 2>&1; then printf 'OPSLINK_JOURNALCTL_MISSING\\n' >&2; exit 45; fi; \
+         journalctl --no-pager --quiet --output=short-iso --lines={lines} --unit={unit}"
+    )
+}
+
+pub(super) fn interpret_service_logs(
+    unit: &str,
+    res: crate::ssh::ExecOutput,
+) -> AppResult<Value> {
+    let stderr_plain = crate::ssh::plain(&res.stderr);
+    if res.exit_code == Some(44) || stderr_plain.contains("OPSLINK_UNIT_NOT_FOUND") {
+        return Err(AppError::NotFound(format!(
+            "Systemd unit not found: {unit}"
+        )));
+    }
+    if res.exit_code == Some(45) || stderr_plain.contains("OPSLINK_JOURNALCTL_MISSING") {
+        return Err(AppError::Structured {
+            status: StatusCode::BAD_REQUEST,
+            code: "DEPENDENCY_MISSING".into(),
+            message: "journalctl is not available on this host".into(),
+            details: json!({"missing_command": "journalctl"}),
+        });
+    }
+    Ok(clean(res))
+}
+
+struct JobLogRow {
+    id: i64,
+    kind: String,
+    target: String,
+    started: i64,
+    finished: Option<i64>,
+    status: String,
+    report: String,
+    resolved_host: Option<String>,
+    client_req: Option<(String, String, String, Option<String>, Option<i64>, bool)>,
+    child_report: Option<String>,
+}
+
 async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) -> AppResult<Value> {
     let job_id = args["job_id"]
         .as_i64()
@@ -1267,7 +1329,8 @@ async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) 
     let filter = arg(args, "filter").to_owned();
     let host_filter_owned = host_filter.to_owned();
     let key = k.clone();
-    st.db
+    let row = st
+        .db
         .with_conn(move |c| {
             let (id, kind, target, started, finished, status, report): (
                 i64,
@@ -1334,32 +1397,161 @@ async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) 
                 return Err(denied());
             }
 
-            let plain = redact_sensitive(&crate::ssh::plain(&report));
-            let filtered = if filter.is_empty() {
-                plain
-            } else {
-                filter_lines(&plain, &filter)
-            };
-            let lines_vec: Vec<&str> = filtered.lines().collect();
-            let skip = lines_vec.len().saturating_sub(tail);
-            let tailed = lines_vec[skip..].join("\n");
-            let total_bytes = tailed.len();
-            let (content, cut) = bound_utf8(&tailed, 32_768);
-            let returned_bytes = content.len();
-            Ok(json!({
-                "job_id": id,
-                "kind": kind,
-                "host_id": resolved_host,
-                "target": redact_sensitive(&target),
-                "status": status,
-                "started": started,
-                "finished": finished,
-                "log": content,
-                "truncated": skip > 0 || cut,
-                "total_bytes": total_bytes,
-                "returned_bytes": returned_bytes,
-                "untrusted": true
-            }))
+            let api_req_id = report
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("API · "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mut client_req = None;
+            let mut child_report = None;
+            if let Some(req_id) = api_req_id {
+                if let Some((rid, rkid, rhost, result, child_job, svc, owner)) = c
+                    .query_row(
+                        "SELECT r.id,r.key_id,r.host_id,r.result,r.child_job,r.svc,k.owner \
+                         FROM client_requests r JOIN client_keys k ON k.id=r.key_id WHERE r.id=?",
+                        [req_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<i64>>(4)?,
+                                r.get::<_, bool>(5)?,
+                                r.get::<_, String>(6)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                {
+                    if owner == key.owner {
+                        if let Some(cj) = child_job {
+                            child_report = c
+                                .query_row("SELECT report FROM jobs WHERE id=?", [cj], |r| {
+                                    r.get::<_, String>(0)
+                                })
+                                .optional()?
+                                .filter(|s| !s.trim().is_empty());
+                        }
+                        client_req = Some((rid, rkid, rhost, result, child_job, svc));
+                    }
+                }
+            }
+
+            Ok(JobLogRow {
+                id,
+                kind,
+                target,
+                started,
+                finished,
+                status,
+                report,
+                resolved_host,
+                client_req,
+                child_report,
+            })
         })
-        .await
+        .await?;
+
+    let mut stdout_val: Option<String> = None;
+    let mut stderr_val: Option<String> = None;
+    let mut exit_code_val: Option<i64> = None;
+    let mut result_locked = false;
+
+    let raw_log = if let Some((rid, rkid, rhost, cipher_opt, _child_job, svc)) = row.client_req {
+        let decrypted = if let Some(ref cipher) = cipher_opt {
+            let v = actions::decrypt_request_result(st, &rkid, &rhost, &rid, cipher, svc).await;
+            if v.is_none() {
+                result_locked = true;
+            }
+            v
+        } else {
+            None
+        };
+        if let Some(ref val) = decrypted {
+            let (out, err, code, combined) = actions::format_client_job_output(val);
+            stdout_val = Some(out);
+            stderr_val = Some(err);
+            exit_code_val = code;
+            if !combined.trim().is_empty() {
+                combined
+            } else if let Some(ref cr) = row.child_report {
+                redact_sensitive(&crate::ssh::plain(cr))
+            } else {
+                String::new()
+            }
+        } else if let Some(ref cr) = row.child_report {
+            redact_sensitive(&crate::ssh::plain(cr))
+        } else {
+            // Strip bare "API · <id>" header if persisted output lines follow it.
+            let body = row
+                .report
+                .split_once('\n')
+                .map(|(_, rest)| rest)
+                .unwrap_or("");
+            redact_sensitive(&crate::ssh::plain(body))
+        }
+    } else if row
+        .report
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with("API · "))
+    {
+        let body = row
+            .report
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        redact_sensitive(&crate::ssh::plain(body))
+    } else {
+        redact_sensitive(&crate::ssh::plain(&row.report))
+    };
+
+    let filtered = if filter.is_empty() {
+        raw_log
+    } else {
+        filter_lines(&raw_log, &filter)
+    };
+    let lines_vec: Vec<&str> = filtered.lines().collect();
+    let skip = lines_vec.len().saturating_sub(tail);
+    let tailed = lines_vec[skip..].join("\n");
+    let total_bytes = tailed.len();
+    let (content, cut) = bound_utf8(&tailed, 32_768);
+    let returned_bytes = content.len();
+    let (stdout_out, stdout_cut) = match stdout_val {
+        Some(s) => {
+            let f = if filter.is_empty() { s } else { filter_lines(&s, &filter) };
+            let (b, c) = bound_utf8(&f, 32_768);
+            (Some(b), c)
+        }
+        None => (None, false),
+    };
+    let (stderr_out, stderr_cut) = match stderr_val {
+        Some(s) => {
+            let f = if filter.is_empty() { s } else { filter_lines(&s, &filter) };
+            let (b, c) = bound_utf8(&f, 32_768);
+            (Some(b), c)
+        }
+        None => (None, false),
+    };
+    Ok(json!({
+        "job_id": row.id,
+        "kind": row.kind,
+        "host_id": row.resolved_host,
+        "target": redact_sensitive(&row.target),
+        "status": row.status,
+        "started": row.started,
+        "finished": row.finished,
+        "log": content,
+        "stdout": stdout_out,
+        "stderr": stderr_out,
+        "exit_code": exit_code_val,
+        "result_locked": result_locked,
+        "truncated": skip > 0 || cut || stdout_cut || stderr_cut,
+        "total_bytes": total_bytes,
+        "returned_bytes": returned_bytes,
+        "untrusted": true
+    }))
 }

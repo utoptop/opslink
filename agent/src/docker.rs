@@ -87,11 +87,17 @@ fn resolve_endpoint() -> Result<Endpoint, DockerErr> {
 }
 
 fn classify_io(err: &io::Error) -> DockerErr {
-    match err.kind() {
-        io::ErrorKind::NotFound => DockerErr::SocketMissing,
-        io::ErrorKind::PermissionDenied => DockerErr::PermissionDenied,
-        _ => DockerErr::DaemonUnreachable,
+    if matches!(err.kind(), io::ErrorKind::PermissionDenied)
+        || matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+    {
+        return DockerErr::PermissionDenied;
     }
+    if matches!(err.kind(), io::ErrorKind::NotFound)
+        || matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+    {
+        return DockerErr::SocketMissing;
+    }
+    DockerErr::DaemonUnreachable
 }
 
 fn connect_unix(socket: &str) -> Result<UnixStream, DockerErr> {
@@ -574,5 +580,44 @@ mod tests {
         assert!(stats("id", &v, None).unwrap().starts_with("id\t\t"));
         assert_eq!(created(&json!(0)).unwrap(), "1970-01-01 00:00:00 +0000 UTC");
         assert_eq!(clean("name\t\nraw"), "nameraw");
+    }
+
+    #[test]
+    fn classify_io_and_permission_denied_socket() {
+        assert_eq!(
+            classify_io(&io::Error::from_raw_os_error(libc::EACCES)),
+            DockerErr::PermissionDenied
+        );
+        assert_eq!(
+            classify_io(&io::Error::from_raw_os_error(libc::EPERM)),
+            DockerErr::PermissionDenied
+        );
+        assert_eq!(
+            classify_io(&io::Error::from_raw_os_error(libc::ENOENT)),
+            DockerErr::SocketMissing
+        );
+        assert_eq!(
+            classify_io(&io::Error::from_raw_os_error(libc::ECONNREFUSED)),
+            DockerErr::DaemonUnreachable
+        );
+        assert_eq!(DockerErr::PermissionDenied.marker(), "DOCKER_PERMISSION_DENIED");
+        assert_eq!(DockerErr::SocketMissing.marker(), "DOCKER_SOCKET_MISSING");
+        assert_eq!(DockerErr::DaemonUnreachable.marker(), "DOCKER_DAEMON_UNREACHABLE");
+
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
+            let path = format!("/tmp/opslink-denied-{}.sock", std::process::id());
+            let _ = std::fs::remove_file(&path);
+            let _listener = UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = report(
+                &Endpoint::Unix(path.clone()),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap_err();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(err, DockerErr::PermissionDenied);
+        }
     }
 }

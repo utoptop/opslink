@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{runtime::Handle, time::timeout};
 
-const VERSION: i64 = 23;
+const VERSION: i64 = 24;
 const BATCH: usize = 48;
 type Result<T> = anyhow::Result<T>;
 pub(super) struct Store {

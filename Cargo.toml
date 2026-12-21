@@ -1,6 +1,6 @@
 [package]
 name = "aegis-ssh"
-version = "3.0.4"
+version = "3.0.5"
 edition = "2024"
 description = "High-performance, low-memory self-hosted SSH ops and AI collaboration platform"
 license = "MIT"

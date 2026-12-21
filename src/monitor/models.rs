@@ -107,7 +107,8 @@ pub enum DockerStatus {
     DaemonUnreachable,
     ConnectionFailed,
     Empty,
-    Available,
+    #[serde(alias = "available")]
+    Connected,
 }
 
 impl DockerStatus {
@@ -144,15 +145,13 @@ impl DockerStatus {
             .find(|value| Some(*value) == message)
     }
 
-    pub fn from_sample(available: Option<bool>, error: Option<&str>, count: Option<usize>) -> Self {
-        match (available, error, count) {
-            (Some(true), _, Some(0)) => Self::Empty,
-            (Some(true), _, Some(_)) => Self::Available,
-            (Some(false), Some("未发现 Docker CLI"), _) => Self::NotInstalled,
+    pub fn from_sample(available: Option<bool>, error: Option<&str>, _count: Option<usize>) -> Self {
+        match (available, error) {
+            (Some(true), _) => Self::Connected,
+            (Some(false), Some("未发现 Docker CLI")) => Self::NotInstalled,
             (
                 Some(false),
                 Some("Docker 套接字未挂载或不存在" | "未找到 Docker 套接字或连接配置文件"),
-                _,
             ) => Self::SocketMissing,
             (
                 Some(false),
@@ -160,7 +159,6 @@ impl DockerStatus {
                     "Docker 套接字无访问权限，请检查属组或挂载权限"
                     | "Docker 访问被拒绝，请检查采集用户的套接字权限",
                 ),
-                _,
             ) => Self::PermissionDenied,
             (
                 Some(false),
@@ -168,16 +166,16 @@ impl DockerStatus {
                     "无法连接 Docker 守护进程，请检查服务是否运行"
                     | "无法连接 Docker 守护进程，请检查服务和连接地址"
                     | "Docker 端点拒绝连接，请检查守护进程"
-                    | "Docker 连接或查询超时",
+                    | "Docker 连接或查询超时"
+                    | "Docker 守护进程不可用或无权限",
                 ),
-                _,
             ) => Self::DaemonUnreachable,
-            (Some(false), Some(reason), _)
+            (Some(false), Some(reason))
                 if Self::CONNECTION_ERRORS.iter().any(|(_, msg)| *msg == reason) =>
             {
                 Self::ConnectionFailed
             }
-            (Some(false), Some("当前平台或 Docker CLI 不支持采集"), _) => {
+            (Some(false), Some("当前平台或 Docker CLI 不支持采集")) => {
                 Self::Unsupported
             }
             _ => Self::Unknown,
@@ -202,7 +200,12 @@ impl HostSnapshot {
     }
 
     pub fn normalize_cached(mut self) -> Self {
-        if self.docker_available || self.docker_status == DockerStatus::Unknown {
+        if self.docker_available
+            || matches!(
+                self.docker_status,
+                DockerStatus::Unknown | DockerStatus::Empty
+            )
+        {
             self.docker_status = DockerStatus::from_sample(
                 Some(self.docker_available),
                 self.docker_error

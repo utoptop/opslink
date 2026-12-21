@@ -1,5 +1,14 @@
 # 变更记录
 
+## 3.0.5
+
+- 统一上游云服务商配置入口：彻底移除「项目与密钥 → 密钥库」中的 Cloudflare 入口，内置一次性迁移逻辑在凭据库解锁后将存量 `project_keys` 中的 Cloudflare 令牌平滑迁移至 `personal` 工作空间 `ws_cloud_accounts`。
+- 新增数据库迁移 v24，为 Cloudflare 独立规范的 `account_id` 字段（不再借用 `region`，同时保持历史密文 AAD 兼容）；Cloudflare Token 测试/校验自动兼容用户级（`/user/tokens/verify`）与账户级（`/accounts/{account_id}/tokens/verify`）；同步失败持久化并在云账户页直接展示具体错误摘要（如缺少 `Zone:DNS:Read`）。
+- 在全局「API 与客户端」Key 编辑与列表页可视化展示关联工作空间（默认 `personal`）及可访问的云账户列表。
+- `GET /api/v1/client/openapi.json` 支持携带 `Authorization: Bearer <key>` 按实际权限动态过滤仅返回已授权工具，无鉴权访问时在操作 `description` 中明确标注所需 scope；全面修正全部 31 个工具的 `readOnlyHint` / `destructiveHint`（修复 `file_read`、`file_list`、`service_preview` 被误标为写/破坏性操作的问题）。
+- 修复 Rust Agent 与后端的 Docker Socket 状态探测，直接探测 `/var/run/docker.sock` 并准确区分 `connected` / `socket_missing` / `permission_denied` / `daemon_unreachable`，杜绝把 socket 权限不足误报成 `not_installed`。
+- 修复 `job_logs`（解密并脱敏返回真实 `stdout`/`stderr`，不再只返回 `API · <id>` 占位符，上限 32 KiB）与 `service_logs`（systemd unit 不存在时明确返回 `404 NOT_FOUND`）。
+
 ## 3.0.4
 
 - 修复现有个人 Key 与工作空间 Service Account（含静态主机绑定及旧工具白名单）编辑 `cloud.read` / `cloud.write` 后仍 403 或看不到云工具的问题，修改后服务端即时生效，MCP `tools/list` 与 `/client/tools` 动态暴露 `cloud_accounts_list` 与 `cloud_api_call`。

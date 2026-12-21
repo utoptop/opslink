@@ -47,6 +47,106 @@ pub(super) async fn wait(st: &AppState, k: &Key, request_id: &str) -> AppResult<
         }
     }
 }
+pub(super) async fn decrypt_request_result(
+    st: &AppState,
+    key: &str,
+    host: &str,
+    id: &str,
+    cipher: &str,
+    svc: bool,
+) -> Option<Value> {
+    if let Some(envelope) = cipher.strip_prefix("out1:") {
+        let secret = crate::security::unattended::output_key(st, key, host, id, false)
+            .await
+            .ok()??;
+        let plain = crate::security::vault::VaultManager::service(secret.clone())
+            .decrypt(format!("client-result:{id}").as_bytes(), envelope)
+            .await
+            .ok()?;
+        let active = crate::security::unattended::output_key(st, key, host, id, false)
+            .await
+            .ok()??;
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(&active[..], &secret[..])) {
+            return None;
+        }
+        return serde_json::from_str(&plain).ok();
+    }
+    let rec = json!({"key_id": key, "host_id": host, "svc": svc});
+    let scope = policy::for_record(st, &rec).await.ok()?;
+    let auth_epoch = scope.vault.epoch().await?;
+    let plain = scope
+        .vault
+        .decrypt(format!("client-result:{id}").as_bytes(), cipher)
+        .await
+        .ok()?;
+    if svc {
+        crate::security::unattended::verify(&scope, key, host, &auth_epoch)
+            .await
+            .ok()?;
+    } else if st.vault.epoch().await.as_ref() != Some(&auth_epoch) {
+        return None;
+    }
+    serde_json::from_str(&plain).ok()
+}
+
+pub(super) fn format_client_job_output(report: &Value) -> (String, String, Option<i64>, String) {
+    let clean_text = |s: &str| crate::ai::redactor::redact_sensitive(&crate::ssh::plain(s));
+    let stdout = report["stdout"]
+        .as_str()
+        .map(clean_text)
+        .unwrap_or_default();
+    let stderr = report["stderr"]
+        .as_str()
+        .map(clean_text)
+        .unwrap_or_default();
+    let exit_code = report["exit_code"].as_i64();
+    let mut combined = String::new();
+    if !stdout.is_empty() {
+        combined.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        if !stdout.is_empty() {
+            combined.push_str("[stderr]\n");
+        }
+        combined.push_str(&stderr);
+    }
+    if combined.is_empty() {
+        if let Some(msg) = report["message"].as_str().filter(|s| !s.is_empty()) {
+            combined = clean_text(msg);
+        } else if let Some(body) = report.get("body").filter(|v| !v.is_null()) {
+            let mut copy = body.clone();
+            crate::api::workspaces::redact_json(&mut copy);
+            combined = clean_text(&copy.to_string());
+        } else if let Some(err) = report["error"].as_str().filter(|s| !s.is_empty()) {
+            combined = clean_text(err);
+        } else if let Some(out) = report["outcome"].as_str().filter(|s| !s.is_empty()) {
+            combined = format!("outcome: {out}");
+        }
+    }
+    (stdout, stderr, exit_code, combined)
+}
+
+fn format_persisted_job_report(req_id: &str, tool: &str, report: &Value) -> String {
+    let header = format!("API · {req_id}");
+    if matches!(tool, "file_read" | "file_list") {
+        return header;
+    }
+    let (_, _, _, combined) = format_client_job_output(report);
+    if combined.trim().is_empty() {
+        return header;
+    }
+    let max_body = 32_768usize.saturating_sub(header.len() + 1);
+    let end = if combined.len() <= max_body {
+        combined.len()
+    } else {
+        combined.floor_char_boundary(max_body)
+    };
+    format!("{header}\n{}", &combined[..end])
+}
+
 pub(super) async fn report(
     st: &AppState,
     key: &str,
@@ -567,12 +667,13 @@ fn worker(st: AppState, req: Request, epoch: String) {
         if encoded.is_none() && status == "success" {
             status = "unknown";
         }
+        let persisted_job_report = format_persisted_job_report(&req.id, &req.tool, &report);
         let res=st.db.with_conn(move|c|{
     let tx=c.unchecked_transaction()?;
     if tx.execute("UPDATE client_requests SET status=?1,phase=?2,finished=unixepoch(),result=?3 WHERE id=?4 AND status='running' AND phase IS NULL",params![if status=="timeout"{"unknown"}else{status},(status=="timeout").then_some("timeout"),encoded,req.id])?!=1{return Ok(())}
     if let Some(user)=tx.query_row("SELECT owner FROM client_keys WHERE id=?",[&req.kid],|r|r.get::<_,String>(0)).optional()?{
       audit(&tx,&req.kid,&user,&req.tool,Some(&req.host),status)?;
-      tx.execute("INSERT INTO jobs(kind,target,actor,finished,status,report) VALUES(?,?,?,unixepoch(),?,?)",params![format!("client.{}",req.tool),req.host,user,status,format!("API · {}",req.id)])?;
+      tx.execute("INSERT INTO jobs(kind,target,actor,finished,status,report) VALUES(?,?,?,unixepoch(),?,?)",params![format!("client.{}",req.tool),req.host,user,status,persisted_job_report])?;
     }
     tx.commit()?;Ok(())
    }).await;

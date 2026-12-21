@@ -9,6 +9,7 @@ use crate::monitor::models::{
 /// existing pooled SSH connection. Zero agent installed on target hosts.
 pub const MONITOR_SAMPLE_SCRIPT: &str = r#"
 export LC_ALL=C
+export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"
 printf '===AEGIS_OS===\n'
 uname -srm 2>/dev/null || true
 case $(uname -s) in
@@ -77,6 +78,16 @@ printf '===AEGIS_DOCKER===\n'
 docker_read() {
   if command -v timeout >/dev/null 2>&1; then timeout 4 docker "$@"; else docker "$@"; fi
 }
+docker_sock=""
+case "${DOCKER_HOST:-}" in
+  unix://*) docker_sock="${DOCKER_HOST#unix://}" ;;
+  /*) docker_sock="$DOCKER_HOST" ;;
+  "")
+    if [ -e /var/run/docker.sock ]; then docker_sock=/var/run/docker.sock
+    elif [ -e /run/docker.sock ]; then docker_sock=/run/docker.sock
+    fi
+    ;;
+esac
 if command -v docker >/dev/null 2>&1; then
   if ps_out=$(docker_read ps -a --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}\t{{.CreatedAt}}' 2>&1); then
     printf 'DOCKER_OK\n'
@@ -91,19 +102,42 @@ if command -v docker >/dev/null 2>&1; then
     fi
   else
     case "$?:$ps_out" in
-      124:*|137:*|*"timed out"*|*"timeout"*|*"deadline exceeded"*) echo DOCKER_ERR_TIMEOUT ;;
-      *"permission denied"*|*"Permission denied"*|*"access denied"*) echo DOCKER_ERR_DENIED ;;
-      *"connection refused"*) echo DOCKER_ERR_REFUSED ;;
+      124:*|137:*|*"timed out"*|*"timeout"*|*"deadline exceeded"*) echo DOCKER_DAEMON_UNREACHABLE ;;
+      *"permission denied"*|*"Permission denied"*|*"access denied"*|*"EACCES"*) echo DOCKER_PERMISSION_DENIED ;;
       *"x509:"*|*"tls:"*) echo DOCKER_ERR_TLS ;;
       *"context "*"not found"*) echo DOCKER_ERR_CONTEXT ;;
-      *"no such file or directory"*) echo DOCKER_ERR_MISSING ;;
-      *"Cannot connect to the Docker daemon"*) echo DOCKER_ERR_DAEMON ;;
       *"unknown flag"*|*"template parsing error"*|*"not supported"*) echo DOCKER_UNSUPPORTED ;;
-      *) echo DOCKER_ERR ;;
+      *"no such file or directory"*)
+        if [ -n "$docker_sock" ] && [ -e "$docker_sock" ]; then
+          if [ ! -r "$docker_sock" ] || [ ! -w "$docker_sock" ]; then echo DOCKER_PERMISSION_DENIED; else echo DOCKER_DAEMON_UNREACHABLE; fi
+        else
+          echo DOCKER_SOCKET_MISSING
+        fi
+        ;;
+      *"connection refused"*|*"Cannot connect to the Docker daemon"*)
+        if [ -n "$docker_sock" ] && [ -e "$docker_sock" ] && { [ ! -r "$docker_sock" ] || [ ! -w "$docker_sock" ]; }; then
+          echo DOCKER_PERMISSION_DENIED
+        else
+          echo DOCKER_DAEMON_UNREACHABLE
+        fi
+        ;;
+      *)
+        if [ -n "$docker_sock" ] && [ -e "$docker_sock" ] && { [ ! -r "$docker_sock" ] || [ ! -w "$docker_sock" ]; }; then
+          echo DOCKER_PERMISSION_DENIED
+        else
+          echo DOCKER_DAEMON_UNREACHABLE
+        fi
+        ;;
     esac
   fi
+elif [ -n "$docker_sock" ] && [ -e "$docker_sock" ]; then
+  if [ ! -r "$docker_sock" ] || [ ! -w "$docker_sock" ]; then
+    printf 'DOCKER_PERMISSION_DENIED\n'
+  else
+    printf 'DOCKER_DAEMON_UNREACHABLE\n'
+  fi
 else
-  printf 'DOCKER_NONE\n'
+  printf 'DOCKER_SOCKET_MISSING\n'
 fi
 "#;
 
@@ -1034,7 +1068,7 @@ DOCKER_NONE"#;
     }
 
     #[test]
-    fn docker_states_keep_empty_distinct_from_unknown() {
+    fn docker_states_keep_connected_and_socket_errors_distinct() {
         use crate::monitor::models::DockerStatus::*;
         for (raw, expected) in [
             ("DOCKER_NONE", NotInstalled),
@@ -1042,25 +1076,35 @@ DOCKER_NONE"#;
             ("DOCKER_PERMISSION_DENIED", PermissionDenied),
             ("DOCKER_DAEMON_UNREACHABLE", DaemonUnreachable),
             ("DOCKER_UNSUPPORTED", Unsupported),
-            ("DOCKER_ERR", ConnectionFailed),
-            ("DOCKER_OK", Empty),
+            ("DOCKER_ERR", DaemonUnreachable),
+            ("DOCKER_OK", Connected),
             ("DOCKER_OK\ninvalid", Unknown),
             ("", Unknown),
         ] {
             let data = format!("===AEGIS_DOCKER===\n{raw}");
             let (parsed, _) =
                 parse_sample_output("fixture", &data, None, "a".into(), Instant::now());
-            assert_eq!(parsed.docker_status, expected);
-            assert_eq!(parsed.docker_available, expected == Empty);
+            assert_eq!(parsed.docker_status, expected, "raw={raw}");
+            assert_eq!(parsed.docker_available, expected == Connected);
         }
         let (parsed, _) =
             parse_sample_output("fixture", SAMPLE_1, None, "a".into(), Instant::now());
+        assert_eq!(parsed.docker_status, Connected);
         let mut old = serde_json::json!(parsed);
         old.as_object_mut().unwrap().remove("docker_status");
         let legacy = serde_json::from_value::<HostSnapshot>(old)
             .unwrap()
             .normalize_cached();
-        assert_eq!(legacy.docker_status, Available);
+        assert_eq!(legacy.docker_status, Connected);
+        // Legacy serialized "available" deserializes to Connected.
+        let mut legacy_avail = serde_json::json!(parsed);
+        legacy_avail["docker_status"] = serde_json::json!("available");
+        assert_eq!(
+            serde_json::from_value::<HostSnapshot>(legacy_avail)
+                .unwrap()
+                .docker_status,
+            Connected
+        );
     }
 
     #[test]
@@ -1095,25 +1139,61 @@ DOCKER_NONE"#;
         let body = MONITOR_SAMPLE_SCRIPT.split_once("docker_read()").unwrap().1;
         let script = format!("docker() {{ echo \"$MESSAGE\" >&2; return \"$CODE\"; }}\ndocker_read(){body}");
         for (why, code, marker, expected) in [
-            ("permission denied", "1", "DENIED", DockerStatus::PermissionDenied),
-            ("connection refused", "1", "REFUSED", DockerStatus::DaemonUnreachable),
-            ("no such file or directory", "1", "MISSING", DockerStatus::SocketMissing),
-            ("x509:", "1", "TLS", DockerStatus::ConnectionFailed),
-            ("", "124", "TIMEOUT", DockerStatus::DaemonUnreachable),
-            ("Cannot connect to the Docker daemon", "1", "DAEMON", DockerStatus::DaemonUnreachable),
+            ("permission denied", "1", "DOCKER_PERMISSION_DENIED", DockerStatus::PermissionDenied),
+            ("connection refused", "1", "DOCKER_DAEMON_UNREACHABLE", DockerStatus::DaemonUnreachable),
+            ("no such file or directory", "1", "DOCKER_SOCKET_MISSING", DockerStatus::SocketMissing),
+            ("x509:", "1", "DOCKER_ERR_TLS", DockerStatus::ConnectionFailed),
+            ("", "124", "DOCKER_DAEMON_UNREACHABLE", DockerStatus::DaemonUnreachable),
+            ("Cannot connect to the Docker daemon", "1", "DOCKER_DAEMON_UNREACHABLE", DockerStatus::DaemonUnreachable),
         ] {
             let out = std::process::Command::new("/bin/sh")
                 .args(["-c", &script.replace("command -v timeout", "command -v nonexistent_fixture_timeout")])
+                .env("DOCKER_HOST", "unix:///tmp/opslink-nonexistent-docker-sock-305")
                 .env("MESSAGE", format!("{why} https://user:canary@example.test"))
                 .env("CODE", code).output().unwrap();
             assert!(out.status.success());
             let label = String::from_utf8(out.stdout).unwrap();
-            assert_eq!(label.trim(), format!("DOCKER_ERR_{marker}"));
+            assert_eq!(label.trim(), marker, "why={why}");
             let (_, error, _) = parse_docker(&label, "");
             assert!(DockerStatus::safe_error(error.as_deref()).is_some());
             assert_eq!(DockerStatus::from_sample(Some(false), error.as_deref(), None), expected);
+            assert_ne!(expected, DockerStatus::NotInstalled);
         }
         assert!(DockerStatus::safe_error(Some("Docker credential canary")).is_none());
+
+        // Missing docker CLI with an unreadable socket must report permission_denied, never not_installed.
+        let sock_path = format!("/tmp/opslink-denied-probe-{}.sock", std::process::id());
+        let _ = std::fs::remove_file(&sock_path);
+        std::fs::write(&sock_path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let no_cli_script = format!(
+            "docker_read(){}",
+            body.replace("command -v docker", "command -v nonexistent_docker_cli_305")
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &no_cli_script])
+            .env("DOCKER_HOST", format!("unix://{sock_path}"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let marker = String::from_utf8(out.stdout).unwrap();
+        let (_, error, _) = parse_docker(&marker, "");
+        let status = DockerStatus::from_sample(Some(false), error.as_deref(), None);
+        let is_root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .is_some_and(|s| s.trim() == "0");
+        if !is_root {
+            assert_eq!(marker.trim(), "DOCKER_PERMISSION_DENIED");
+            assert_eq!(status, DockerStatus::PermissionDenied);
+        }
+        assert_ne!(status, DockerStatus::NotInstalled);
     }
 
     #[test]

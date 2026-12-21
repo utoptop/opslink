@@ -227,6 +227,7 @@ export interface HostSnapshot {
     | 'daemon_unreachable'
     | 'connection_failed'
     | 'empty'
+    | 'connected'
     | 'available';
   docker_error: string | null;
   containers: ContainerInfo[];

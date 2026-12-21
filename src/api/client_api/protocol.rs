@@ -14,7 +14,9 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 mod schemas;
-pub(super) use schemas::{gemini, openai, openapi, output_schema};
+pub(super) use schemas::{gemini, openai, openapi_filtered, output_schema};
+#[cfg(test)]
+pub(super) use schemas::openapi;
 
 const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";

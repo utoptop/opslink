@@ -66,6 +66,11 @@ fn history(c: &Connection) -> AppResult<Value> {
     Ok(json!({"keys":keys,"releases":releases}))
 }
 async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
+    let _ = crate::api::workspaces::migrate_legacy_cloudflare_keys(
+        &st,
+        &auth.session.identity.username,
+    )
+    .await;
     let mut data = st.db.with_conn(history).await?;
     let details = github::overview(&st, &auth).await?;
     data["github_enabled"] = details["enabled"].clone();
@@ -118,7 +123,12 @@ async fn save_key(
     let value = Zeroizing::new(token);
     let label = label.trim().to_owned();
     let raw = value.trim();
-    if !matches!(kind.as_str(), "github" | "cloudflare")
+    if kind == "cloudflare" {
+        return Err(bad(
+            "云服务凭据请统一在「工作空间 → 云账户」配置与管理，密钥库仅保留部署凭据",
+        ));
+    }
+    if kind != "github"
         || label.is_empty()
         || label.chars().count() > 60
         || label.chars().any(char::is_control)
@@ -198,7 +208,6 @@ async fn remove_key(
 }
 
 struct Credential {
-    kind: String,
     version: i64,
     token: Zeroizing<String>,
 }
@@ -235,7 +244,6 @@ async fn credential(st: &AppState, id: &str, required: Option<&str>) -> AppResul
         token
     };
     Ok(Credential {
-        kind,
         version,
         token,
     })
@@ -283,15 +291,12 @@ async fn verify(
 ) -> AppResult<Json<Value>> {
     // Explicit verification refreshes installation permissions after GitHub changes.
     github::forget_tokens(&st, &id).await;
-    let key = credential(&st, &id, None).await?;
-    let github = key.kind == "github";
+    let key = credential(&st, &id, Some("github")).await?;
     let app = id.starts_with("app-");
     let endpoint = if app {
         "https://api.github.com/installation/repositories?per_page=1"
-    } else if github {
-        "https://api.github.com/user"
     } else {
-        "https://api.cloudflare.com/client/v4/user/tokens/verify"
+        "https://api.github.com/user"
     };
     let res = client()?
         .get(endpoint)
@@ -303,10 +308,8 @@ async fn verify(
     let value = read_json(res).await?;
     if !(if app {
         value["repositories"].is_array()
-    } else if github {
-        value["id"].is_number()
     } else {
-        value["success"] == true && value["result"]["status"] == "active"
+        value["id"].is_number()
     }) {
         return Err(bad("令牌未通过服务商验证"));
     }

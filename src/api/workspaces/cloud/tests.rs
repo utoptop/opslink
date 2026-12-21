@@ -37,6 +37,7 @@ fn account(provider: &str, extra: &[&str]) -> Account {
         name: "Fixture".into(),
         provider: provider.into(),
         region: "".into(),
+        account_id: "".into(),
         extra: extra.iter().map(|s| s.to_string()).collect(),
         enabled: true,
         version: 1,
@@ -44,6 +45,7 @@ fn account(provider: &str, extra: &[&str]) -> Account {
         last_sync: None,
         next_sync: 0,
         status: "unverified".into(),
+        last_error: None,
         delegated: true,
         service_id: None,
         interval_secs: 0,
@@ -55,8 +57,8 @@ fn account(provider: &str, extra: &[&str]) -> Account {
 #[tokio::test]
 async fn cloudflare_dns_and_r2_cursor_are_bounded() -> AppResult<()> {
     let mut a = account("cloudflare", &["r2"]);
-    a.region = "b".repeat(32);
-    let zone = json!({"success":true,"result":[{"id":"a".repeat(32),"account":{"id":a.region},"name":"example.org"}]});
+    a.account_id = "b".repeat(32);
+    let zone = json!({"success":true,"result":[{"id":"a".repeat(32),"account":{"id":a.account_id},"name":"example.org"}]});
     let mut rpc = Mock::new(vec![
         zone.clone(),
         json!({"success":true,"result_info":{"page":1,"total_pages":2},"result":[{"id":"1","name":"_verify.example.org","type":"TXT","content":"sensitive"}]}),
@@ -197,6 +199,7 @@ fn signature_fixtures_and_no_endpoint_override() -> AppResult<()> {
         group_id: "default".into(),
         provider: "aliyun".into(),
         region: "https://example.org".into(),
+        account_id: String::new(),
         credential: secret,
         expires: None,
         extra: vec![],
@@ -663,4 +666,199 @@ fn bounded_response_truncates_over_32kib_and_scrubs_secrets() {
     assert!(over.returned_bytes.unwrap() <= transport::MAX_GATEWAY_RESPONSE_BYTES);
     assert!(over.truncation_notice.unwrap().contains(&big.len().to_string()));
     assert!(!over.body.to_string().contains(&cred.token));
+}
+
+#[tokio::test]
+async fn legacy_cloudflare_project_keys_migrate_smoothly_to_personal_workspace() -> AppResult<()> {
+    let db = crate::db::Database::open_in_memory()?;
+    let st = AppState::new(crate::config::Config::from_env(), db.clone());
+    st.vault
+        .setup(&db, Zeroizing::new("test-passphrase-305".into()))
+        .await?;
+
+    let legacy_id = "cf-legacy-1";
+    let token = "cf_legacy_secret_token_9876543210";
+    let cipher = st
+        .vault
+        .encrypt(format!("project-key:cloudflare:{legacy_id}").as_bytes(), token)
+        .await?;
+    db.with_conn(move |c| {
+        c.execute(
+            "INSERT INTO users(username,role,password) VALUES('owner','admin','hash')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO project_keys(id,kind,label,ciphertext,verified) VALUES(?,'cloudflare','Legacy CF',?,unixepoch())",
+            params![legacy_id, cipher],
+        )?;
+        Ok(())
+    })
+    .await?;
+
+    let count = migrate_legacy_cloudflare_keys(&st, "owner").await?;
+    assert_eq!(count, 1);
+    // Idempotent second call
+    assert_eq!(migrate_legacy_cloudflare_keys(&st, "owner").await?, 0);
+
+    let (remaining, migrated_acc, encrypted): (i64, Account, String) = db
+        .with_conn(|c| {
+            let rem: i64 = c.query_row(
+                "SELECT count(*) FROM project_keys WHERE kind='cloudflare'",
+                [],
+                |r| r.get(0),
+            )?;
+            let id: String = c.query_row(
+                "SELECT id FROM ws_cloud_accounts WHERE ws='personal' AND provider='cloudflare'",
+                [],
+                |r| r.get(0),
+            )?;
+            let acc = store::load(c, "personal", &id)?;
+            let enc: String = c.query_row(
+                "SELECT encrypted FROM ws_cloud_accounts WHERE ws='personal' AND id=?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            Ok((rem, acc, enc))
+        })
+        .await?;
+    assert_eq!(remaining, 0);
+    assert_eq!(migrated_acc.name, "Legacy CF");
+    assert_eq!(migrated_acc.provider, "cloudflare");
+    assert_eq!(migrated_acc.region, "");
+    assert_eq!(migrated_acc.account_id, "");
+    let decrypted = st.vault.decrypt(migrated_acc.aad().as_bytes(), &encrypted).await?;
+    let cred: Credential = serde_json::from_str(&decrypted)?;
+    assert_eq!(cred.token, token);
+
+    // Verify Cloudflare AAD compatibility when account_id is populated (v23 region -> v24 account_id)
+    let mut cf_v24 = account("cloudflare", &["r2"]);
+    cf_v24.account_id = "c".repeat(32);
+    cf_v24.region = String::new();
+    let legacy_aad = json!([
+        "opslink-cloud-v1",
+        cf_v24.ws,
+        cf_v24.id,
+        cf_v24.group_id,
+        "cloudflare",
+        "c".repeat(32),
+        ["r2"],
+        Option::<i64>::None
+    ])
+    .to_string();
+    assert_eq!(cf_v24.aad(), legacy_aad);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloudflare_dual_token_verify_and_sync_error_detail() -> AppResult<()> {
+    struct MockVerify {
+        calls: Vec<String>,
+        responses: VecDeque<(u16, Value)>,
+    }
+    impl transport::CfVerifyRpc for MockVerify {
+        async fn get_verify(&mut self, path: &str, _token: &str) -> AppResult<(u16, Value)> {
+            self.calls.push(path.to_owned());
+            Ok(self.responses.pop_front().unwrap_or((500, json!({}))))
+        }
+    }
+
+    let aid = "1".repeat(32);
+
+    // 1. User token succeeds on /user/tokens/verify
+    let mut m1 = MockVerify {
+        calls: vec![],
+        responses: vec![(200, json!({"success":true,"result":{"status":"active"}}))].into(),
+    };
+    let r1 = transport::verify_cloudflare_token("usr_valid_token_12345", "", &mut m1).await?;
+    assert_eq!(r1.token_type, "user");
+    assert_eq!(m1.calls, ["/user/tokens/verify"]);
+
+    // 2. Account-owned token (cfat_...) with account_id hits /accounts/{id}/tokens/verify first
+    let mut m2 = MockVerify {
+        calls: vec![],
+        responses: vec![(200, json!({"success":true,"result":{"status":"active"}}))].into(),
+    };
+    let r2 = transport::verify_cloudflare_token("cfat_account_token_12345", &aid, &mut m2).await?;
+    assert_eq!(r2.token_type, "account");
+    assert_eq!(m2.calls, [format!("/accounts/{aid}/tokens/verify")]);
+
+    // 3. Non-prefixed account token with account_id falls back from /user/tokens/verify -> /accounts/{id}/tokens/verify
+    let mut m3 = MockVerify {
+        calls: vec![],
+        responses: vec![
+            (401, json!({"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}]})),
+            (200, json!({"success":true,"result":{"status":"active"}})),
+        ]
+        .into(),
+    };
+    let r3 = transport::verify_cloudflare_token("acct_token_no_prefix", &aid, &mut m3).await?;
+    assert_eq!(r3.token_type, "account");
+    assert_eq!(
+        m3.calls,
+        ["/user/tokens/verify".to_owned(), format!("/accounts/{aid}/tokens/verify")]
+    );
+
+    // 4. cfat_ account token missing account_id returns actionable hint
+    let mut m4 = MockVerify {
+        calls: vec![],
+        responses: vec![(401, json!({"success":false,"errors":[{"code":1000,"message":"Invalid API Token"}]}))].into(),
+    };
+    let err = transport::verify_cloudflare_token("cfat_missing_aid_12345", "", &mut m4)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("Account ID"));
+
+    // 5. Sync failure on Cloudflare DNS records captures concrete permission hint & persists to last_error
+    let mut a = account("cloudflare", &[]);
+    a.account_id = aid.clone();
+    let zone = json!({"success":true,"result":[{"id":"a".repeat(32),"account":{"id":aid},"name":"example.org"}]});
+    let mut failed_rpc = Mock::new(vec![
+        zone,
+        json!({"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}),
+    ]);
+    let sync_err = collect(&a, &mut failed_rpc).await.err().unwrap();
+    let msg = sync_err.to_string();
+    assert!(msg.contains("10000") && msg.contains("Zone:DNS:Read"), "{msg}");
+
+    let db = crate::db::Database::open_in_memory()?;
+    db.with_conn(|c| {
+        c.execute(
+            "INSERT INTO users(username,role,password) VALUES('owner','admin','hash')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO sessions(token_hash,created_at,expires_at,last_seen_at) VALUES('sess','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO identities(token,username) VALUES('sess','owner')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,account_id,encrypted,lease,lease_until) \
+             VALUES('personal','cf-err','default','CF','cloudflare','','','enc','lease-1',unixepoch()+90)",
+            [],
+        )?;
+        let acc = store::load(c, "personal", "cf-err")?;
+        let actor = Actor {
+            name: "owner".into(),
+            session: Some(crate::security::auth::AuthSession {
+                token_hash: "sess".into(),
+                identity: crate::security::identity::Identity {
+                    username: "owner".into(),
+                    role: "admin".into(),
+                    grant: None,
+                },
+            }),
+            proof: None,
+        };
+        let _ = store::finish(c, &actor, &acc, "lease-1", Err(sync_err), std::time::Instant::now());
+        let listed = store::list(c, &actor, "personal")?;
+        let err_str = listed["accounts"][0]["last_error"].as_str().unwrap_or("");
+        assert!(err_str.contains("Zone:DNS:Read"), "last_error={err_str}");
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }

@@ -659,4 +659,248 @@ mod tests {
         assert!(parsed_probe["missing_command"].as_str().unwrap().starts_with("traceroute"));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn openapi_permission_filtering_tool_hints_job_logs_and_service_logs() -> AppResult<()> {
+        let db = crate::db::Database::open_in_memory()?;
+        let st = AppState::new(crate::config::Config::from_env(), db.clone());
+        st.vault
+            .setup(&db, zeroize::Zeroizing::new("test-passphrase-305".into()))
+            .await?;
+
+        let tok_monitor = "olk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // len 47
+        let tok_cloud = "olk_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; // len 47
+        assert_eq!(tok_monitor.len(), 47);
+        assert_eq!(tok_cloud.len(), 47);
+        let d_mon = crate::security::auth::hash_session_token(tok_monitor);
+        let d_cld = crate::security::auth::hash_session_token(tok_cloud);
+
+        let encrypted_res = st
+            .vault
+            .encrypt(
+                b"client-result:req-real-1",
+                &json!({
+                    "exit_code": 0,
+                    "stdout": "real command output line\nAuthorization: Bearer secret-job-token-9999",
+                    "stderr": "minor warning line"
+                })
+                .to_string(),
+            )
+            .await?;
+
+        db.with_conn(move |c| {
+            c.execute_batch(
+                "INSERT INTO users(username,role,password) VALUES('owner','admin','hash');
+                 INSERT INTO hosts(id,name,hostname,port,username,auth_type,tags,notes,created_at,updated_at)
+                 VALUES('h-1','Host1','10.0.0.1',22,'root','private_key','[]','','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+            )?;
+            c.execute(
+                "INSERT INTO client_keys(id,owner,name,digest,hint,scopes,direct,expires) VALUES('k-mon','owner','MonitorOnly',?,'olk_aaaa','[\"monitor\"]',0,unixepoch()+3600)",
+                [d_mon],
+            )?;
+            c.execute(
+                "INSERT INTO client_targets(key_id,host_id) VALUES('k-mon','h-1')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO client_keys(id,owner,name,digest,hint,scopes,direct,expires) VALUES('k-cld','owner','CloudRead',?,'olk_bbbb','[\"cloud.read\"]',0,unixepoch()+3600)",
+                [d_cld],
+            )?;
+            c.execute(
+                "INSERT INTO client_keys(id,owner,name,digest,hint,scopes,direct,expires) VALUES('k-logs2','owner','LogsKey','d-logs2','olk_logs','[\"logs\"]',0,unixepoch()+3600)",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO client_targets(key_id,host_id) VALUES('k-logs2','h-1')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO client_requests(id,key_id,request_id,host_id,tool,digest,stamp,payload,status,mode,finished,result) \
+                 VALUES('req-real-1','k-mon','r1','h-1','server_exec','d','s','','success','direct',unixepoch(),?)",
+                [encrypted_res],
+            )?;
+            c.execute(
+                "INSERT INTO jobs(id,kind,target,actor,finished,status,report) \
+                 VALUES(201,'client.server_exec','h-1','owner',unixepoch(),'success','API · req-real-1')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO jobs(id,kind,target,actor,finished,status,report) \
+                 VALUES(202,'client.server_exec','h-1','owner',unixepoch(),'success','API · req-expired\nfallback persisted stdout')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await?;
+
+        // 1. Audit ALL 31 tools' readOnlyHint / destructiveHint / _meta.writes / _meta.destructive
+        let full_key = Key {
+            id: "k-full".into(),
+            owner: "owner".into(),
+            scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
+            hosts: vec!["h-1".into()],
+            visible_hosts: vec!["h-1".into()],
+            ..Key::default()
+        };
+        let all_tools = catalog::tools(&full_key);
+        assert_eq!(all_tools.len(), 31);
+        let mutating_names = [
+            "terminal_send",
+            "server_exec",
+            "container_action",
+            "compose_action",
+            "postgres_action",
+            "service_deploy",
+            "cloud_api_call",
+        ];
+        for tool in &all_tools {
+            let name = tool["name"].as_str().unwrap();
+            let expect_write = mutating_names.contains(&name);
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"], !expect_write,
+                "readOnlyHint mismatch on {name}"
+            );
+            assert_eq!(
+                tool["annotations"]["destructiveHint"], expect_write,
+                "destructiveHint mismatch on {name}"
+            );
+            assert_eq!(tool["_meta"]["writes"], expect_write, "_meta.writes mismatch on {name}");
+            assert_eq!(
+                tool["_meta"]["destructive"], expect_write,
+                "_meta.destructive mismatch on {name}"
+            );
+        }
+        // Specifically verify file_read, file_list and service_preview are read-only & non-destructive
+        for ro in ["file_read", "file_list", "service_preview"] {
+            let t = all_tools.iter().find(|x| x["name"] == ro).unwrap();
+            assert_eq!(t["annotations"]["readOnlyHint"], true, "{ro}");
+            assert_eq!(t["annotations"]["destructiveHint"], false, "{ro}");
+        }
+        // cloud_api_call without cloud.write is read-only
+        let cloud_ro_key = Key {
+            id: "k-cr".into(),
+            scopes: vec!["cloud.read".into()],
+            ..Key::default()
+        };
+        let cf_ro = catalog::tools(&cloud_ro_key)
+            .into_iter()
+            .find(|t| t["name"] == "cloud_api_call")
+            .unwrap();
+        assert_eq!(cf_ro["annotations"]["readOnlyHint"], true);
+        assert_eq!(cf_ro["annotations"]["destructiveHint"], false);
+
+        // 2. OpenAPI dynamic filtering by Bearer key vs unauthenticated scope descriptions
+        let pub_api = protocol::openapi_filtered("https://ops.example.org", &all_tools, false);
+        assert_eq!(pub_api["paths"].as_object().unwrap().len(), 31);
+        for (path, item) in pub_api["paths"].as_object().unwrap() {
+            let desc = item["post"]["description"].as_str().unwrap_or("");
+            assert!(
+                desc.contains("Required scope:"),
+                "missing scope in unauthenticated OpenAPI description for {path}: {desc}"
+            );
+        }
+        assert_eq!(
+            pub_api["paths"]["/api/v1/client/tools/file_read"]["post"]["x-openai-isConsequential"],
+            false
+        );
+        assert_eq!(
+            pub_api["paths"]["/api/v1/client/tools/file_list"]["post"]["x-openai-isConsequential"],
+            false
+        );
+
+        let mut h_mon = HeaderMap::new();
+        h_mon.insert("authorization", format!("Bearer {tok_monitor}").parse().unwrap());
+        let authed_mon = authenticate_headers(&st, &h_mon, "/api/v1/client/openapi.json").await?;
+        let mon_api = protocol::openapi_filtered("https://ops.example.org", &catalog::tools(&authed_mon), true);
+        let mon_paths = mon_api["paths"].as_object().unwrap();
+        assert!(mon_paths.contains_key("/api/v1/client/tools/fleet_status"));
+        assert!(!mon_paths.contains_key("/api/v1/client/tools/cloud_accounts_list"));
+        assert!(!mon_paths.contains_key("/api/v1/client/tools/cloud_api_call"));
+        assert!(!mon_paths.contains_key("/api/v1/client/tools/server_exec"));
+
+        let mut h_cld = HeaderMap::new();
+        h_cld.insert("authorization", format!("Bearer {tok_cloud}").parse().unwrap());
+        let authed_cld = authenticate_headers(&st, &h_cld, "/api/v1/client/openapi.json").await?;
+        let cld_api = protocol::openapi_filtered("https://ops.example.org", &catalog::tools(&authed_cld), true);
+        let cld_paths = cld_api["paths"].as_object().unwrap();
+        assert_eq!(cld_paths.len(), 2);
+        assert!(cld_paths.contains_key("/api/v1/client/tools/cloud_accounts_list"));
+        assert!(cld_paths.contains_key("/api/v1/client/tools/cloud_api_call"));
+        assert_eq!(
+            cld_paths["/api/v1/client/tools/cloud_api_call"]["post"]["x-openai-isConsequential"],
+            false
+        );
+
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert("authorization", "Bearer olk_invalid0000000000000000000000000000000000".parse().unwrap());
+        assert_eq!(
+            authenticate_headers(&st, &h_bad, "/api/v1/client/openapi.json")
+                .await
+                .err()
+                .unwrap()
+                .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 3. job_logs resolves real decrypted stdout/stderr (redacted, no bare "API · <id>")
+        let logs_key = Key {
+            id: "k-logs2".into(),
+            owner: "owner".into(),
+            scopes: vec!["logs".into()],
+            hosts: vec!["h-1".into()],
+            visible_hosts: vec!["h-1".into()],
+            ..Key::default()
+        };
+        let jl1 = catalog::dispatch(&st, &logs_key, "job_logs", json!({"job_id": 201})).await?;
+        let log1 = jl1["log"].as_str().unwrap();
+        assert!(log1.contains("real command output line"), "log1={log1}");
+        assert!(log1.contains("minor warning line"), "log1={log1}");
+        assert!(!log1.contains("API · req-real-1"), "should not return stub header");
+        assert!(!log1.contains("secret-job-token-9999"), "secret must be redacted");
+        assert_eq!(jl1["exit_code"], 0);
+        assert_eq!(jl1["stdout"].as_str().unwrap().contains("real command output line"), true);
+        assert_eq!(jl1["stderr"], "minor warning line");
+        assert_eq!(jl1["result_locked"], false);
+
+        // Fallback when client_requests row is gone/expired but persisted lines exist
+        let jl2 = catalog::dispatch(&st, &logs_key, "job_logs", json!({"job_id": 202})).await?;
+        assert_eq!(jl2["log"], "fallback persisted stdout");
+
+        // 4. service_logs returns 404 NOT_FOUND when systemd unit does not exist
+        let cmd = catalog::build_service_logs_command("nonexistent.service", 50);
+        assert!(cmd.contains("LoadState") && cmd.contains("OPSLINK_UNIT_NOT_FOUND"));
+        let missing_err = catalog::interpret_service_logs(
+            "nonexistent.service",
+            crate::ssh::ExecOutput {
+                exit_code: Some(44),
+                stdout: String::new(),
+                stderr: "OPSLINK_UNIT_NOT_FOUND\n".into(),
+                truncated: false,
+                stdout_bytes: 0,
+                stderr_bytes: 23,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.status_code(), StatusCode::NOT_FOUND);
+        assert!(missing_err.to_string().contains("nonexistent.service"));
+
+        let ok_svc = catalog::interpret_service_logs(
+            "sshd.service",
+            crate::ssh::ExecOutput {
+                exit_code: Some(0),
+                stdout: "2026-12-21 sshd started\n".into(),
+                stderr: String::new(),
+                truncated: false,
+                stdout_bytes: 24,
+                stderr_bytes: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+        )?;
+        assert_eq!(ok_svc["exit_code"], 0);
+        assert!(ok_svc["stdout"].as_str().unwrap().contains("sshd started"));
+        Ok(())
+    }
 }

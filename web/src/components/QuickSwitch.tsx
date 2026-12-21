@@ -52,7 +52,7 @@ export function QuickSwitch({
       id,
       name: String(name),
       icon: ArrowRight,
-      detail: id === 'projects' ? 'GitHub · Cloudflare' : '',
+      detail: id === 'projects' ? 'GitHub' : '',
       run: () => change(id as WorkspaceMode),
     })),
     ...(!terminalOnly && openClients

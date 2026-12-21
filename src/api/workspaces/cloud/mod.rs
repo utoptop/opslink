@@ -17,7 +17,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -33,6 +33,7 @@ static SYNC: Semaphore = Semaphore::const_new(3);
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/{id}/cloud", get(list).post(create))
+        .route("/{id}/cloud/test", post(test_credentials))
         .route("/{id}/cloud/{account}", get(detail).post(update))
         .layer(DefaultBodyLimit::max(12 * 1024))
 }
@@ -140,6 +141,8 @@ struct Create {
     provider: String,
     #[serde(default)]
     region: String,
+    #[serde(default)]
+    account_id: String,
     credential: Credential,
     expires: Option<i64>,
     #[serde(default)]
@@ -160,7 +163,18 @@ fn check_name(s: &str) -> AppResult<()> {
 impl Create {
     fn validate(&mut self) -> AppResult<()> {
         check_name(&self.name)?;
-        if self.credential.contains(&self.name) || self.credential.contains(&self.region) {
+        if self.provider == "cloudflare" {
+            if self.account_id.is_empty() && !self.region.is_empty() {
+                self.account_id = std::mem::take(&mut self.region);
+            } else {
+                self.region.clear();
+            }
+            self.account_id = self.account_id.trim().to_owned();
+        }
+        if self.credential.contains(&self.name)
+            || self.credential.contains(&self.region)
+            || self.credential.contains(&self.account_id)
+        {
             return Err(bad());
         }
         self.credential.check(&self.provider, self.expires)?;
@@ -169,6 +183,7 @@ impl Create {
         self.extra.sort();
         self.extra.dedup();
         let r = &self.region;
+        let aid = &self.account_id;
         let label = |p: &str| {
             !p.is_empty()
                 && p.len() <= 63
@@ -179,17 +194,20 @@ impl Create {
         };
         let valid = match self.provider.as_str() {
             "cloudflare" => {
-                self.extra.iter().all(|s| s == "r2")
-                    && ((r.is_empty() && self.extra.is_empty())
-                        || (r.len() == 32 && r.bytes().all(|b| b.is_ascii_hexdigit())))
+                r.is_empty()
+                    && self.extra.iter().all(|s| s == "r2")
+                    && ((aid.is_empty() && self.extra.is_empty())
+                        || (aid.len() == 32 && aid.bytes().all(|b| b.is_ascii_hexdigit())))
             }
             "netcup" => {
-                self.extra.is_empty()
+                aid.is_empty()
+                    && self.extra.is_empty()
                     && (r == "scp"
                         || (r.len() <= 253 && r.contains('.') && r.split('.').all(label)))
             }
             "aliyun" | "tencent" => {
-                r.len() <= 40
+                aid.is_empty()
+                    && r.len() <= 40
                     && r.contains('-')
                     && label(r)
                     && self.extra.iter().all(|s| {
@@ -218,6 +236,8 @@ struct Account {
     name: String,
     provider: String,
     region: String,
+    #[serde(default)]
+    account_id: String,
     extra: Vec<String>,
     enabled: bool,
     version: i64,
@@ -225,6 +245,8 @@ struct Account {
     last_sync: Option<i64>,
     next_sync: i64,
     status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
     delegated: bool,
     service_id: Option<String>,
     interval_secs: i64,
@@ -234,13 +256,19 @@ struct Account {
 }
 impl Account {
     fn aad(&self) -> String {
+        // Keep AAD identical across v23->v24 migration when Cloudflare account_id moved out of region.
+        let scope_id = if self.provider == "cloudflare" {
+            &self.account_id
+        } else {
+            &self.region
+        };
         json!([
             "opslink-cloud-v1",
             self.ws,
             self.id,
             self.group_id,
             self.provider,
-            self.region,
+            scope_id,
             self.extra,
             self.expires
         ])
@@ -274,9 +302,241 @@ async fn list(
     actor: Actor,
     Path(ws): Path<String>,
 ) -> AppResult<Json<Value>> {
+    if ws == "personal" && actor.session.is_some() {
+        let _ = migrate_legacy_cloudflare_keys(&st, &actor.name).await;
+    }
     st.db
         .with_conn(move |c| store::list(c, &actor, &ws).map(Json))
         .await
+}
+
+/// One-time smooth migration: move legacy `project_keys(kind='cloudflare')` rows into
+/// the `personal` workspace `ws_cloud_accounts` table once the vault is unlocked.
+pub(in crate::api) async fn migrate_legacy_cloudflare_keys(
+    st: &AppState,
+    actor_name: &str,
+) -> AppResult<usize> {
+    let legacy: Vec<(String, String, String)> = st
+        .db
+        .with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, label, ciphertext FROM project_keys WHERE kind='cloudflare' ORDER BY updated ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await?;
+    if legacy.is_empty() || !st.vault.is_unlocked().await {
+        return Ok(0);
+    }
+    let group_id: String = st
+        .db
+        .with_conn(|c| {
+            let existing: Option<String> = c
+                .query_row(
+                    "SELECT id FROM ws_groups WHERE ws='personal' ORDER BY id='default' DESC, id ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(g) = existing {
+                return Ok(g);
+            }
+            c.execute(
+                "INSERT OR IGNORE INTO ws_spaces(id,name,kind,organization) VALUES('personal','个人工作空间','personal','OpsLink')",
+                [],
+            )?;
+            c.execute(
+                "INSERT OR IGNORE INTO ws_groups(ws,id,name,project,environment) VALUES('personal','default','默认主机','OpsLink','production')",
+                [],
+            )?;
+            Ok("default".to_owned())
+        })
+        .await?;
+
+    let mut migrated = 0usize;
+    for (old_id, label, ciphertext) in legacy {
+        let aad_old = format!("project-key:cloudflare:{old_id}");
+        let Ok(token) = st.vault.decrypt(aad_old.as_bytes(), &ciphertext).await else {
+            continue;
+        };
+        let mut cred = Credential::default();
+        cred.token = token.trim().to_owned();
+        if cred.check("cloudflare", None).is_err() {
+            continue;
+        }
+        let base_name = {
+            let trimmed = label.trim();
+            if trimmed.is_empty() || check_name(trimmed).is_err() || cred.contains(trimmed) {
+                "Cloudflare".to_owned()
+            } else {
+                trimmed.chars().take(64).collect()
+            }
+        };
+        let gid = group_id.clone();
+        let name_candidate = st
+            .db
+            .with_conn(move |c| {
+                let mut candidate = base_name.clone();
+                for suffix in 0..=20 {
+                    if suffix > 0 {
+                        let tag = if suffix == 1 {
+                            " (迁移)".to_owned()
+                        } else {
+                            format!(" (迁移 {suffix})")
+                        };
+                        let prefix: String = base_name.chars().take(96 - tag.len()).collect();
+                        candidate = format!("{prefix}{tag}");
+                    }
+                    let exists: bool = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws='personal' AND group_id=? AND name=?)",
+                        params![gid, candidate],
+                        |r| r.get(0),
+                    )?;
+                    if !exists {
+                        return Ok(candidate);
+                    }
+                }
+                Ok(format!("Cloudflare-{}", &Uuid::new_v4().simple().to_string()[..8]))
+            })
+            .await?;
+
+        let account = Account {
+            ws: "personal".into(),
+            id: Uuid::new_v4().to_string(),
+            group_id: group_id.clone(),
+            name: name_candidate,
+            provider: "cloudflare".into(),
+            region: String::new(),
+            account_id: String::new(),
+            extra: vec![],
+            enabled: true,
+            version: 1,
+            expires: None,
+            last_sync: None,
+            next_sync: 0,
+            status: "unverified".into(),
+            last_error: None,
+            delegated: false,
+            service_id: None,
+            interval_secs: 0,
+            scheduled_at: None,
+            count: 0,
+            summary: json!({"migrated_from_project_key": old_id}),
+        };
+        let raw = Zeroizing::new(serde_json::to_string(&cred)?);
+        let encrypted = st.vault.encrypt(account.aad().as_bytes(), &raw).await?;
+        let actor_str = actor_name.to_owned();
+        let moved = st
+            .db
+            .with_conn(move |c| {
+                let tx = c.unchecked_transaction()?;
+                let still_exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='cloudflare')",
+                    [&old_id],
+                    |r| r.get(0),
+                )?;
+                if !still_exists {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,account_id,extra,expires,encrypted,summary) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    params![
+                        account.ws,
+                        account.id,
+                        account.group_id,
+                        account.name,
+                        account.provider,
+                        account.region,
+                        account.account_id,
+                        "[]",
+                        account.expires,
+                        encrypted,
+                        account.summary.to_string(),
+                    ],
+                )?;
+                tx.execute(
+                    "DELETE FROM project_keys WHERE id=? AND kind='cloudflare'",
+                    [&old_id],
+                )?;
+                let actor = Actor {
+                    name: actor_str,
+                    session: None,
+                    proof: None,
+                };
+                audit(
+                    &tx,
+                    &actor,
+                    "personal",
+                    "cloud.migrate_legacy",
+                    &account.id,
+                    "success",
+                )?;
+                tx.commit()?;
+                Ok(true)
+            })
+            .await?;
+        if moved {
+            migrated += 1;
+        }
+    }
+    Ok(migrated)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestCreds {
+    provider: String,
+    #[serde(default)]
+    account_id: String,
+    #[serde(default)]
+    region: String,
+    credential: Credential,
+    expires: Option<i64>,
+}
+
+async fn test_credentials(
+    State(st): State<AppState>,
+    actor: Actor,
+    Path(ws): Path<String>,
+    body: Result<Json<TestCreds>, JsonRejection>,
+) -> AppResult<Json<Value>> {
+    let Json(mut req) = body.map_err(|_| bad())?;
+    if req.provider == "cloudflare" && req.account_id.is_empty() && !req.region.is_empty() {
+        req.account_id = std::mem::take(&mut req.region);
+    }
+    req.account_id = req.account_id.trim().to_owned();
+    req.credential.check(&req.provider, req.expires)?;
+    if req.provider == "cloudflare"
+        && !req.account_id.is_empty()
+        && (req.account_id.len() != 32 || !req.account_id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(bad());
+    }
+    let (who, space) = (actor.clone(), ws.clone());
+    st.db
+        .with_conn(move |c| require(c, &who, &space, "cloud.manage", None))
+        .await?;
+    unlocked(&st, &actor).await?;
+    if req.provider != "cloudflare" {
+        return Err(AppError::BadRequest(
+            "Pre-save token test currently supports Cloudflare; save and run Verify & sync for other providers".into(),
+        ));
+    }
+    let client = transport::client()?;
+    let mut verifier = transport::LiveCfVerify { client };
+    let res = transport::verify_cloudflare_token(&req.credential.token, &req.account_id, &mut verifier)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "provider": "cloudflare",
+        "token_type": res.token_type,
+        "status": res.status,
+        "endpoint": res.endpoint,
+        "detail": res.detail,
+    })))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,6 +570,7 @@ async fn create(
         group_id: req.group_id,
         provider: req.provider,
         region: req.region,
+        account_id: req.account_id,
         extra: req.extra,
         enabled: true,
         version: 1,
@@ -317,6 +578,7 @@ async fn create(
         last_sync: None,
         next_sync: 0,
         status: "unverified".into(),
+        last_error: None,
         delegated: false,
         service_id: None,
         interval_secs: 0,
@@ -342,6 +604,7 @@ struct Change {
     action: String,
     version: i64,
     name: Option<String>,
+    account_id: Option<String>,
     credential: Option<Credential>,
     service_id: Option<String>,
     interval_secs: Option<i64>,
@@ -356,9 +619,10 @@ async fn update(
     let Json(mut change) = body.map_err(|_| bad())?;
     if !matches!(
         change.action.as_str(),
-        "sync" | "grant" | "revoke" | "disable" | "enable" | "remove" | "rename" | "rotate"
+        "sync" | "test" | "grant" | "revoke" | "disable" | "enable" | "remove" | "rename" | "rotate"
     ) || change.name.is_some() != (change.action == "rename")
         || change.credential.is_some() != (change.action == "rotate")
+        || (change.account_id.is_some() && change.action != "rotate")
         || (change.expires.is_some() && change.action != "rotate")
         || change.service_id.is_some() != change.interval_secs.is_some()
         || change
@@ -377,7 +641,7 @@ async fn update(
         "cloud.manage"
     };
     let (who, ver) = (actor.clone(), change.version);
-    let needs_cipher = matches!(change.action.as_str(), "grant" | "sync" | "rename");
+    let needs_cipher = matches!(change.action.as_str(), "grant" | "sync" | "test" | "rename");
     let (account, cipher) = st
         .db
         .with_conn(move |c| {
@@ -415,7 +679,7 @@ async fn update(
     }
     let mut sealed = None;
     match change.action.as_str() {
-        "sync" | "grant" => {
+        "sync" | "test" | "grant" => {
             account.live()?;
             let cipher = cipher.ok_or(AppError::VaultLocked)?;
             let plain = if delegated {
@@ -434,6 +698,30 @@ async fn update(
                 credential.check(&account.provider, account.expires)?;
                 return sync(st, actor, account, credential).await.map(Json);
             }
+            if change.action == "test" {
+                let credential: Credential =
+                    serde_json::from_str(&plain).map_err(|_| AppError::VaultLocked)?;
+                credential.check(&account.provider, account.expires)?;
+                if account.provider == "cloudflare" {
+                    let client = transport::client()?;
+                    let mut verifier = transport::LiveCfVerify { client };
+                    let res = transport::verify_cloudflare_token(
+                        &credential.token,
+                        &account.account_id,
+                        &mut verifier,
+                    )
+                    .await?;
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "provider": "cloudflare",
+                        "token_type": res.token_type,
+                        "status": res.status,
+                        "endpoint": res.endpoint,
+                        "detail": res.detail,
+                    })));
+                }
+                return sync(st, actor, account, credential).await.map(Json);
+            }
             let mut target = account.clone();
             target.service_id = change.service_id.clone();
             target.interval_secs = change.interval_secs.unwrap_or_default();
@@ -447,13 +735,28 @@ async fn update(
         }
         "rotate" => {
             let mut target = account.clone();
+            if let Some(ref raw_aid) = change.account_id {
+                let trimmed = raw_aid.trim().to_owned();
+                if target.provider != "cloudflare"
+                    || (!trimmed.is_empty()
+                        && (trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())))
+                    || (trimmed.is_empty() && target.extra.iter().any(|s| s == "r2"))
+                {
+                    return Err(bad());
+                }
+                target.account_id = trimmed.clone();
+                change.account_id = Some(trimmed);
+            }
             // Omitting the expiry when rotating must not silently extend a time-limited grant.
             change.expires = change.expires.or(account.expires);
             target.expires = change.expires;
             let credential = change.credential.as_ref().ok_or_else(bad)?;
             credential.check(&target.provider, target.expires)?;
             credential.matches_region(&target.provider, &target.region)?;
-            if credential.contains(&target.name) || credential.contains(&target.region) {
+            if credential.contains(&target.name)
+                || credential.contains(&target.region)
+                || credential.contains(&target.account_id)
+            {
                 return Err(bad());
             }
             let raw = Zeroizing::new(serde_json::to_string(&credential)?);

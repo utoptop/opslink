@@ -5,8 +5,27 @@ const COLUMNS:&str="SELECT a.ws,a.id,a.group_id,a.name,a.provider,a.region,a.ext
  CASE WHEN NOT a.enabled THEN 'disabled' WHEN a.expires<=unixepoch() THEN 'expired'
  WHEN a.lease_until>unixepoch() THEN 'syncing' WHEN a.lease IS NOT NULL THEN 'interrupted' ELSE a.status END,
  a.delegated IS NOT NULL,
- (SELECT count(*) FROM ws_cloud_items i JOIN ws_resources r ON i.ws=r.ws AND i.resource=r.id WHERE i.ws=a.ws AND i.account=a.id AND r.state!='missing'), a.summary,a.service_id,a.interval_secs,a.scheduled_at
+ (SELECT count(*) FROM ws_cloud_items i JOIN ws_resources r ON i.ws=r.ws AND i.resource=r.id WHERE i.ws=a.ws AND i.account=a.id AND r.state!='missing'), a.summary,a.service_id,a.interval_secs,a.scheduled_at,a.account_id
  FROM ws_cloud_accounts a";
+fn sync_error_detail(status: &str, summary: &Value) -> Option<String> {
+    if status != "failed" && summary["_sync"]["success"].as_bool() != Some(false) {
+        return None;
+    }
+    if let Some(detail) = summary["_sync"]["error_detail"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(detail.to_owned());
+    }
+    match summary["_sync"]["error"].as_str() {
+        Some("UPSTREAM_ERROR") => Some("云端 API 请求失败，请检查凭据、Account ID 与权限".into()),
+        Some("VAULT_LOCKED") => Some("凭据库已锁定".into()),
+        Some("WORKSPACE_SCOPE") => Some("云账户权限不足".into()),
+        Some("CONFLICT") => Some("同步期间账户配置发生变更".into()),
+        Some(_) if status == "failed" => Some("云资源同步失败".into()),
+        _ => None,
+    }
+}
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let parse = |i| {
         rusqlite::Error::InvalidColumnType(
@@ -15,6 +34,9 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
             rusqlite::types::Type::Text,
         )
     };
+    let status: String = r.get(12)?;
+    let summary: Value = serde_json::from_str(&r.get::<_, String>(15)?).map_err(|_| parse(15))?;
+    let last_error = sync_error_detail(&status, &summary);
     Ok(Account {
         ws: r.get(0)?,
         id: r.get(1)?,
@@ -22,19 +44,21 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         name: r.get(3)?,
         provider: r.get(4)?,
         region: r.get(5)?,
+        account_id: r.get(19)?,
         extra: serde_json::from_str(&r.get::<_, String>(6)?).map_err(|_| parse(6))?,
         enabled: r.get(7)?,
         version: r.get(8)?,
         expires: r.get(9)?,
         last_sync: r.get(10)?,
         next_sync: r.get(11)?,
-        status: r.get(12)?,
+        status,
+        last_error,
         delegated: r.get(13)?,
         count: r.get(14)?,
         service_id: r.get(16)?,
         interval_secs: r.get(17)?,
         scheduled_at: r.get(18)?,
-        summary: serde_json::from_str(&r.get::<_, String>(15)?).map_err(|_| parse(15))?,
+        summary,
     })
 }
 pub(super) fn load(c: &Connection, ws: &str, id: &str) -> AppResult<Account> {
@@ -138,8 +162,8 @@ pub(super) fn create(
     {
         return Err(busy());
     }
-    if tx.execute("INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,extra,expires,encrypted) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-        params![a.ws,a.id,a.group_id,a.name,a.provider,a.region,json!(a.extra).to_string(),a.expires,encrypted])?!=1{return Err(conflict())}
+    if tx.execute("INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,account_id,extra,expires,encrypted) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+        params![a.ws,a.id,a.group_id,a.name,a.provider,a.region,a.account_id,json!(a.extra).to_string(),a.expires,encrypted])?!=1{return Err(conflict())}
     audit(&tx, actor, &a.ws, "cloud.create", &a.id, "success")?;
     tx.commit()?;
     Ok(json!({"account":a}))
@@ -173,7 +197,8 @@ pub(super) fn modify(
                     }
                 }
                 "rotate" => {
-                    tx.execute("UPDATE ws_cloud_accounts SET encrypted=?,expires=?,delegated=NULL,service_id=NULL,scheduled_at=NULL,interval_secs=0,status='unverified',summary='{}' WHERE ws=? AND id=?",params![sealed,change.expires,a.ws,a.id])?;
+                    let next_aid = change.account_id.as_deref().unwrap_or(&a.account_id);
+                    tx.execute("UPDATE ws_cloud_accounts SET encrypted=?,expires=?,account_id=?,delegated=NULL,service_id=NULL,scheduled_at=NULL,interval_secs=0,status='unverified',summary='{}' WHERE ws=? AND id=?",params![sealed,change.expires,next_aid,a.ws,a.id])?;
                 }
                 "disable" => {
                     tx.execute(
@@ -276,10 +301,20 @@ pub(super) fn finish(
     started: std::time::Instant,
 ) -> AppResult<Value> {
     let mut tx = c.unchecked_transaction()?;
-    let timing = |error: Option<&str>| json!({"finished_at":Utc::now().timestamp(),
-        "duration_ms":started.elapsed().as_millis() as u64,"success":error.is_none(),"error":error});
+    let timing = |error: Option<&str>, detail: Option<&str>| {
+        let mut obj = json!({
+            "finished_at": Utc::now().timestamp(),
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "success": error.is_none(),
+            "error": error
+        });
+        if let Some(d) = detail.filter(|s| !s.trim().is_empty()) {
+            obj["error_detail"] = json!(d);
+        }
+        obj
+    };
     let published = check(&tx, actor, a, lease).and(result).and_then(|mut inv| {
-        inv.summary["_sync"] = timing(None);
+        inv.summary["_sync"] = timing(None, None);
         let count = inv.items.len();
         let save = tx.savepoint()?;
         publish(&save, a, inv)?;
@@ -292,7 +327,9 @@ pub(super) fn finish(
             Ok(json!({"status":"synced","count":count,"version":a.version+1}))
         }
         Err(e) => {
-            let info = timing(Some(e.code()));
+            let safe_detail = crate::ai::redactor::redact_sensitive(e.to_string().trim());
+            let truncated_detail: String = safe_detail.chars().take(240).collect();
+            let info = timing(Some(e.code()), Some(&truncated_detail));
             tx.execute("UPDATE ws_cloud_accounts SET lease=NULL,lease_until=NULL,status='failed',next_sync=unixepoch()+(30 << min(failures,6)),failures=min(failures+1,6),
                 summary=json_set(summary,'$._sync',json(?)) WHERE ws=? AND id=? AND lease=?",params![info.to_string(),a.ws,a.id,lease])?;
             audit(&tx, actor, &a.ws, "cloud.sync", &a.id, "failed")?;

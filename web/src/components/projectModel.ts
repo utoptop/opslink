@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 
-export type Kind = 'github' | 'cloudflare';
+export type Kind = 'github';
 export type KeyInfo = {
   id: string;
   kind: Kind;
@@ -65,7 +65,7 @@ export const useText = () => {
 export function keyType(key: KeyInfo) {
   if (key.app) return 'GitHub App';
   if (key.oauth) return 'OAuth';
-  return key.kind === 'cloudflare' ? 'Cloudflare' : 'GitHub PAT';
+  return 'GitHub PAT';
 }
 export const pickSource = (s: Source): Source => ({
   host_id: s.host_id,

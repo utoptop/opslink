@@ -30,12 +30,14 @@ type Account = {
   name: string;
   provider: string;
   region: string;
+  account_id?: string;
   group_id: string;
   extra: string[];
   delegated: boolean;
   enabled: boolean;
   version: number;
   status: string;
+  last_error?: string | null;
   last_sync: number | null;
   next_sync: number;
   expires: number | null;
@@ -142,6 +144,7 @@ export function Clouds() {
   const manage = auth.role === 'admin' && !auth.workspace_only && can('cloud.manage');
   const labels: Record<string, string> = {
     create: t('添加云账户', 'Add account'),
+    test: t('测试 Token', 'Test token'),
     sync: t('验证并同步', 'Verify & sync'),
     grant: t('授权无人值守', 'Allow unattended sync'),
     revoke: t('取消无人值守', 'Revoke unattended sync'),
@@ -165,6 +168,10 @@ export function Clouds() {
     budgets: t('预算', 'Budgets'),
   };
   const messages: Record<string, string> = {
+    test: t(
+      '向云厂商验证当前 Token 有效性（Cloudflare 自动兼容用户级与账户级 Token），不会修改任何云资源。',
+      'Verify the current token with the provider (Cloudflare auto-supports user and account tokens). Makes no changes.',
+    ),
     sync: t(
       '使用此账户读取云端资源并更新本地清单。此操作会产生云 API 调用。',
       'Read provider resources and update local inventory. This makes real API calls.',
@@ -183,10 +190,25 @@ export function Clouds() {
     rotate: t('更新后原有服务授权需要重新确认。', 'Review unattended access again after rotation.'),
   };
   const region: Record<string, string> = {
-    cloudflare: 'R2 Account ID',
+    cloudflare: '32 位十六进制 Account ID',
     aliyun: 'cn-hangzhou',
     tencent: 'ap-guangzhou',
     netcup: 'example.org',
+  };
+  const fieldLabel = (p: string, raw: string) => {
+    const key = raw.replace('?', '');
+    if (raw.endsWith('?')) return t('STS Token（选填，需设到期时间）', 'STS token (optional, requires expiry)');
+    if (p === 'cloudflare' && key === 'token')
+      return t('API Token（支持用户级或账户级 cfat_ Token）', 'API Token (User or Account cfat_ token)');
+    if (p === 'aliyun') return key === 'key' ? 'AccessKey ID' : 'AccessKey Secret';
+    if (p === 'tencent') return key === 'key' ? 'SecretId' : 'SecretKey';
+    if (p === 'netcup') {
+      if (key === 'customer') return t('客户编号 (Customer Number)', 'Customer Number');
+      if (key === 'key') return 'API Key';
+      if (key === 'secret') return 'API Password';
+      return 'SCP Bearer Token';
+    }
+    return key;
   };
   const close = () => {
     show(undefined);
@@ -203,6 +225,8 @@ export function Clouds() {
         .map((k) => [k, value(f, k)]),
     );
     const secrets = { credential, expires: expires ? Math.floor(new Date(expires).getTime() / 1000) : null };
+    const isCf = (account?.provider ?? provider?.provider) === 'cloudflare';
+    const cfAccountId = value(f, 'account_id');
     return account
       ? post(path + '/' + encodeURIComponent(account.id), {
           action,
@@ -211,13 +235,13 @@ export function Clouds() {
           ...(action === 'grant' && service
             ? { service_id: service, interval_secs: Number(f.get('interval_secs')) }
             : {}),
-          ...(action === 'rotate' ? secrets : {}),
+          ...(action === 'rotate' ? { ...secrets, ...(isCf ? { account_id: cfAccountId } : {}) } : {}),
         })
       : post(path, {
           name,
           provider: provider?.provider,
           group_id: value(f, 'group_id'),
-          region: scp ? 'scp' : value(f, 'region'),
+          ...(isCf ? { account_id: cfAccountId, region: '' } : { region: scp ? 'scp' : value(f, 'region') }),
           extra: list(f, 'extra'),
           ...secrets,
         });
@@ -231,7 +255,7 @@ export function Clouds() {
             <div className="ws-head">
               <h2>
                 <Cloud size={19} />
-                {t('只读资源同步', 'Read-only cloud sync')}
+                {t('云服务与 API 网关', 'Cloud accounts & API gateway')}
               </h2>
               {manage && (
                 <button
@@ -248,8 +272,8 @@ export function Clouds() {
               {manage && (!space.groups.length || !auth.vault_unlocked)
                 ? t('请先创建资源组并解锁凭据库。', 'Create a group and unlock the vault first.')
                 : t(
-                    '凭证仅在提交时发送。仅同步已授权的资源，账户之间独立管理。',
-                    'Credentials are write-only. Sync is scoped to each account.',
+                    '所有上游云厂商（Cloudflare、阿里云、腾讯云、Netcup）统一在此配置；凭证仅写入加密库，供资源同步与 MCP cloud_api_call 统一调用。',
+                    'Manage all cloud providers (Cloudflare, Aliyun, Tencent, Netcup) here. Credentials are vault-encrypted and shared by inventory sync and MCP cloud_api_call.',
                   )}
             </p>
             <div className="ws-tiles">
@@ -265,6 +289,9 @@ export function Clouds() {
           {data.accounts.map((a) => {
             const expired = a.expires && a.expires * 1000 <= Date.now();
             const actions = [
+              ...(a.enabled && !expired && a.provider === 'cloudflare' && manage && auth.vault_unlocked
+                ? ['test']
+                : []),
               ...(a.enabled && !expired && can('cloud.sync') && manage && auth.vault_unlocked
                 ? ['sync']
                 : []),
@@ -287,14 +314,22 @@ export function Clouds() {
                       <Status value={a.enabled ? (expired ? 'expired' : a.status) : 'disabled'} />
                     </h2>
                     <p>
-                      {a.provider} · {space.groups.find((g) => g.id === a.group_id)?.name || a.group_id}{' '}
-                      {a.region} {a.extra?.join(' · ')}
+                      {a.provider} · {space.groups.find((g) => g.id === a.group_id)?.name || a.group_id}
+                      {a.provider === 'cloudflare' && a.account_id ? ` · Account ID: ${a.account_id}` : ''}
+                      {a.provider !== 'cloudflare' && a.region ? ` · ${a.region}` : ''}
+                      {a.extra?.length ? ` · ${a.extra.join(' · ')}` : ''}
                     </p>
                   </div>
                   <button onClick={() => show({ action: 'items', account: a })}>
                     {t('云资源', 'Resources')} · {a.count}
                   </button>
                 </div>
+                {a.last_error && (
+                  <p role="alert" style={{ color: 'var(--danger, #e5534b)', margin: '0.35rem 0 0.5rem', fontSize: '0.88rem' }}>
+                    {t('最近同步失败原因：', 'Last sync error: ')}
+                    {a.last_error}
+                  </p>
+                )}
                 <div className="ws-facts">
                   <div>
                     {t('上次同步', 'Last sync')}
@@ -398,6 +433,21 @@ export function Clouds() {
           )}
           {(!account || action === 'rotate') && (
             <div key={provider.provider} className="ws-stack">
+              {provider.provider === 'cloudflare' && (
+                <label>
+                  {t(
+                    'Cloudflare Account ID（选填；账户级 cfat_ Token 与 R2 必填，也可用于限定域名范围）',
+                    'Cloudflare Account ID (optional; required for account-owned cfat_ tokens and R2)',
+                  )}
+                  <input
+                    name="account_id"
+                    defaultValue={account?.account_id || ''}
+                    placeholder={region.cloudflare}
+                    pattern="^$|^[0-9a-fA-F]{32}$"
+                    autoComplete="off"
+                  />
+                </label>
+              )}
               {!account && (
                 <>
                   {provider.provider === 'netcup' && (
@@ -409,21 +459,12 @@ export function Clouds() {
                       </select>
                     </label>
                   )}
-                  {!scp && <label>
-                    {provider.provider === 'cloudflare' 
-                      ? t(
-                          '账户 ID（选填，R2 必填，限定域名范围）',
-                          'Account ID (optional, required for R2, limits zone scope)',
-                        )
-                      : provider.provider === 'netcup'
-                        ? t('域名', 'Domain')
-                        : t('区域', 'Region')}
-                    <input
-                      name="region"
-                      placeholder={region[provider.provider]}
-                      required={provider.provider !== 'cloudflare'}
-                    />
-                  </label>}
+                  {!scp && provider.provider !== 'cloudflare' && (
+                    <label>
+                      {provider.provider === 'netcup' ? t('域名', 'Domain') : t('区域', 'Region')}
+                      <input name="region" placeholder={region[provider.provider]} required />
+                    </label>
+                  )}
                   {!!provider.optional?.length && (
                     <fieldset>
                       <legend>{t('额外读取权限', 'Optional inventory')}</legend>
@@ -444,9 +485,7 @@ export function Clouds() {
                 const key = raw.replace('?', '');
                 return (
                   <label key={raw}>
-                    {raw.endsWith('?')
-                      ? t('STS Token（选填，需设到期时间）', 'STS token (optional, requires expiry)')
-                      : key}
+                    {fieldLabel(provider.provider, raw)}
                     <input
                       type="password"
                       autoComplete="new-password"

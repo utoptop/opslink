@@ -101,10 +101,210 @@ impl Rpc for Live<'_> {
             {
                 continue;
             }
-            return decode(response).await;
+            return decode_with_context(&op, response, self.credentials).await;
         }
         Err(upstream())
     }
+}
+
+pub(super) fn cloudflare_permission_hint(path: &str) -> Option<&'static str> {
+    if path.contains("/dns_records") {
+        Some("可能缺少 Zone:DNS:Read 权限")
+    } else if path.contains("/r2/buckets") {
+        Some("可能缺少 Workers R2 Storage:Read 权限或 Account ID 不匹配")
+    } else if path.starts_with("/zones") {
+        Some("可能缺少 Zone:Read 权限")
+    } else if path.contains("/tokens/verify") {
+        Some("Token 无效、已过期，或与 Account ID 类型不匹配")
+    } else {
+        None
+    }
+}
+
+pub(super) fn extract_cloudflare_error(v: &Value, hint: Option<&str>) -> String {
+    let first = v["errors"].as_array().and_then(|a| a.first());
+    let code = first.and_then(|e| e["code"].as_i64());
+    let msg = first
+        .and_then(|e| e["message"].as_str())
+        .map(crate::ai::redactor::redact_sensitive)
+        .filter(|s| !s.trim().is_empty());
+    let base = match (code, msg) {
+        (Some(c), Some(m)) => format!("Cloudflare 错误 {c}: {m}"),
+        (None, Some(m)) => format!("Cloudflare 错误: {m}"),
+        _ => "Cloudflare API 请求被拒绝".into(),
+    };
+    let out = match hint {
+        Some(h) => format!("{base}（{h}）"),
+        None => base,
+    };
+    out.chars().take(240).collect()
+}
+
+fn sanitize_upstream_error(
+    status: u16,
+    op: Option<&Operation>,
+    body: &[u8],
+    credentials: Option<&Credential>,
+) -> String {
+    let cf_hint = match op {
+        Some(Operation::Cloudflare(p) | Operation::DnsCreate(p, _) | Operation::DnsUpdate(p, _) | Operation::DnsDelete(p)) => {
+            cloudflare_permission_hint(p)
+        }
+        _ => None,
+    };
+    let detail = if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        if v.get("errors").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            format!("HTTP {status} · {}", extract_cloudflare_error(&v, cf_hint))
+        } else if let Some(err) = v.get("Response").and_then(|r| r.get("Error")) {
+            let code = err["Code"].as_str().unwrap_or("Error");
+            let msg = err["Message"].as_str().unwrap_or("");
+            format!("HTTP {status} · Tencent {code}: {msg}")
+        } else if let Some(code) = v.get("Code").and_then(Value::as_str) {
+            let msg = v.get("Message").and_then(Value::as_str).unwrap_or("");
+            format!("HTTP {status} · Aliyun {code}: {msg}")
+        } else if let Some(msg) = v
+            .get("longmessage")
+            .or_else(|| v.get("shortmessage"))
+            .or_else(|| v.get("message"))
+            .and_then(Value::as_str)
+        {
+            format!("HTTP {status} · {msg}")
+        } else if let Some(h) = cf_hint {
+            format!("HTTP {status} · Cloudflare 请求失败（{h}）")
+        } else {
+            format!("Cloud API HTTP {status} 请求失败，请检查凭据、区域与权限")
+        }
+    } else if let Some(h) = cf_hint {
+        format!("HTTP {status} · Cloudflare 请求失败（{h}）")
+    } else {
+        format!("Cloud API HTTP {status} 请求失败，请检查凭据、区域与权限")
+    };
+    let clean = crate::ai::redactor::redact_sensitive(&detail)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    if credentials.is_some_and(|c| c.contains(&clean)) {
+        return format!("Cloud API HTTP {status} 请求失败，请检查凭据、区域与权限");
+    }
+    clean.chars().take(240).collect()
+}
+
+pub(super) async fn decode_with_context(
+    op: &Operation,
+    mut response: reqwest::Response,
+    credentials: &Credential,
+) -> AppResult<Value> {
+    let status = response.status();
+    if !status.is_success() {
+        let mut err_buf = Zeroizing::new(Vec::new());
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if err_buf.len() >= 8192 {
+                break;
+            }
+            let take = (8192 - err_buf.len()).min(chunk.len());
+            err_buf.extend_from_slice(&chunk[..take]);
+        }
+        let msg = sanitize_upstream_error(status.as_u16(), Some(op), &err_buf, Some(credentials));
+        return Err(AppError::Upstream(msg));
+    }
+    decode(response).await
+}
+
+pub(super) struct CfTokenVerify {
+    pub token_type: &'static str,
+    pub status: String,
+    pub endpoint: String,
+    pub detail: String,
+}
+
+pub(super) trait CfVerifyRpc {
+    async fn get_verify(&mut self, path: &str, token: &str) -> AppResult<(u16, Value)>;
+}
+
+pub(super) struct LiveCfVerify {
+    pub client: Client,
+}
+
+impl CfVerifyRpc for LiveCfVerify {
+    async fn get_verify(&mut self, path: &str, token: &str) -> AppResult<(u16, Value)> {
+        let url = format!("https://api.cloudflare.com/client/v4{path}");
+        let mut response = self
+            .client
+            .get(url)
+            .header("authorization", sensitive(&format!("Bearer {token}"))?)
+            .send()
+            .await
+            .map_err(|_| AppError::Upstream("无法连接 Cloudflare API，请检查网络".into()))?;
+        let status = response.status().as_u16();
+        let mut data = Zeroizing::new(Vec::new());
+        while let Some(chunk) = response.chunk().await.map_err(|_| upstream())? {
+            if data.len().saturating_add(chunk.len()) > 65_536 {
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        let parsed = serde_json::from_slice(&data).unwrap_or(Value::Null);
+        Ok((status, parsed))
+    }
+}
+
+/// Auto-compatible Cloudflare token verification:
+/// supports both User API Tokens (`/user/tokens/verify`) and
+/// Account API Tokens (`/accounts/{account_id}/tokens/verify`, e.g. `cfat_...`).
+pub(super) async fn verify_cloudflare_token(
+    token: &str,
+    account_id: &str,
+    rpc: &mut impl CfVerifyRpc,
+) -> AppResult<CfTokenVerify> {
+    let has_account_id =
+        account_id.len() == 32 && account_id.bytes().all(|b| b.is_ascii_hexdigit());
+    let looks_account_token = token.starts_with("cfat_");
+    let mut candidates: Vec<(&'static str, String)> = Vec::new();
+    if looks_account_token && has_account_id {
+        candidates.push(("account", format!("/accounts/{account_id}/tokens/verify")));
+        candidates.push(("user", "/user/tokens/verify".into()));
+    } else {
+        candidates.push(("user", "/user/tokens/verify".into()));
+        if has_account_id {
+            candidates.push(("account", format!("/accounts/{account_id}/tokens/verify")));
+        }
+    }
+    let mut last_err = String::new();
+    for (kind, path) in &candidates {
+        let (http, body) = rpc.get_verify(path, token).await?;
+        let token_status = body["result"]["status"].as_str().unwrap_or_default();
+        if (200..300).contains(&http) && body["success"] == true {
+            if token_status == "active" {
+                return Ok(CfTokenVerify {
+                    token_type: kind,
+                    status: token_status.to_owned(),
+                    endpoint: path.clone(),
+                    detail: if *kind == "account" {
+                        "账户级 Cloudflare Token 验证通过".into()
+                    } else {
+                        "用户级 Cloudflare Token 验证通过".into()
+                    },
+                });
+            }
+            return Err(AppError::Upstream(format!(
+                "Cloudflare Token 状态异常：{token_status}"
+            )));
+        }
+        last_err = format!(
+            "HTTP {http} ({path}) · {}",
+            extract_cloudflare_error(&body, None)
+        );
+    }
+    if looks_account_token && !has_account_id {
+        return Err(AppError::Upstream(
+            "检测到账户级 Cloudflare Token（cfat_），请填写 32 位 Cloudflare Account ID 以调用 /accounts/{account_id}/tokens/verify 校验".into(),
+        ));
+    }
+    Err(AppError::Upstream(if last_err.is_empty() {
+        "Cloudflare Token 验证失败，请检查 Token 与 Account ID".into()
+    } else {
+        last_err.chars().take(240).collect()
+    }))
 }
 
 pub(super) async fn decode(mut response: reqwest::Response) -> AppResult<Value> {

@@ -56,23 +56,44 @@ pub(in crate::api::client_api) fn gemini(tools: &[Value]) -> Value {
 
 /// GPT Actions needs a concrete operation for every tool. No generic
 /// arbitrary-name endpoint, key material, host data or examples are exported.
+#[allow(dead_code)]
 pub(in crate::api::client_api) fn openapi(origin: &str, tools: &[Value]) -> Value {
+    openapi_filtered(origin, tools, false)
+}
+
+pub(in crate::api::client_api) fn openapi_filtered(
+    origin: &str,
+    tools: &[Value],
+    authenticated: bool,
+) -> Value {
     let mut paths = json!({});
     for tool in tools {
         let Some(name) = tool["name"].as_str() else {
             continue;
         };
-        let description = tool["description"]
+        let summary = tool["description"]
             .as_str()
             .unwrap_or(name)
             .chars()
             .take(300)
             .collect::<String>();
+        let scope = tool["_meta"]["scope"].as_str().unwrap_or("");
+        let scope_note = if scope.is_empty() {
+            "Required scope: any valid host key.".to_owned()
+        } else {
+            format!("Required scope: {scope}.")
+        };
+        let description = if authenticated {
+            summary.clone()
+        } else {
+            format!("{scope_note} {summary}")
+        };
         let read_only = tool["annotations"]["readOnlyHint"].as_bool() == Some(true);
         paths[format!("/api/v1/client/tools/{name}")] = json!({"post":{
             "operationId":name,
             "x-opslink":tool["_meta"],
-            "summary":description,
+            "summary":summary,
+            "description":description,
             "x-openai-isConsequential":!read_only,
             "requestBody":{"required":true,"content":{"application/json":{"schema":tool["inputSchema"]}}},
             "responses":{
@@ -84,9 +105,14 @@ pub(in crate::api::client_api) fn openapi(origin: &str, tools: &[Value]) -> Valu
             }
         }});
     }
+    let info_desc = if authenticated {
+        "Filtered to tools authorized for the supplied Bearer API key. Check pending requests before retrying any mutation."
+    } else {
+        "Public OpsLink tool reference. Pass Authorization: Bearer <key> to filter operations to your key's granted scopes. Each operation description specifies its required scope."
+    };
     json!({"openapi":"3.1.0",
         "info":{"title":"OpsLink","version":env!("CARGO_PKG_VERSION"),
-            "description":"Operate authorized hosts. Check pending requests before retrying any mutation."},
+            "description":info_desc},
         "servers":[{"url":origin.trim_end_matches('/')}],
         "components":{"responses":{"Rejected":{"description":"Authentication, policy, validation, concurrency or upstream error","content":{"application/json":{"schema":{"type":"object","required":["code","error"],"properties":{"code":{"type":"string"},"error":{"type":"string"},"details":{}}}}}}},"securitySchemes":{"OpsLinkKey":{"type":"http","scheme":"bearer"}}},
         "security":[{"OpsLinkKey":[]}],"paths":paths
@@ -127,7 +153,7 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
         "cloud_accounts_list" => {
             let mut v = object("workspace_id", "workspace_id accounts");
             let mut row = object(
-                "account_id provider name note region enabled:b status last_sync:i? resource_count:i",
+                "account_id provider name note region provider_account_id enabled:b status last_error:s? last_sync:i? resource_count:i",
                 "account_id provider name enabled allowed_levels",
             );
             row["properties"]["allowed_levels"] = array(json!({"type":"string","enum":["read","write"]}));
@@ -243,7 +269,7 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
             "host_id tool request_id state result_locked stdout stderr truncated",
         ),
         "job_logs" => object(
-            "job_id:i kind host_id:s? target status started:i finished:i? log truncated:b total_bytes:i returned_bytes:i untrusted:b",
+            "job_id:i kind host_id:s? target status started:i finished:i? log stdout:s? stderr:s? exit_code:i? result_locked:b? truncated:b total_bytes:i returned_bytes:i untrusted:b",
             "job_id kind status log truncated total_bytes returned_bytes",
         ),
         "server_diagnose" | "compose_list" | "container_logs" | "service_logs" => object(

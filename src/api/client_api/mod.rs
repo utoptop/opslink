@@ -302,60 +302,77 @@ fn load(c: &Connection, id: &str, allow_disabled: bool) -> AppResult<Key> {
         hosts,
     })
 }
+async fn authenticate_headers(st: &AppState, h: &HeaderMap, path: &str) -> AppResult<Key> {
+    if h.get_all("authorization").iter().count() != 1 {
+        return Err(unauthorized());
+    }
+    let raw = h
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| (s.starts_with("olk_") || s.starts_with("ows_")) && s.len() == 47)
+        .ok_or_else(unauthorized)?;
+    let _permit = CHECKS.try_acquire().map_err(|_| limit())?;
+    let digest = hash_session_token(raw);
+    if raw.starts_with("ows_") {
+        if path.contains("/requests/") {
+            return Err(denied());
+        }
+        let proof = digest.clone();
+        let (id, read, write) = st
+            .db
+            .with_conn(move |c| crate::api::workspaces::client_cloud_auth(c, &proof))
+            .await?;
+        st.client_traffic.allow(format!("cloud:{id}"), 120)?;
+        let mut scopes = Vec::new();
+        if read {
+            scopes.push("cloud.read".into());
+        }
+        if write {
+            scopes.push("cloud.write".into());
+        }
+        return Ok(Key {
+            id: format!("workspace:{id}"),
+            workspace_proof: Some(digest),
+            scopes,
+            ..Key::default()
+        });
+    }
+    let mut key = st
+        .db
+        .with_conn(move |c| {
+            let (id, prior): (String, bool) = c
+                .prepare_cached(
+                    "SELECT id,0 FROM client_keys WHERE digest=?1 UNION ALL SELECT key_id,1 FROM client_previous WHERE digest=?1 AND valid_until>unixepoch()",
+                )?
+                .query_row([digest], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or_else(unauthorized)?;
+            let mut k = active(c, &id)?;
+            if prior {
+                k.serial = k.access.previous.ok_or_else(unauthorized)?;
+            }
+            c.prepare_cached(
+                "UPDATE client_keys SET last_used=unixepoch() WHERE id=? AND (last_used IS NULL OR last_used<unixepoch()-60)",
+            )?
+            .execute([id])?;
+            Ok(k)
+        })
+        .await?;
+    if key.turbo_until.is_some()
+        && (key.turbo_epoch.is_none() || key.turbo_epoch != st.vault.epoch().await)
+    {
+        key.turbo_until = None;
+    }
+    st.client_traffic.allow(format!("key:{}", key.id), 120)?;
+    st.client_traffic
+        .allow(format!("issuer:{}", key.owner), 720)?;
+    Ok(key)
+}
 impl FromRequestParts<AppState> for Key {
     type Rejection = AppError;
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> AppResult<Self> {
-        let h = &parts.headers;
-        if h.get_all("authorization").iter().count() != 1 {
-            return Err(unauthorized());
-        }
-        let raw = h
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .filter(|s| (s.starts_with("olk_") || s.starts_with("ows_")) && s.len() == 47)
-            .ok_or_else(unauthorized)?;
-        let _permit = CHECKS.try_acquire().map_err(|_| limit())?;
-        let digest = hash_session_token(raw);
-        if raw.starts_with("ows_") {
-            if parts.uri.path().contains("/requests/") {
-                return Err(denied());
-            }
-            let proof = digest.clone();
-            let (id, read, write) = st.db.with_conn(move |c| {
-                crate::api::workspaces::client_cloud_auth(c, &proof)
-            }).await?;
-            st.client_traffic.allow(format!("cloud:{id}"), 120)?;
-            let mut scopes = Vec::new();
-            if read {
-                scopes.push("cloud.read".into());
-            }
-            if write {
-                scopes.push("cloud.write".into());
-            }
-            return Ok(Key {
-                id: format!("workspace:{id}"),
-                workspace_proof: Some(digest),
-                scopes,
-                ..Key::default()
-            });
-        }
-        let mut key=st.db.with_conn(move|c|{
-   let (id,prior):(String,bool)=c.prepare_cached("SELECT id,0 FROM client_keys WHERE digest=?1 UNION ALL SELECT key_id,1 FROM client_previous WHERE digest=?1 AND valid_until>unixepoch()")?.query_row([digest],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(unauthorized)?;
-   let mut k=active(c,&id)?;
-   if prior{k.serial=k.access.previous.ok_or_else(unauthorized)?;}
-   c.prepare_cached("UPDATE client_keys SET last_used=unixepoch() WHERE id=? AND (last_used IS NULL OR last_used<unixepoch()-60)")?.execute([id])?;
-   Ok(k)
-  }).await?;
-        if key.turbo_until.is_some()
-            && (key.turbo_epoch.is_none() || key.turbo_epoch != st.vault.epoch().await)
-        {
-            key.turbo_until = None;
-        }
-        st.client_traffic.allow(format!("key:{}", key.id), 120)?;
-        st.client_traffic
-            .allow(format!("issuer:{}", key.owner), 720)?;
-        Ok(key)
+        authenticate_headers(st, &parts.headers, parts.uri.path()).await
     }
 }
 
@@ -384,10 +401,14 @@ async fn openai(
 async fn gemini(key: Key) -> Json<Value> {
     Json(protocol::gemini(&tools(&key)))
 }
-async fn openapi() -> AppResult<Json<Value>> {
+async fn openapi(State(st): State<AppState>, headers: HeaderMap) -> AppResult<Json<Value>> {
     let origin = origin();
     if !origin.starts_with("https://") {
         return Err(bad("Set HTTPS server.public_url to export GPT Actions"));
+    }
+    if headers.get("authorization").is_some() {
+        let key = authenticate_headers(&st, &headers, "/api/v1/client/openapi.json").await?;
+        return Ok(Json(protocol::openapi_filtered(&origin, &tools(&key), true)));
     }
     let k = Key {
         id: String::new(),
@@ -400,7 +421,7 @@ async fn openapi() -> AppResult<Json<Value>> {
         turbo_epoch: None,
         ..Key::default()
     };
-    Ok(Json(protocol::openapi(&origin, &tools(&k))))
+    Ok(Json(protocol::openapi_filtered(&origin, &tools(&k), false)))
 }
 async fn mcp(
     State(st): State<AppState>,
@@ -586,7 +607,8 @@ async fn retire(
 async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
     let owner = auth.session.identity.username;
     let grant = auth.session.identity.grant;
-    let (keys,mut requests)=st.db.with_conn(move|c|{
+    let _ = crate::api::workspaces::migrate_legacy_cloudflare_keys(&st, &owner).await;
+    let (keys,mut requests,cloud_accounts)=st.db.with_conn(move|c|{
   cleanup(c)?;
   let rows=c.prepare("SELECT id,name,k.hint,json(scopes),direct,created,expires,last_used,revoked,(SELECT json_group_array(host_id) FROM client_targets WHERE key_id=k.id),CASE WHEN turbo_until>unixepoch() AND revoked IS NULL AND turbo_epoch=?2 THEN turbo_until END,
       coalesce(a.host_tags,'[]'),coalesce(a.tools,'[]'),coalesce(a.actions,'{}'),coalesce(a.priority,1),coalesce(a.disabled,0),coalesce(a.version,0),p.valid_until,p.hint
@@ -599,8 +621,12 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
       "previous_until":r.get::<_,Option<i64>>(17)?,"previous_hint":r.get::<_,Option<String>>(18)?,
       "turbo_until":r.get::<_,Option<i64>>(10)?,"scopes":serde_json::from_str::<Value>(&r.get::<_,String>(3)?).unwrap_or_default(),"direct":r.get::<_,bool>(4)?,"created":r.get::<_,i64>(5)?,"expires":r.get::<_,i64>(6)?,"last_used":r.get::<_,Option<i64>>(7)?,"revoked":r.get::<_,Option<i64>>(8)?,"host_ids":serde_json::from_str::<Value>(&r.get::<_,String>(9)?).unwrap_or_default()})))?.collect::<rusqlite::Result<Vec<_>>>()?;
   let items=c.prepare("SELECT r.id,k.name,r.host_id,r.tool,r.status,r.created,r.request_id,r.payload,r.key_id,r.mode,r.phase,r.svc,r.wait_ms,coalesce(a.priority,1) FROM client_requests r JOIN client_keys k ON k.id=r.key_id LEFT JOIN client_admissions a ON a.task_id=r.id WHERE k.owner=? ORDER BY r.status='pending' DESC,r.created DESC LIMIT 80")?
-   .query_map([owner],|r|Ok(json!({"id":r.get::<_,String>(0)?,"key_name":r.get::<_,String>(1)?,"host_id":r.get::<_,String>(2)?,"tool":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"created":r.get::<_,i64>(5)?,"request_id":r.get::<_,String>(6)?,"payload":r.get::<_,String>(7)?,"key_id":r.get::<_,String>(8)?,"mode":r.get::<_,String>(9)?,"phase":r.get::<_,Option<String>>(10)?,"svc":r.get::<_,bool>(11)?,"queue_ms":r.get::<_,Option<i64>>(12)?,"priority":r.get::<_,u8>(13)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-  Ok((rows,items))
+   .query_map([&owner],|r|Ok(json!({"id":r.get::<_,String>(0)?,"key_name":r.get::<_,String>(1)?,"host_id":r.get::<_,String>(2)?,"tool":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"created":r.get::<_,i64>(5)?,"request_id":r.get::<_,String>(6)?,"payload":r.get::<_,String>(7)?,"key_id":r.get::<_,String>(8)?,"mode":r.get::<_,String>(9)?,"phase":r.get::<_,Option<String>>(10)?,"svc":r.get::<_,bool>(11)?,"queue_ms":r.get::<_,Option<i64>>(12)?,"priority":r.get::<_,u8>(13)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+  let cloud_accounts = crate::api::workspaces::client_cloud_accounts(c, &owner, false, true, &json!({}))
+      .ok()
+      .and_then(|v| v.get("accounts").cloned())
+      .unwrap_or_else(|| json!([]));
+  Ok((rows,items,cloud_accounts))
  }).await?;
     for r in &mut requests {
         let payload = r["payload"].take();
@@ -633,7 +659,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
         }
     }
     Ok(Json(
-        json!({"authenticated":true,"vault_unlocked":true,"keys":keys,"requests":requests,"origin":origin(),"server_time":chrono::Utc::now().timestamp()}),
+        json!({"authenticated":true,"vault_unlocked":true,"keys":keys,"requests":requests,"cloud_workspace":"personal","cloud_accounts":cloud_accounts,"origin":origin(),"server_time":chrono::Utc::now().timestamp()}),
     ))
 }
 
