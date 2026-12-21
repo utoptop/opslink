@@ -1,6 +1,6 @@
 services:
   aegis-ssh:
-    image: utoptop/opslink:3.0.2
+    image: utoptop/opslink:3.0.3
     read_only: true
     stop_grace_period: 35s
     pids_limit: 160

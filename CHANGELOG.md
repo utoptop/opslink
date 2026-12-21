@@ -1,5 +1,11 @@
 # 变更记录
 
+## 3.0.3
+
+- 客户端 MCP 与 REST 接口升级为低 Token 统一云厂商 API 网关，收敛暴露 `cloud_accounts_list` 与 `cloud_api_call` 两个通用工具，自动完成 Cloudflare（Bearer）、阿里云（ACS3-HMAC-SHA256）、腾讯云（TC3-HMAC-SHA256）及 netcup（CCP 自动登录登出 / SCP Bearer）认证与签名。
+- 新增客户端 API Key 独立的 `cloud.read` / `cloud.write` 权限开关（兼容静态与动态 scope，纯云密钥免选主机）；无 `cloud.write` 权限发起写操作明确返回 `403` 与缺失权限说明。
+- 实施严格官方域名白名单防 SSRF、写操作脱敏审计日志、高危删除类操作（`DELETE`、`Delete*`、`Terminate*`、`Release*`）默认走 OpsLink 面板审批流程并复用 `request_status`/`request_wait`，以及超过 32 KiB 响应体自动截断与原字节数提示。
+
 ## 3.0.2
 
 - 为个人和工作空间密钥提供三项缓存云资源查询，需显式授予 cloud.read。MCP 提供脱敏后的错误状态与详情。REST 区分参数、权限和工具不存在。
