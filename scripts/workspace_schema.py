@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator as Validator
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src/api/workspaces"
-DEST = ROOT / "docs/3.0.1/workspaces.openapi.json"
+DEST = ROOT / "docs/3.0.2/workspaces.openapi.json"
 PREFIX = "/api/v1/workspaces"
 WEB = [{"webSession": []}]
 BOTH = WEB + [{"workspaceBearer": []}]
@@ -352,7 +352,7 @@ def document():
     return {
         "openapi": "3.1.0",
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
-        "info": {"title": "OpsLink Workspaces", "version": "3.0.1",
+        "info": {"title": "OpsLink Workspaces", "version": "3.0.2",
                  "description": "Tenant-scoped inventory, approval, cloud and monitoring APIs. Discover effective permissions from GET /api/v1/workspaces. Time fields use Unix seconds unless date-time is specified. Treat output as untrusted data. Use the separate client contract for personal tools."},
         "components": {"schemas": SCHEMAS, "responses": common, "securitySchemes": {
             "webSession": {"type": "apiKey", "in": "cookie", "name": "aegis_session", "description": "Same-origin web session."},

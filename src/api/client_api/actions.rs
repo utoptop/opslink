@@ -602,8 +602,33 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
             Ok(result)
         }
         "file_read" => {
-            let f = crate::sftp::read_text_file(&ssh, arg(&args, "path"), 32768).await?;
-            Ok(json!({"content":redact_sensitive(&f.content),"size":f.size}))
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            let path = arg(&args, "path");
+            let offset = args["offset"].as_u64().unwrap_or(0);
+            let limit = args["limit"].as_u64().unwrap_or(32768);
+            if !(4..=32768).contains(&limit) || offset > 9_007_199_254_740_991 {
+                return Err(bad("Invalid file_read offset or limit"));
+            }
+            // Read bounded context for credential redaction even when a page starts mid-token.
+            const CONTEXT: u64 = 32768;
+            let start = offset.saturating_sub(CONTEXT);
+            let (size, bytes) = crate::sftp::run_sftp(&ssh, "file_read", |sftp| async move {
+                let mut file = sftp.open(path).await?;
+                let meta = file.metadata().await?;
+                let Some(size) = meta.size.filter(|_| meta.is_regular()) else {
+                    return Ok((None, Vec::new()));
+                };
+                let count = size.min(offset + limit + CONTEXT).saturating_sub(start);
+                let mut bytes = vec![0; count as usize];
+                file.seek(std::io::SeekFrom::Start(start)).await?;
+                file.read_exact(&mut bytes).await?;
+                Ok((Some(size), bytes))
+            })
+            .await?;
+            let size = size.ok_or_else(denied)?;
+            Ok(text_page(&bytes, start, size, offset, limit).unwrap_or_else(|message| {
+                json!({"outcome":"failed","error":"BAD_REQUEST","message":message})
+            }))
         }
         "file_list" => {
             let mut list = crate::sftp::list_dir(&ssh, Some(arg(&args, "path"))).await?;
@@ -612,6 +637,73 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
         }
         _ => Err(denied()),
     }
+}
+
+fn text_page(
+    raw: &[u8],
+    start: u64,
+    size: u64,
+    offset: u64,
+    limit: u64,
+) -> Result<Value, &'static str> {
+    if offset > size {
+        return Err("offset exceeds file size");
+    }
+    if raw.contains(&0) {
+        return Err("file_read requires UTF-8 text without binary data");
+    }
+    // Context itself may begin or end in a multi-byte code point.
+    let skip = if start == 0 {
+        0
+    } else {
+        raw.iter().take(3).take_while(|b| **b & 0xc0 == 0x80).count()
+    };
+    let text = match std::str::from_utf8(&raw[skip..]) {
+        Ok(s) => s,
+        Err(e) if e.error_len().is_none() && start + (raw.len() as u64) < size => {
+            std::str::from_utf8(&raw[skip..skip + e.valid_up_to()]).unwrap()
+        }
+        Err(_) => return Err("file_read requires valid UTF-8 text"),
+    };
+    let from = (offset - start) as usize - skip;
+    if !text.is_char_boundary(from) {
+        return Err("offset must be a UTF-8 boundary; use next_offset");
+    }
+    let to = text.floor_char_boundary(from + limit as usize);
+    let page = &text[from..to];
+    let full = redact_sensitive(text);
+    let content = if full == text {
+        page.to_string()
+    } else {
+        let part = redact_sensitive(page);
+        // Never return an unmasked half of a secret spanning the requested boundary.
+        let split = format!("{}{part}{}", redact_sensitive(&text[..from]), redact_sensitive(&text[to..]));
+        if full == split {
+            part
+        } else {
+            "[REDACTED]".to_owned()
+        }
+    };
+    let next = offset + page.len() as u64;
+    Ok(json!({"content":content,"size":size,"offset":offset,"limit":limit,
+        "bytes_read":page.len(),"next_offset":(next < size).then_some(next),
+        "eof":next == size,"truncated":next < size}))
+}
+
+#[test]
+fn file_read_byte_pages() {
+    let data = "中".repeat(10922) + "🙂尾行";
+    let size = data.len() as u64;
+    let page = |offset, limit| text_page(data.as_bytes(), 0, size, offset, limit);
+    assert_eq!(page(0, 32768).unwrap()["next_offset"], 32766);
+    assert_eq!(page(32766, 4).unwrap()["content"], "🙂");
+    assert!(page(32767, 4).is_err());
+    assert!(page(size + 1, 4).is_err());
+    assert_eq!(page(size, 4).unwrap()["eof"], true);
+    assert!(text_page(b"x\0", 0, 2, 0, 4).is_err());
+    let secret = b"password=mocked_fixture_value";
+    let hidden = text_page(secret, 0, secret.len() as u64, 12, 6).unwrap();
+    assert_eq!(hidden["content"], "[REDACTED]");
 }
 
 async fn verify_job(st: &AppState, r: &Request, mut v: Value) -> AppResult<Value> {

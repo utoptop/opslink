@@ -1,4 +1,4 @@
-"""Exercise 2.8.1 -> 3.0.1 (v23) and cold restore with disposable, locally generated data only."""
+"""Exercise 2.8.1 -> 3.0.2 (v23) and cold restore with disposable, locally generated data only."""
 
 import contextlib
 import http.cookiejar
@@ -17,10 +17,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from history_smoke import INSERT_METRIC, HistoryFixture
 
+V23 = "--from-301" in sys.argv
 V22 = "--from-30" in sys.argv
 V21 = "--from-29" in sys.argv
-OLD = "opslink-test:3.0.0" if V22 else "opslink-test:2.9.0" if V21 else "utoptop/opslink@sha256:211231b69868d4878b8e5fcb3be98e8084e803f4c60e71630d8bc3664c7c46b9"
-NEW = os.environ.get("OPSLINK_TEST_IMAGE", "opslink-test:3.0.1")
+OLD = "opslink-test:3.0.1" if V23 else "opslink-test:3.0.0" if V22 else "opslink-test:2.9.0" if V21 else "utoptop/opslink@sha256:211231b69868d4878b8e5fcb3be98e8084e803f4c60e71630d8bc3664c7c46b9"
+NEW = os.environ.get("OPSLINK_TEST_IMAGE", "opslink-test:3.0.2")
 PYTHON = "python:3.13-alpine"
 
 
@@ -84,7 +85,7 @@ def app(version, volume):
             try:
                 report = call("/health")
                 assert report["version"] == (
-                    ("3.0.0" if V22 else "2.9.0" if V21 else "2.8.1") if version == OLD else "3.0.1"
+                    ("3.0.1" if V23 else "3.0.0" if V22 else "2.9.0" if V21 else "2.8.1") if version == OLD else "3.0.2"
                 )
                 break
             except OSError:
@@ -195,7 +196,7 @@ with sqlite3.connect('/fixture/aegis.db') as db:
     for state in ('planned','success','failed','reviewed'):
         db.execute("INSERT INTO project_releases(id,project,repo,git_ref,revision,action,manifest,host_id,host_stamp,fingerprint,actor,status,created) VALUES(?, 'app', 'test/app', 'main', ?, 'pull', '', 'test', 'test', 'test', 'owner', ?, unixepoch()-1000)",(state,'2'*40,state))
 """, INSERT_METRIC, json.dumps(metrics.rows))
-    check(primary, 22 if V22 else 21 if V21 else 20)
+    check(primary, 23 if V23 else 22 if V22 else 21 if V21 else 20)
     docker(
         "run",
         "--pull=never",
@@ -251,5 +252,5 @@ with sqlite3.connect('/fixture/aegis.db') as db:
         metrics.check(call)
         assert call("/projects")["keys"][0]["id"] == key_id
         assert call("/ai/sessions")[0]["id"] == session["id"]
-    check(backup, 22 if V22 else 21 if V21 else 20)
-    print(("3.0.0" if V22 else "2.9.0" if V21 else "2.8.1")+" -> 3.0.1 (v23) -> raw expiry -> restart v23 -> cold rollback login, session and raw samples OK")
+    check(backup, 23 if V23 else 22 if V22 else 21 if V21 else 20)
+    print(("3.0.1" if V23 else "3.0.0" if V22 else "2.9.0" if V21 else "2.8.1")+" -> 3.0.2 (v23) -> raw expiry -> restart v23 -> cold rollback login, session and raw samples OK")

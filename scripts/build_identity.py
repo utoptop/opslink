@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-inputs = ['docs/3.0.1/workspaces.openapi.json', 'Cargo.toml', 'Cargo.lock', 'Dockerfile', '.dockerignore', 'src',
+inputs = ['docs/3.0.2/workspaces.openapi.json', 'Cargo.toml', 'Cargo.lock', 'Dockerfile', '.dockerignore', 'src', 'agent/docker-compose.yml', 'agent/docker-run.txt',
           'web/package.json', 'web/package-lock.json', 'web/tsconfig.json',
           'web/index.html', 'web/src', 'web/public', 'web/vite.config.ts']
 

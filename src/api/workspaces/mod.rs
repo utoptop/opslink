@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 mod accounts;
 mod cloud;
+pub(super) use cloud::client::{client_cloud, client_cloud_auth};
 pub(crate) mod failover;
 mod inventory;
 mod plans;
@@ -293,7 +294,7 @@ fn require(
     if !a.permits(permission) || group.is_some_and(|g| !a.group(g)) {
         return Err(denied());
     }
-    if !a.hosts.is_empty() && permission.starts_with("cloud.") {
+    if !a.hosts.is_empty() && permission.starts_with("cloud.") && permission != "cloud.read" {
         return Err(denied());
     }
     Ok(())
@@ -327,7 +328,7 @@ pub fn routes() -> Router<AppState> {
             get(|| async {
                 (
                     [("content-type", "application/json")],
-                    include_str!("../../../docs/3.0.1/workspaces.openapi.json"),
+                    include_str!("../../../docs/3.0.2/workspaces.openapi.json"),
                 )
             }),
         )

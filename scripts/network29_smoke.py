@@ -67,13 +67,14 @@ from unittest.mock import patch
 def probe(action, port=8080, family=4, host='fixture', canned=None):
     argv=['probe.py',action,host,str(port),str(family),'2']
     if canned is None:
-        raw=subprocess.run([sys.executable,'-I','-B','-',*argv[1:]],input=source,
+        raw=subprocess.run([sys.executable,'-I','-B','-S','-',*argv[1:]],input=source,
                            capture_output=True,text=True,timeout=18,check=True)
         result=json.loads(raw.stdout)
     else:
         buf=io.StringIO()
         with contextlib.redirect_stdout(buf),patch.object(sys,'argv',argv),patch.object(subprocess,'run') as runner:
-            runner.return_value.stdout=canned
+            if isinstance(canned,Exception): runner.side_effect=canned
+            else: runner.return_value.stdout=canned
             exec(compile(source,'probe.py','exec'),{'__name__':'__main__'})
             runner.assert_called_once()
         import signal
@@ -119,6 +120,13 @@ for family in [4,6]:
 blocked=probe('tcp',host='127.0.0.1')
 assert not blocked['ok'] and blocked['error']=='PermissionError'
 print("Loopback destination rejected")
+assert probe("ping",canned=subprocess.TimeoutExpired('ping',10))["error"]=="TimeoutExpired"
+assert probe("mtr",canned=FileNotFoundError())["error"]=="FileNotFoundError"
+stalled=source.replace("signal.alarm(14)","signal.alarm(1); time.sleep(5)")
+r=subprocess.run([sys.executable,'-I','-B','-S','-','dns','fixture','443','4','1'],
+    input=stalled,text=True,timeout=4,capture_output=True)
+assert r.returncode==124 and not r.stdout
+print("Probe deadline, child timeout and missing runtime tool distinguished")
 ip=probe("dns")["records"][0]
 for fmt in ['mdev','stddev']:
     p=probe("ping",canned="2 packets transmitted, 2 received, 0% packet loss\nrtt min/avg/max/"+fmt+" = 0.2/0.4/0.6/0.1 ms\n")

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 
 # ==============================================================================
 # Stage 1: Build React + TypeScript + Vite + Tailwind CSS frontend bundle
@@ -44,7 +44,8 @@ ENV OPSLINK_REVISION=${VCS_REF}
 # Copy real Rust sources and built frontend assets for rust-embed
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY docs/3.0.1/workspaces.openapi.json ./docs/3.0.1/
+COPY agent/docker-compose.yml agent/docker-run.txt ./agent/
+COPY docs/3.0.2/workspaces.openapi.json ./docs/3.0.2/
 COPY --from=frontend-builder /app/web/dist ./web/dist
 
 RUN touch src/lib.rs src/main.rs \
@@ -56,10 +57,15 @@ RUN touch src/lib.rs src/main.rs \
 # ==============================================================================
 # Stage 3: Minimal distroless nonroot runtime image
 # ==============================================================================
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM scratch
+# Omit libstdc++'s GDB Python helpers even from the underlying image layers.
+COPY --from=runtime --exclude=**/*.py --exclude=**/*.pyc / /
+WORKDIR /home/nonroot
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ARG VCS_REF=unversioned
 ARG SOURCE_URL
-ARG VERSION=3.0.1
+ARG VERSION=3.0.2
 LABEL org.opencontainers.image.title="OpsLink" org.opencontainers.image.version="${VERSION}" org.opencontainers.image.source="${SOURCE_URL}" org.opencontainers.image.revision="${VCS_REF}"
 ENV MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 TOKIO_WORKER_THREADS=3
 

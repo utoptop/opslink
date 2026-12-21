@@ -107,7 +107,7 @@ impl Access {
             })
             || (!self.host_tags.is_empty() && !scopes.iter().any(|s| s == "monitor"))
             || (hosts.is_empty()
-                && (self.host_tags.is_empty() || scopes.iter().any(|s| s != "monitor")))
+                && scopes.iter().any(|s| s != "cloud.read" && (s != "monitor" || self.host_tags.is_empty())))
             || hosts.len() > 256
             || scopes.is_empty()
             || scopes.iter().any(|s| !SCOPES.contains(&s.as_str()))
@@ -161,6 +161,22 @@ mod tests {
         args["probe"] = json!("dns");
         args["target_id"] = json!("c");
         assert!(catalog::validate(&key, "network_probe", &args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_catalog_does_not_grant_hosts() -> AppResult<()> {
+        let mut key = Key { scopes: vec!["cloud.read".into()], ..Key::default() };
+        key.access.validate(&[], &key.scopes, false)?;
+        assert_eq!(catalog::effective_tools(&key).len(), 3);
+        assert!(!catalog::allowed(&key, "hosts_list"));
+        assert!(catalog::tools(&key).iter().all(|t| t["annotations"]["readOnlyHint"] == true));
+        key.access.host_tags = vec!["team-a".into()];
+        key.scopes.push("monitor".into());
+        key.access.validate(&[], &key.scopes, false)?;
+        assert!(catalog::allowed(&key, "cloud_resources_list"));
+        key.scopes.remove(0);
+        assert!(!catalog::allowed(&key, "cloud_resources_list"));
         Ok(())
     }
 

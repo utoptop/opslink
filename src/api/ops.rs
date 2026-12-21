@@ -142,13 +142,17 @@ async fn summary(st: &AppState) -> AppResult<Vec<Value>> {
     (SELECT avg(ram) FROM hourly WHERE host_id=h.id AND hour>=unixepoch()-604800 AND hour<unixepoch()-3600),
     CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json,'$.docker_available') END,
     CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json,'$.collection_ms') END,
-    CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json,'$.docker_status') END
+    CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json,'$.docker_status') END,
+    (SELECT CASE WHEN locked=0 THEN 'enabled' ELSE 'locked' END FROM monitor_ssh_grants WHERE host_id=h.id),
+    CASE WHEN json_valid(m.payload_json) THEN json_extract(m.payload_json,'$.agent_metrics') END
     FROM hosts h LEFT JOIN host_metrics m ON m.id=(SELECT id FROM host_metrics WHERE host_id=h.id ORDER BY sampled_at DESC LIMIT 1) ORDER BY h.name")?;
     let rows=q.query_map([interval*3],|r|{
         let f=|i|r.get::<_,Option<f64>>(i);
         Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"time":r.get::<_,Option<String>>(2)?,
         "cpu":f(3)?,"ram":f(4)?,"disk":f(5)?,"running":f(6)?,"total":f(7)?,"rx":f(8)?,"tx":f(9)?,"alerts":f(10)?,"persistent":r.get::<_,bool>(11)?,"live":r.get::<_,bool>(12)?,"peak24":f(13)?,"agent":r.get::<_,Option<i64>>(14)?,"agent_version":r.get::<_,Option<String>>(15)?,"cpu_baseline":f(16)?,"ram_baseline":f(17)?,
-        "docker_available":r.get::<_,Option<bool>>(18)?,"collection_ms":r.get::<_,Option<u64>>(19)?,"docker_status":r.get::<_,Option<String>>(20)?}))
+        "docker_available":r.get::<_,Option<bool>>(18)?,"collection_ms":r.get::<_,Option<u64>>(19)?,"docker_status":r.get::<_,Option<String>>(20)?,
+        "ssh_grant":r.get::<_,Option<String>>(21)?,
+        "agent_metrics":r.get::<_,Option<String>>(22)?.and_then(|s|serde_json::from_str::<Value>(&s).ok())}))
     })?.collect::<Result<Vec<_>,_>>()?;
     Ok(rows)
  }).await?;

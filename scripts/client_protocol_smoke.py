@@ -97,6 +97,9 @@ def rpc(method, rid, params=None):
     return msg
 
 
+LOG_TOOLS = {"container_logs", "service_logs", "task_logs"}
+
+
 def check_protocol(s, key, target, other):
     token = key["token"]
     me = s.api("/client/whoami", token=token)
@@ -108,7 +111,7 @@ def check_protocol(s, key, target, other):
     assert s.api("/client/mcp", b"{", token=token, status=400)["error"]["code"] == -32700
 
     schema = s.api("/client/openapi.json")
-    assert len(schema["paths"]) == 25
+    assert len(schema["paths"]) == 31
     assert schema["openapi"] == "3.1.0" and schema["servers"][0]["url"] == ORIGIN
     assert schema["components"]["securitySchemes"]["OpsLinkKey"]["scheme"] == "bearer"
     assert schema["paths"]["/api/v1/client/tools/server_exec"]["post"]["x-openai-isConsequential"]
@@ -119,15 +122,28 @@ def check_protocol(s, key, target, other):
     names = [entry["name"] for entry in catalog]
     assert "hosts_list" in names and "host_metrics" in names and "server_exec" not in names
     assert len(names) == len(set(names))
-    oai = s.api("/client/openai", token=token)["tools"]
+    assert LOG_TOOLS.isdisjoint(names)
+    exported = s.api("/client/openai", token=token)
+    assert exported == s.api("/client/openai?format=responses", token=token)
+    wrapped = s.api("/client/openai?format=chat", token=token)
+    assert "format" in s.api("/client/openai?format=unknown", token=token, status=400)["error"]
+    assert exported["annotations"] == wrapped["annotations"] == {c["name"]: c["annotations"] for c in catalog}
+    oai = exported["tools"]
     gem = s.api("/client/gemini", token=token)["tools"][0]["functionDeclarations"]
     assert [tool["name"] for tool in oai] == names == [tool["name"] for tool in gem]
-    for o, g, c in zip(oai, gem, catalog):
+    assert len(wrapped["tools"]) == len(oai)
+    for o, w, g, c in zip(oai, wrapped["tools"], gem, catalog):
+        assert set(o) == {"name", "description", "type", "strict", "parameters"}
+        assert w == {"type": "function", "function": {k: v for k, v in o.items() if k != "type"}}
+        assert c["annotations"]["readOnlyHint"] and o["description"].startswith("Read-only.")
         assert o["parameters"] == g["parametersJsonSchema"] == c["inputSchema"]
     hosts = s.api("/client/tools/hosts_list", {}, token=token)
     assert target in json.dumps(hosts) and other not in json.dumps(hosts)
     s.api("/client/tools/host_metrics", {"host_id": other}, token=token, status=403)
-    s.api("/client/tools/server_exec", {"host_id": target}, token=token, status=403)
+    assert s.api("/client/tools/server_exec", {"host_id": target}, token=token, status=403)["code"] == "CLIENT_SCOPE"
+    assert s.api("/client/tools/nonexistent_tool", {}, token=token, status=404)["code"] == "NOT_FOUND"
+    assert "host_id" in s.api("/client/tools/host_metrics", {}, token=token, status=400)["error"]
+    assert "bogus" in s.api("/client/tools/hosts_list", {"bogus":1}, token=token, status=400)["error"]
     event = {"type": "function_call", "call_id": "call_one", "name": "hosts_list", "arguments": "{}"}
     output = s.api("/client/openai/call", event, token=token)
     assert output["type"] == "function_call_output" and output["call_id"] == "call_one"
@@ -157,7 +173,11 @@ def check_protocol(s, key, target, other):
     assert mcp(listing)["result"]["tools"] == catalog
     mcp(listing, status=403, headers={"Origin": "https://other.example.org"})
     hidden = rpc("tools/call", "no", {"name": "server_exec", "arguments": {"host_id": target}})
-    assert mcp(hidden, status=400)["error"]["code"] == -32602
+    hidden_error = mcp(hidden, status=400)["error"]
+    assert hidden_error["code"] == -32602 and hidden_error["data"]["status"] == 403
+    invalid = mcp(rpc("tools/call", "bad", {"name":"host_metrics","arguments":{}}))["result"]
+    assert invalid["isError"] and invalid["structuredContent"]["error"]["status"] == 400
+    assert "host_id" in invalid["content"][0]["text"]
 
     hdr = {"MCP-Protocol-Version": VERSION, "Mcp-Method": "server/discover"}
     discover = rpc("server/discover", 3, {"_meta": META})
@@ -276,6 +296,8 @@ def check_actions(s, owner):
             opts = dict(name="review", scopes=["operate", "terminal"], host_ids=[host], days=1,
                         password=owner["password"], otp="")
             review = s.api("/clients", opts, admin=True)
+            hints = s.api("/client/openai?format=chat", token=review["token"])["annotations"]["server_exec"]
+            assert hints["destructiveHint"] and not hints["readOnlyHint"]
             direct = s.api("/clients", dict(opts, name="direct", direct=True), admin=True)
             args = dict(host_id=host, request_id="approval_1", command="printf reviewed")
             tool = "/client/tools/server_exec"
@@ -410,6 +432,10 @@ def main():
             overview = s.api("/clients", admin=True)
             assert key["token"] not in json.dumps(overview) and overview["keys"][0]["id"] == key["id"]
             check_protocol(s, key, *hosts)
+            logs = s.api("/clients", dict(opts, name="logs-reader", scopes=["logs"]), admin=True)
+            hints = s.api("/client/openai?format=chat", token=logs["token"])["annotations"]
+            assert set(hints) == LOG_TOOLS | {"hosts_list"}
+            assert all(h["readOnlyHint"] and not h["destructiveHint"] for h in hints.values())
             assert s.api("/client/tools/fleet_status",{},token=key["token"])["hosts"][0]["freshness"]=="missing"
             s.api("/clients/"+key["id"]+"/turbo",{"minutes":5,"password":owner["password"]},admin=True,status=403)
             snap=dict(host_id=hosts[0],sampled_at=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime(time.time()-7200)),os_info="fixture",cpu_cores=1,cpu_percent=37.5,

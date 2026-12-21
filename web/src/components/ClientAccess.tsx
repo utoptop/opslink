@@ -52,7 +52,7 @@ const mutable = (scopes: string[]) =>
   );
 const withService = (scopes: string[]) =>
   scopes.some((s) =>
-    ['operate', 'shell', 'files', 'containers', 'compose', 'diagnose', 'network', 'database'].includes(s),
+    ['operate', 'shell', 'files', 'containers', 'compose', 'diagnose', 'network', 'logs', 'database'].includes(s),
   );
 export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
   const zh = useI18n().locale === 'zh';
@@ -167,7 +167,9 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
       setForm(true);
     });
   const canDirect = mutable(scopes);
+  const cloudOnly = scopes.length === 1 && scopes[0] === 'cloud.read';
   const { valid, host_tags, tools, actions } = policy(limits, scopes);
+  const needsHost = scopes.some((s) => s !== 'cloud.read' && !(s === 'monitor' && host_tags.length));
   const minimal = editing && (changeMode === 'grace' || changeMode === 'enable');
   const patch = editing && (changeMode === 'policy' || changeMode === 'enable');
   const submitLabel = !editing
@@ -258,7 +260,7 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
           : { disabled: false }
         : {
             name: !editing || patch ? f.get('name') : undefined,
-            host_ids: targets,
+            host_ids: cloudOnly ? [] : targets,
             scopes,
             direct: canDirect && direct,
             days: f.get('days') ? Number(f.get('days')) : undefined,
@@ -307,7 +309,9 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
     diagnose: t('只读诊断', 'Diagnostics'),
     projects: t('项目与发布记录', 'Projects'),
     terminal: t('共享终端读写', 'Shared terminals'),
+    logs: t('容器、系统服务与本密钥任务日志（只读）', 'Container, service and own task logs (read-only)'),
     network: t('网络诊断', 'Network diagnostics') + ' · network_probe',
+    'cloud.read': t('云资源只读', 'Cloud inventory (read-only)') + ' · cloud.read',
     files: t('文件读取与列表', 'Read files and directories'),
     containers: t('容器启停与重启', 'Container lifecycle'),
     compose: t('管理 Compose', 'Manage Compose'),
@@ -480,7 +484,7 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                   </select>
                 </label>
               </div>
-              <fieldset>
+              <fieldset hidden={cloudOnly} disabled={cloudOnly}>
                 <legend>
                   {t('授权主机', 'Allowed hosts')} · {targets.length}
                 </legend>
@@ -518,6 +522,14 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                     ))}
                 </div>
               </fieldset>
+              {scopes.includes('cloud.read') && (
+                <p>
+                  {t(
+                    '只读个人空间的脱敏云账户、已同步资源和同步状态。主机选择和标签不限制云资源。仅查询云资源时取消其他权限，无需选择主机。',
+                    'Read masked accounts, synced resources and sync status in your personal workspace. Hosts and tags do not limit cloud access. For cloud-only access, clear all other scopes. No hosts are required.',
+                  )}
+                </p>
+              )}
               {scopes.includes('network') && (
                 <p className={targets.length < 2 ? 'ca-warning' : undefined}>
                   {t(
@@ -593,7 +605,7 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                 busy ||
                 (!minimal &&
                   (!valid ||
-                    (!targets.length && (!host_tags.length || scopes.some((s) => s !== 'monitor'))) ||
+                    (!targets.length && needsHost) ||
                     !scopes.length))
               }
             >
@@ -658,9 +670,7 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                 <section className="ca-box ca-empty">
                   <Plug size={26} />
                   <h3>
-                    {!hosts.length
-                      ? t('请先在主机库添加主机', 'Add a host to get started')
-                      : t('还没有客户端密钥', 'No client keys yet')}
+                    {t('还没有客户端密钥', 'No client keys yet')}
                   </h3>
                   <p>
                     {t(
@@ -719,7 +729,9 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                     <p>
                       <strong>
                         {[...k.host_ids.map(host), ...(k.host_tags || []).map((x) => '#' + x)].join(' · ') ||
-                          t('主机已移除', 'Host removed')}
+                          (k.scopes.length === 1 && k.scopes[0] === 'cloud.read'
+                            ? t('个人空间', 'Personal workspace')
+                            : t('主机已移除', 'Host removed'))}
                       </strong>{' '}
                       · {k.scopes.map((s) => role[s] || s).join(' · ')}
                     </p>

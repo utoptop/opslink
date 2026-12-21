@@ -41,7 +41,6 @@ pub fn api_router() -> Router<AppState> {
         .merge(postgres_service::routes())
         .merge(catalog::routes())
         .route("/agent/installations", get(crate::monitor::install::list))
-        .route("/agent/download", get(crate::monitor::agent::download))
         .route("/agent/push", post(crate::monitor::agent::push))
         .route("/hosts/{id}/agent", post(crate::monitor::agent::manage))
         .route(

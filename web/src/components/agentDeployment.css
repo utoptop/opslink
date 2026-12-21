@@ -157,7 +157,50 @@
   margin-top: 6px;
   color: var(--text-primary);
 }
+.agent-socket,
+.agent-formats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 8px;
+}
+.agent-socket input {
+  accent-color: var(--accent);
+}
+.agent-templates {
+  border-top: 1px solid var(--border-strong);
+  padding-bottom: 16px;
+  overflow-wrap: anywhere;
+}
+.agent-templates select,
+.agent-templates textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+  padding: 9px;
+}
+.agent-templates textarea {
+  min-height: 9rem;
+  resize: vertical;
+  font: 12px/1.55 ui-monospace, monospace;
+  overflow-wrap: anywhere;
+}
+.agent-formats button[aria-pressed=true] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.agent-formats button:last-child {
+  margin-left: auto;
+}
 .agent-deploy footer {
+  flex-wrap: wrap;
   border-top: 1px solid var(--border-strong);
   padding-top: 16px;
 }

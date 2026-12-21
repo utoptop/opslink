@@ -248,18 +248,23 @@ with tempfile.TemporaryDirectory() as tmp, pg() as (url, sql, restore_copy):
         metrics.check(call)
     print("PostgreSQL v18 to v23, archive persistence and recovery after raw-data expiry OK")
 
-    # Keep the old 2.7 agent while simulating a v19-to-v22 upgrade. A new
-    # destination invalidates that host's credential, including after restart.
+    # Import one previously active 2.7 identity, not a new legacy registration.
+    # Fixed BLAKE3 test vector for the disposable offline v19 database only.
     destination = metrics.hosts[0]
-    with app() as (call, _):
-        assert call("/auth/login/start", user)["authenticated"]
-        token = call(f"/hosts/{destination}/agent", {"action": "issue"})["token"]
-        call("/auth/logout", {})
+    token = "A" * 52
+    assert destination.replace("-", "").isalnum()
     without_v21()
-    sql("""
+    sql(f"""
         BEGIN;
         DELETE FROM opslink.records WHERE relation='schema_migrations' AND body->>'version'='20';
         UPDATE opslink.meta SET version=19 WHERE singleton;
+        INSERT INTO opslink.records (relation, row_id, body)
+        SELECT 'agents', 1, jsonb_build_object(
+            'host_id', body->>'id', 'version', '2.7.0',
+            'digest','e35001428aabe5a64cc592dd512c598084be5658e8ea52d28868649e77f91b10',
+            'created', extract(epoch FROM now())::bigint-120,
+            'last_seen', extract(epoch FROM now())::bigint-30)
+        FROM opslink.records WHERE relation='hosts' AND body->>'id'='{destination}';
         COMMIT;
     """)
     assert sql(meta) == sql(migrations) == "19"

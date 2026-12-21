@@ -45,7 +45,16 @@ pub struct ContainerInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMetrics {
+    pub rss_bytes: Option<u64>,
+    pub cpu_percent: Option<f64>,
+    pub uptime_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostSnapshot {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub agent_metrics: Option<AgentMetrics>,
     #[serde(default)]
     pub unavailable: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -99,12 +108,37 @@ pub enum DockerStatus {
 }
 
 impl DockerStatus {
+    // Only fixed collector markers cross the API boundary. Raw daemon errors
+    // may embed endpoint URLs, certificate paths or credentials.
+    const CONNECTION_ERRORS: &'static [(&'static str, &'static str)] = &[
+        ("DOCKER_ERR", "Docker 守护进程不可用或无权限"),
+        ("DOCKER_ERR_DENIED", "Docker 访问被拒绝，请检查采集用户的套接字权限"),
+        ("DOCKER_ERR_MISSING", "未找到 Docker 套接字或连接配置文件"),
+        ("DOCKER_ERR_CONTEXT", "Docker 上下文不存在，请检查采集用户的配置"),
+        ("DOCKER_ERR_REFUSED", "Docker 端点拒绝连接，请检查守护进程"),
+        ("DOCKER_ERR_DAEMON", "无法连接 Docker 守护进程，请检查服务和连接地址"),
+        ("DOCKER_ERR_TIMEOUT", "Docker 连接或查询超时"),
+        ("DOCKER_ERR_TLS", "Docker TLS 握手或证书验证失败"),
+    ];
+
+    pub(super) fn connection_error(marker: &str) -> Option<&'static str> {
+        Self::CONNECTION_ERRORS.iter().find(|(key, _)| *key == marker).map(|(_, value)| *value)
+    }
+
+    pub fn safe_error(message: Option<&str>) -> Option<&'static str> {
+        Self::CONNECTION_ERRORS.iter().map(|(_, value)| *value)
+            .chain(["未发现 Docker CLI", "当前平台或 Docker CLI 不支持采集",
+                    "未收到 Docker 采样", "Docker 容器清单不完整"])
+            .find(|value| Some(*value) == message)
+    }
+
     pub fn from_sample(available: Option<bool>, error: Option<&str>, count: Option<usize>) -> Self {
         match (available, error, count) {
             (Some(true), _, Some(0)) => Self::Empty,
             (Some(true), _, Some(_)) => Self::Available,
             (Some(false), Some("未发现 Docker CLI"), _) => Self::NotInstalled,
-            (Some(false), Some("Docker 守护进程不可用或无权限"), _) => {
+            (Some(false), Some(reason), _)
+                if Self::CONNECTION_ERRORS.iter().any(|(_, msg)| *msg == reason) => {
                 Self::ConnectionFailed
             }
             (Some(false), Some("当前平台或 Docker CLI 不支持采集"), _) => {

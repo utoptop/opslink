@@ -3,6 +3,7 @@ import { Radio, ShieldCheck, Play, Pause, Boxes, Network, RefreshCw } from 'luci
 import { request, api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { ContainerInfo } from '../types';
+import type { Host } from './useLive';
 
 const post = <T,>(path: string, body: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body) });
@@ -95,38 +96,23 @@ export function RecoveryCodes({ mfa }: { mfa: boolean }) {
     </details>
   );
 }
-type Machine = {
-  id: string;
-  agent: number | null;
-  agent_version: string | null;
-  name: string;
-  cpu_baseline: number | null;
-  ram_baseline: number | null;
-};
+type Machine = Pick<Host, 'id' | 'agent' | 'agent_version' | 'agent_metrics' | 'name' | 'cpu_baseline' | 'ram_baseline'>;
 const AgentDeployment = lazy(() => import('./AgentDeployment'));
 export function AgentPanel({ host }: { host: Machine }) {
   const [install, deploy] = useState(false);
-  const [token, show] = useState(''),
-    [busy, wait] = useState(false),
+  const metrics = host.agent_metrics;
+  const [busy, wait] = useState(false),
     [msg, set] = useState('');
-  async function change(action: string) {
-    if (
-      !confirm(
-        host.name +
-          ' · ' +
-          (action === 'issue' ? '生成专属令牌？原令牌将失效。' : '撤销令牌并恢复 SSH 采集？'),
-      )
-    )
+  async function revoke() {
+    if (!confirm(host.name + ' · 撤销上报凭证？此操作不会移除主机上的 Agent。只有 SSH 授权可用时才会恢复采集。'))
       return;
     wait(true);
-    show('');
     set('');
     try {
-      const v = await post<{ token?: string }>('/hosts/' + encodeURIComponent(host.id) + '/agent', {
-        action,
+      await post('/hosts/' + encodeURIComponent(host.id) + '/agent', {
+        action: 'revoke',
       });
-      show(v.token || '');
-      set(v.token ? '请立即将令牌保存至目标主机，仅显示一次。' : '已撤销，请等待状态刷新。');
+      set('已撤销，请等待状态刷新。');
     } catch (e) {
       set(String(e));
     } finally {
@@ -134,15 +120,7 @@ export function AgentPanel({ host }: { host: Machine }) {
     }
   }
   return (
-    <details
-      className="nova"
-      onToggle={(e) => {
-        if (!e.currentTarget.open) {
-          show('');
-          set('');
-        }
-      }}
-    >
+    <details className="nova">
       <summary>
         <Radio size={16} />
         独立监控 Agent{' '}
@@ -154,48 +132,29 @@ export function AgentPanel({ host }: { host: Machine }) {
               : 'v' + host.agent_version + ' · ' + date(host.agent)}
         </small>
       </summary>
-      <p>
-        在 Linux 主机运行 Python 3
-        采集器。首次成功上报后接管采集，锁库和重启均可继续工作。令牌仅允许此主机写入监控数据。
-      </p>
+      {host.agent != null && (
+        <p>
+          {metrics ? <>
+            Agent 上次采样　CPU {pct(metrics.cpu_percent)} · RSS {metrics.rss_bytes == null ? '—' : (metrics.rss_bytes / 1048576).toFixed(1) + ' MiB'}
+            {' '}· 运行 {metrics.uptime_secs == null ? '—' : Math.floor(metrics.uptime_secs / 60) + ' 分钟'}
+          </> : '暂无 Agent 自身指标'}
+        </p>
+      )}
+      <p>面板生成 Docker 或 Compose 部署配置。容器首次有效上报后接管采集，网页退出后继续运行。</p>
       <div className="nova-row">
-        <button className="primary" onClick={() => deploy(true)}>部署 Agent</button>
+        <button className="primary" onClick={() => deploy(true)}>{host.agent == null ? '添加 Agent' : '替换 Agent'}</button>
         {install && (
           <Suspense fallback={null}>
             <AgentDeployment initial={host.id} onClose={() => deploy(false)} />
           </Suspense>
         )}
-        <a href="/api/v1/agent/download" download>
-          下载采集器
-        </a>
-        <button disabled={busy} onClick={() => void change('issue')}>
-          {host.agent == null ? '生成令牌' : '轮换令牌'}
-        </button>
         {host.agent != null && (
-          <button disabled={busy} onClick={() => void change('revoke')}>
+          <button disabled={busy} onClick={() => void revoke()}>
             撤销
           </button>
         )}
       </div>
       {msg && <p role="status">{msg}</p>}
-      {token && (
-        <>
-          <pre className="nova-codes">{token}</pre>
-          <button
-            onClick={() => {
-              show('');
-              set('');
-            }}
-          >
-            隐藏令牌
-          </button>
-        </>
-      )}
-      <p>将令牌单独写到仅运行用户能读取的文件中。使用目标主机可访问的 HTTPS 地址。</p>
-      <pre className="nova-codes">
-        OPSLINK_URL={window.location.origin}
-        {' \\\n'}OPSLINK_TOKEN_FILE=/etc/opslink/token{' \\\n'}python3 opslink-agent.py --once
-      </pre>
     </details>
   );
 }

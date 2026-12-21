@@ -624,7 +624,7 @@ fn revision(
         if enable && c.query_row("SELECT EXISTS(SELECT 1 FROM client_previous WHERE key_id=? AND valid_until>unixepoch())",[k],|r|r.get::<_,bool>(0))?{return Err(stale())}
         let (v, eligible): (i64, bool) = c.query_row(
             "SELECT generation,EXISTS(SELECT 1 FROM json_each(scopes) WHERE value IN
-            ('diagnose','operate','shell','files','containers','compose','network','database')
+            ('diagnose','operate','shell','files','containers','compose','network','logs','database')
             OR (? AND value IN ('deploy','terminal'))) FROM client_keys WHERE id=?",
             params![result, k],
             |r| Ok((r.get(0)?, r.get(1)?)),

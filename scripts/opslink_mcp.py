@@ -76,19 +76,26 @@ def exchange(client, url, key, legacy, msg):
     try:
         response = client.open(req, timeout=50)
     except urllib.error.HTTPError as exc:
-        if exc.code not in (400, 404):
-            exc.close()
-            return error(msg.get("id"), -32000, f"OpsLink HTTP {exc.code}")
         response = exc
     with response:
         if response.status == 202 and "id" not in msg:
             return None
         if response.headers.get_content_type() != "application/json":
+            if response.status >= 400:
+                return error(msg.get("id"), -32000, f"OpsLink HTTP {response.status}")
             raise ValueError("non-JSON reply")
         raw = response.read(MAX_REPLY + 1)
         if len(raw) > MAX_REPLY:
             raise ValueError("response too large")
         reply = json.loads(raw)
+        if response.status >= 400 and isinstance(reply, dict) and "jsonrpc" not in reply:
+            code = str(reply.get("code", "HTTP_ERROR"))
+            detail = str(reply.get("error", "Request failed")).replace(key, "[redacted]")
+            detail = re.sub(r"(?i)(?:bearer\s+|o(?:lk|ws)_)[A-Za-z0-9._~-]+", "[redacted]", detail)
+            out = error(msg.get("id"), -32000, f"OpsLink HTTP {response.status}: {detail[:512]}")
+            out["error"]["data"] = {"status":response.status,
+                                    "code":code if re.fullmatch(r"[A-Z0-9_]{1,64}",code) else "HTTP_ERROR"}
+            return out
     if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
             or reply.get("id") != msg.get("id") or ("error" in reply) == ("result" in reply)):
         raise ValueError("invalid reply")

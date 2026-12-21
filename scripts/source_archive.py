@@ -10,8 +10,8 @@ import tarfile
 import tempfile
 from build_identity import identity, ROOT
 
-prefix = 'opslink-3.0.1'
-out = ROOT / 'dist-release' / '3.0.1'
+prefix = 'opslink-3.0.2'
+out = ROOT / 'dist-release' / '3.0.2'
 archive = out / (prefix + '-src.tar.gz')
 image = out / (prefix + '-linux-arm64.tar.gz')
 
@@ -19,11 +19,13 @@ def source_files():
     for name in ('.dockerignore', '.gitignore','Cargo.toml','Cargo.lock','Dockerfile',
                  'docker-compose.yml','opslink.toml.example','web/package.json',
                  'web/package-lock.json','web/vite.config.ts','web/index.html','web/tsconfig.json',
-                 'deploy/opslink-agent.service','deploy/compose.unattended.yml','deploy/compose.local.yml',
+                 'agent/Cargo.toml','agent/Cargo.lock','agent/Dockerfile','agent/.dockerignore',
+                 'agent/docker-run.txt','agent/docker-compose.yml','deploy/compose.unattended.yml','deploy/compose.local.yml',
                  'scripts/Dockerfile.copilot-test'):
         yield ROOT / name
     yield from ROOT.glob('*.md')
     for directory, suffixes in {
+        'agent/src':{'.rs'},
         'src':{'.rs','.py','.sh','.sql','.json'},
         'scripts':{'.py','.sh'},
         'tests':{'.rs','.py'},
@@ -36,6 +38,7 @@ def source_files():
             if path.suffix in suffixes and path.is_file():
                 yield path
     for name in ('openapi.json', 'workspaces.openapi.json'):
+        yield ROOT / 'docs' / '3.0.2' / name
         yield ROOT / 'docs' / '3.0.1' / name
     yield ROOT / 'docs' / '3.0.0' / 'workspaces.openapi.json'
     for name in ('openapi.json','benchmarks.json'):
@@ -79,7 +82,7 @@ def main():
                 cfg=json.load(container.extractfile(manifest['Config']))
                 labels=cfg['config']['Labels']
                 if (cfg['architecture']!='arm64' or cfg['os']!='linux'
-                        or labels.get('org.opencontainers.image.version')!='3.0.1'
+                        or labels.get('org.opencontainers.image.version')!='3.0.2'
                         or labels.get('org.opencontainers.image.revision')!=expected):
                     raise ValueError('Image does not match source identity')
         trial.replace(archive)

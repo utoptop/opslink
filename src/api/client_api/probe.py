@@ -94,5 +94,7 @@ try:
     check()
 except Exception as exc:
     out['error']=type(exc).__name__
+finally:
+    signal.alarm(0)
 out['total_ms']=elapsed(begin)
 print(json.dumps(out))

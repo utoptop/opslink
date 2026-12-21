@@ -1,25 +1,14 @@
-//! Outbound monitoring enrollment. Tokens are delivered only via SSH stdin.
+//! Outbound monitoring enrollment. Only panel-generated single-use credentials can enroll a new container.
 use super::agent;
 use crate::{
     config,
     error::{AppError, AppResult},
     security::auth::UnlockedAuth,
-    ssh::SshPool,
     state::AppState,
 };
 use axum::{Json, extract::State};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{
-    io::{IsTerminal, Write},
-    time::Duration,
-};
-use zeroize::Zeroizing;
-
-const INSTALLER: &str = include_str!("install_agent.sh");
-const COMMAND: &str = r#"if [ "$(uname -s)" = Darwin ] || [ "$(id -u)" = 0 ]; then exec /bin/sh -s; else exec sudo -n /bin/sh -s; fi"#;
-
 fn origin() -> AppResult<String> {
     let raw = config::value("OPSLINK_PUBLIC_URL").unwrap_or_default();
     let u = url::Url::parse(&raw)
@@ -39,14 +28,6 @@ fn origin() -> AppResult<String> {
             )
         })?;
     Ok(u.origin().ascii_serialization())
-}
-
-fn payload(host: &str, token: String, url: &str) -> AppResult<Zeroizing<String>> {
-    let input = json!({"agent":agent::source()?,"host_id":host,"token":token,"url":url});
-    let body = Zeroizing::new(STANDARD.encode(serde_json::to_vec(&input)?));
-    Ok(Zeroizing::new(
-        INSTALLER.replace("__OPSLINK_PAYLOAD__", body.as_str()),
-    ))
 }
 
 pub(super) fn expire(c: &Connection) -> AppResult<()> {
@@ -69,57 +50,17 @@ fn stage(
     expire(c)?;
     let tx = c.unchecked_transaction()?;
     let job=tx.query_row("INSERT INTO jobs(kind,target,actor,report)
-         SELECT 'agent.deploy',id,?1,'正在安装，等待首份采样' FROM hosts WHERE id=?2 AND updated_at=?3
+         SELECT 'agent.deploy',id,?1,'等待容器首份采样' FROM hosts WHERE id=?2 AND updated_at=?3
            AND NOT EXISTS(SELECT 1 FROM agent_installs WHERE host_id=?2)
            AND (?4=0 OR NOT EXISTS(SELECT 1 FROM agents WHERE host_id=?2))
          RETURNING id",params![actor,host,stamp,first_only],|r|r.get(0)).optional()?
          .ok_or_else(||AppError::Conflict("主机已变更、已注册或正在部署，请刷新后确认".into()))?;
     tx.execute(
-        "INSERT INTO agent_installs(host_id,digest,job,expires) VALUES(?,?,?,unixepoch()+180)",
+        "INSERT INTO agent_installs(host_id,digest,job,expires) VALUES(?,?,?,unixepoch()+900)",
         params![host, digest, job],
     )?;
     tx.commit()?;
     Ok(job)
-}
-
-/// Local SQLite operator, first enrollment only. Used when the controller is
-/// locked and the operator already has independent SSH access to both hosts.
-/// Fail closed on a changed target or an existing credential. No SSH key or
-/// vault data is exported. The installer must be piped directly into SSH.
-pub fn prepare_local(args: &[String]) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        (4..=5).contains(&args.len()),
-        "--prepare-agent <name> <hostname> <port> <username> [jump-host-name]"
-    );
-    anyhow::ensure!(
-        !std::io::stdout().is_terminal(),
-        "Pipe installer directly into verified SSH"
-    );
-    anyhow::ensure!(
-        config::file_loaded()
-            && config::value("OPSLINK_DATABASE_ENGINE").unwrap_or_else(|_| "sqlite".into())
-                == "sqlite",
-        "Local enrollment requires the configured SQLite deployment"
-    );
-    let c = Connection::open_with_flags(
-        config::Config::from_env().db_path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?;
-    c.busy_timeout(Duration::from_secs(5))?;
-    c.execute_batch("PRAGMA foreign_keys=ON")?;
-    let matches=c.prepare("SELECT h.id,h.updated_at FROM hosts h LEFT JOIN hosts j ON h.jump_host_id=j.id
-          WHERE h.name=?1 AND h.hostname=?2 AND h.port=?3 AND h.username=?4
-          AND ((?5 IS NULL AND h.jump_host_id IS NULL) OR
-               (j.name=?5 AND j.jump_host_id IS NULL AND (SELECT count(*) FROM hosts WHERE name=?5)=1))")?
-        .query_map(params![args[0],args[1],args[2].parse::<u16>()?,args[3],args.get(4)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
-        .collect::<Result<Vec<_>,_>>()?;
-    anyhow::ensure!(matches.len() == 1, "Require one exact inventory match");
-    let (host, stamp) = &matches[0];
-    let (key, digest) = agent::new_key();
-    let script = payload(host, key, &origin()?)?;
-    stage(&c, host, &digest, "local-admin", stamp, true)?;
-    std::io::stdout().lock().write_all(script.as_bytes())?;
-    Ok(())
 }
 
 pub async fn list(State(st): State<AppState>, _: UnlockedAuth) -> AppResult<Json<Value>> {
@@ -159,93 +100,24 @@ pub(super) async fn start(
         .get_host(id.clone())
         .await?
         .ok_or_else(|| AppError::NotFound("Unknown host".into()))?;
-    let known = st
-        .db
-        .get_known_host(h.hostname.clone(), h.port)
-        .await?
-        .ok_or_else(|| AppError::Conflict("请先通过终端连接并确认 SSH 主机指纹".into()))?;
-    if req["stamp"] != h.updated_at
-        || req["fingerprint"] != known.fingerprint
-        || req["confirm"] != h.name
-    {
-        return Err(AppError::Conflict("请刷新并核对部署主机和指纹".into()));
+    if req["stamp"] != h.updated_at || req["confirm"] != h.name || !req["docker"].is_boolean() {
+        return Err(AppError::Conflict("请刷新并核对主机和部署选项".into()));
     }
-    let (key, digest) = agent::new_key();
-    let script = payload(&id, key, &url)?;
+    let (registration, digest) = agent::new_key();
     let actor = auth.session.identity.username.clone();
-    let (host, stamp) = (id.clone(), h.updated_at.clone());
     let first_only = req["replace"] != true;
-    let job = st
-        .db
-        .with_conn(move |c| stage(c, &host, &digest, &actor, &stamp, first_only))
-        .await?;
-    tokio::spawn(async move {
-        let pool = SshPool::new();
-        let deploy = async {
-            let ssh = pool.get_or_connect(&id, &st.db, &st.vault).await?;
-            if ssh.fingerprint != known.fingerprint
-                || ssh.hostname != h.hostname
-                || ssh.port != h.port
-                || !auth.session.identity.unlocked(&st).await
-                || st.db.get_session(auth.session.token_hash).await?.is_none()
-            {
-                return Err(AppError::Conflict("目标或授权已变更".into()));
-            }
-            let valid = st
-                .db
-                .with_conn(move |c| {
-                    Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_installs i JOIN hosts h ON h.id=i.host_id
-                 JOIN known_hosts k ON k.hostname=h.hostname AND k.port=h.port
-                 WHERE i.job=? AND h.updated_at=? AND k.fingerprint=? AND i.expires>unixepoch())",
-                params![job,h.updated_at,known.fingerprint],|r|r.get::<_,bool>(0))?)
-                })
-                .await?;
-            if !valid {
-                return Err(AppError::Conflict("部署已取消".into()));
-            }
-            let (mut channel, _lease) = ssh.open_exec_stream(COMMAND).await?;
-            let fail = || AppError::Ssh("Installer input closed".into());
-            channel.data(script.as_bytes()).await.map_err(|_| fail())?;
-            channel.eof().await.map_err(|_| fail())?;
-            let mut code = None;
-            let mut reply = Vec::new();
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    russh::ChannelMsg::Data { data } if reply.len() + data.len() <= 2048 => {
-                        reply.extend_from_slice(&data)
-                    }
-                    russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
-                    _ => {}
-                }
-            }
-            let ok = code == Some(0)
-                && String::from_utf8_lossy(&reply)
-                    .lines()
-                    .any(|l| matches!(l, "OPSLINK_AGENT_OK systemd" | "OPSLINK_AGENT_OK launchd"));
-            Ok::<bool, AppError>(ok)
-        };
-        let result = tokio::time::timeout(Duration::from_secs(120), deploy).await;
-        pool.disconnect_all().await;
-        // Lost acknowledgements can follow a successful installation. Allow
-        // the staged token to prove itself until expiry in that case.
-        let report = match result {
-            Ok(Ok(true)) => return,
-            Ok(Ok(false)) => {
-                "安装失败，请检查 Python 3、HTTPS 回连和 Linux 服务权限或 macOS 桌面登录状态"
-            }
-            Ok(Err(AppError::Conflict(_) | AppError::VaultLocked)) => {
-                "主机身份或会话变化，部署已停止"
-            }
-            Ok(Err(_)) => "SSH 连接失败，请核对指纹、凭据和连接权限",
-            Err(_) => return,
-        };
-        let _=st.db.with_conn(move|c|{
-            let tx=c.unchecked_transaction()?;
-            tx.execute("DELETE FROM agent_installs WHERE job=?",[job])?;
-            tx.execute("UPDATE jobs SET finished=unixepoch(),status='failed',report=? WHERE id=? AND status='running'",params![report,job])?;
-            tx.commit()?; Ok(())
-        }).await;
-    });
-    Ok(Json(json!({"job":job,"status":"running"})))
+    let (job, expires) = st.db.with_conn(move |c| {
+        let job=stage(c,&id,&format!("panel:{digest}"),&actor,&h.updated_at,first_only)?;
+        let expires:i64=c.query_row("SELECT expires FROM agent_installs WHERE job=?",[job], |row|row.get(0))?;
+        Ok((job,expires))
+    }).await?;
+    let docker=req["docker"]==true;
+    let render=|template:&str,extra:&str| template.replace("__VERSION__",env!("CARGO_PKG_VERSION"))
+        .replace("__ID__",&job.to_string()).replace("__REG__",&registration)
+        .replace("__URL__",&url).replace("__DOCKER__",if docker {extra} else {""});
+    let run=render(include_str!("../../agent/docker-run.txt"),
+        r#"--group-add "$(stat -c %g /var/run/docker.sock)" --mount type=bind,src=/var/run/docker.sock,dst=/run/docker.sock,readonly "#);
+    let compose=render(include_str!("../../agent/docker-compose.yml"),
+        "      - type: bind\n        source: /var/run/docker.sock\n        target: /run/docker.sock\n        read_only: true\n        bind:\n          create_host_path: false\n    group_add: [\"\x24{OPSLINK_DOCKER_GID:?Set Docker socket group ID}\"]");
+    Ok(Json(json!({"run":run,"compose":compose,"job":job,"status":"running","expires":expires})))
 }

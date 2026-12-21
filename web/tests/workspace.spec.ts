@@ -641,31 +641,17 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     }, detached);
     await tab.close();
     expect((await page.request.post(base + '/api/v1/ai/chat', { data: detached })).status()).toBe(409);
-    const agentPath = '/hosts/' + hosts[0].id + '/agent';
-    const agentScript = await page.request.get(base + '/api/v1/agent/download');
-    expect((await agentScript.text()).includes('===AEGIS_CPU===')).toBeTruthy();
-    expect(await agentScript.text()).not.toContain('__OPSLINK_SAMPLE__');
-    const agent = await post(agentPath, { action: 'issue' });
-    const push = () =>
-      page.request.post(base + '/api/v1/agent/push', {
-        headers: { authorization: 'Bearer ' + agent.token },
-        data: {
-          sample: '===AEGIS_OS===\nLinux\n===AEGIS_MEM===\nMemTotal: 1234 kB\nMemAvailable: 234 kB\n',
-          version: '0.9.0',
-        },
-      });
+    // Enrollment, locked push, replay and revocation are covered together in monitor-deployment.
+    const legacy = await page.request.get(base + '/api/v1/agent/download');
+    expect((await legacy.text()).includes('===AEGIS_CPU===')).toBeFalsy();
+    const issue = await page.request.post(base + '/api/v1/hosts/' + hosts[0].id + '/agent', { data: { action: 'issue' } });
+    expect(issue.status()).toBe(400);
     await post('/auth/lock', {});
-    expect((await push()).status()).toBe(204);
     await page.waitForTimeout(3000);
     await post('/auth/login', { username: 'owner7', password: 'fixture-user-pass-918' });
     const detail = await (await page.request.get(base + '/api/v1/ai/sessions/fixture-image')).json();
     expect(detail.running).toBe(false);
     expect(detail.messages).toHaveLength(2);
-    const replay = await page.request.get(base + '/api/v1/ops/replay/' + hosts[0].id);
-    expect(replay.ok(), await replay.text()).toBeTruthy();
-    expect((await replay.json()).samples.length).toBeGreaterThan(0);
-    await post(agentPath, { action: 'revoke' });
-    expect((await push()).status()).toBe(401);
     const generated = detail.messages[1].attachments[0];
     const png = await page.request.get(base + '/api/v1/ai/files/' + generated.id);
     expect(png.ok()).toBe(true);

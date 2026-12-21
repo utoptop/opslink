@@ -1,0 +1,7 @@
+docker run -d --name opslink-agent-__ID__ --restart unless-stopped \
+  --user 65532:65532 --network host --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --pids-limit 32 --memory 64m \
+  -v opslink-agent-__ID__:/var/lib/opslink-agent \
+  -v /proc:/host/proc:ro -v /sys:/host/sys:ro -v /:/host/root:ro \
+  __DOCKER__-e OPSLINK_URL='__URL__' -e OPSLINK_REGISTRATION=__REG__ \
+  utoptop/opslink-agent:__VERSION__

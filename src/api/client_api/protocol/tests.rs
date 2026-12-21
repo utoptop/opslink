@@ -4,8 +4,9 @@ use axum::body::to_bytes;
 fn tools() -> Vec<Value> {
     vec![
         json!({"name":"hosts_list","description":"Host inventory","inputSchema":{"type":"object","properties":{}},
-          "annotations":{"readOnlyHint":true}}),
+          "annotations":{"readOnlyHint":true,"destructiveHint":false}}),
         json!({"name":"server_exec","description":"Request an approved server operation",
+         "annotations":{"readOnlyHint":false,"destructiveHint":true},
          "inputSchema":{"type":"object","additionalProperties":false,"properties":{"host_id":{"type":"string"},"request_id":{"type":"string"}},"required":["host_id","request_id"]}}),
     ]
 }
@@ -138,6 +139,14 @@ fn tool_results_do_not_leak_internal_secrets() {
         assert_eq!(out["isError"], true);
         assert!(!out.to_string().contains("secret"));
     }
+    let err=tool_result(Err(AppError::Structured{
+        status:StatusCode::GATEWAY_TIMEOUT,code:"PROBE_TIMEOUT".into(),
+        message:"Probe timed out after 12s".into(),details:json!({"upstream_status":503,"private":"secret"})
+    }));
+    assert_eq!(err["structuredContent"]["error"]["status"],504);
+    assert_eq!(err["structuredContent"]["error"]["upstream_status"],503);
+    assert!(err["content"][0]["text"].as_str().unwrap().contains("after 12s"));
+    assert!(!err.to_string().contains("secret"));
     let obj = json!({"status":"pending","request_id":"r1"});
     let out = tool_result(Ok(obj.clone()));
     assert_eq!(out["structuredContent"], obj);
@@ -161,7 +170,21 @@ fn tool_exporters_preserve_scopes_and_confirm_writes() {
         api["paths"]["/api/v1/client/tools/server_exec"]["post"]["x-openai-isConsequential"],
         true
     );
-    let o = openai(&tools);
+    let o = openai(&tools, false);
+    let chat = openai(&tools, true);
+    assert_eq!(chat["annotations"], o["annotations"]);
+    for (index, tool) in tools.iter().enumerate() {
+        let name = tool["name"].as_str().unwrap();
+        assert_eq!(o["annotations"][name], tool["annotations"]);
+        let mut function = o["tools"][index].clone();
+        function.as_object_mut().unwrap().remove("type");
+        assert_eq!(
+            chat["tools"][index],
+            json!({"type":"function","function":function})
+        );
+    }
+    assert_eq!(o["tools"][0]["description"], "Read-only. Host inventory");
+    assert!(o["tools"][1]["description"].as_str().unwrap().starts_with("Potentially destructive."));
     assert_eq!(o["tools"][1]["parameters"], tools[1]["inputSchema"]);
     assert_eq!(o["tools"][1]["type"], "function");
     assert_eq!(o["tools"][1]["strict"], false);
@@ -172,7 +195,8 @@ fn tool_exporters_preserve_scopes_and_confirm_writes() {
     );
     for schema in [
         openapi("https://ops.example.org", &tools[..1]),
-        openai(&tools[..1]),
+        openai(&tools[..1], false),
+        openai(&tools[..1], true),
         gemini(&tools[..1]),
     ] {
         assert!(!schema.to_string().contains("server_exec"));

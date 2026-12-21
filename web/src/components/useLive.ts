@@ -4,6 +4,8 @@ import { request, ApiError } from '../lib/api';
 export type Host = {
   agent: number | null;
   agent_version: string | null;
+  ssh_grant?: 'enabled' | 'locked' | null;
+  agent_metrics?: { rss_bytes: number | null; cpu_percent: number | null; uptime_secs: number | null } | null;
   cpu_baseline: number | null;
   ram_baseline: number | null;
   id: string;

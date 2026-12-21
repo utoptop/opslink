@@ -1,4 +1,5 @@
 //! Cloud inventory and approval-bound provider operations. A sync is published in one transaction only after every page succeeds.
+pub(in crate::api) mod client;
 mod providers;
 mod scheduler;
 pub(super) mod writes;
@@ -493,6 +494,7 @@ async fn sync(
     // Finish store reconciliation on client disconnect. A crashed process leaves a bounded lease.
     tokio::spawn(async move {
         let _slot = slot;
+        let started = std::time::Instant::now();
         let mut rpc = transport::Live {
             st: &st,
             actor: &actor,
@@ -517,7 +519,7 @@ async fn sync(
             Err(e) => Err(e),
         };
         st.db
-            .with_conn(move |c| store::finish(c, &actor, &account, &lease, result))
+            .with_conn(move |c| store::finish(c, &actor, &account, &lease, result, started))
             .await
     })
     .await

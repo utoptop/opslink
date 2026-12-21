@@ -1,4 +1,5 @@
 /target
+/agent/target
 /data
 /web/node_modules
 /web/dist

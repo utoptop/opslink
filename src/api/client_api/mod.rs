@@ -51,6 +51,8 @@ const SCOPES: &[&str] = &[
     "deploy",
     "database",
     "network",
+    "logs",
+    "cloud.read",
 ];
 static CHECKS: Semaphore = Semaphore::const_new(24);
 static SLOTS: Semaphore = Semaphore::const_new(12);
@@ -85,6 +87,7 @@ impl Traffic {
 }
 #[derive(Clone, Default)]
 struct Key {
+    workspace_proof: Option<String>,
     access: Access,
     serial: i64,
     visible_hosts: Vec<String>,
@@ -247,6 +250,7 @@ fn load(c: &Connection, id: &str, allow_disabled: bool) -> AppResult<Key> {
         return Err(unauthorized());
     }
     Ok(Key {
+        workspace_proof: None,
         serial: access.serial,
         visible_hosts: if allow_disabled {
             vec![]
@@ -275,10 +279,26 @@ impl FromRequestParts<AppState> for Key {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
-            .filter(|s| s.starts_with("olk_") && s.len() == 47)
+            .filter(|s| (s.starts_with("olk_") || s.starts_with("ows_")) && s.len() == 47)
             .ok_or_else(unauthorized)?;
         let _permit = CHECKS.try_acquire().map_err(|_| limit())?;
         let digest = hash_session_token(raw);
+        if raw.starts_with("ows_") {
+            if parts.uri.path().contains("/requests/") {
+                return Err(denied());
+            }
+            let proof = digest.clone();
+            let (id, read) = st.db.with_conn(move |c| {
+                crate::api::workspaces::client_cloud_auth(c, &proof)
+            }).await?;
+            st.client_traffic.allow(format!("cloud:{id}"), 120)?;
+            return Ok(Key {
+                id: format!("workspace:{id}"),
+                workspace_proof: Some(digest),
+                scopes: if read { vec!["cloud.read".into()] } else { vec![] },
+                ..Key::default()
+            });
+        }
         let mut key=st.db.with_conn(move|c|{
    let (id,prior):(String,bool)=c.prepare_cached("SELECT id,0 FROM client_keys WHERE digest=?1 UNION ALL SELECT key_id,1 FROM client_previous WHERE digest=?1 AND valid_until>unixepoch()")?.query_row([digest],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(unauthorized)?;
    let mut k=active(c,&id)?;
@@ -309,8 +329,16 @@ async fn list(key: Key) -> Json<Value> {
         "host_ids":key.visible_hosts,"static_host_ids":key.hosts}),
     )
 }
-async fn openai(key: Key) -> Json<Value> {
-    Json(protocol::openai(&tools(&key)))
+async fn openai(
+    key: Key,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> AppResult<Json<Value>> {
+    let chat = match query.get("format").map(String::as_str) {
+        None | Some("responses") => false,
+        Some("chat" | "chat_completions" | "chat.completions") => true,
+        _ => return Err(bad("Invalid format. Use responses or chat")),
+    };
+    Ok(Json(protocol::openai(&tools(&key), chat)))
 }
 async fn gemini(key: Key) -> Json<Value> {
     Json(protocol::gemini(&tools(&key)))

@@ -284,7 +284,10 @@ function Overview({ locked = false }: { locked?: boolean }) {
                 {h.total ?? '—'}
               </small>
               <span className="spacer" />
-              <small>{h.agent ? '独立 Agent' : h.persistent ? '专用密钥' : '会话采集'}</small>
+              <small>
+                {h.agent ? '独立 Agent' : h.ssh_grant === 'enabled' ? '独立 SSH 采集'
+                  : h.ssh_grant === 'locked' ? '独立采集已锁定' : h.persistent ? '专用密钥' : '会话采集'}
+              </small>
             </div>
           </button>
         ))}

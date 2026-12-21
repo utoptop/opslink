@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
         println!(
-            "OpsLink {}\nUsage: aegis-ssh [--config <path>] [command]\n  --check-config | --healthcheck | --version | --help\n  --verify-audit <pages.jsonl> <checkpoint>\n  --restore <snapshot.ops> <new.db> | --import-sqlite\n  --recover-admin | --prepare-agent <id> <host> <port> <user> [jump]",
+            "OpsLink {}\nUsage: aegis-ssh [--config <path>] [command]\n  --check-config | --healthcheck | --version | --help\n  --verify-audit <pages.jsonl> <checkpoint>\n  --restore <snapshot.ops> <new.db> | --import-sqlite\n  --recover-admin",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -33,16 +33,13 @@ async fn main() -> anyhow::Result<()> {
         None => {}
         Some("--check-config" | "--healthcheck" | "--recover-admin" | "--import-sqlite")
             if args.len() == 2 => {}
-        Some("--prepare-agent" | "--verify-audit" | "--restore") => {}
+        Some("--verify-audit" | "--restore") => {}
         _ => anyhow::bail!("Unknown command or invalid argument count. Run --help."),
     }
     if args.get(1).is_some_and(|v| v == "--check-config") {
         anyhow::ensure!(config::file_loaded(), "No opslink.toml found");
         println!("OpsLink configuration OK");
         return Ok(());
-    }
-    if args.get(1).is_some_and(|v| v == "--prepare-agent") {
-        return aegis_ssh::monitor::install::prepare_local(&args[2..]);
     }
     if args.get(1).is_some_and(|v| v == "--verify-audit") {
         anyhow::ensure!(

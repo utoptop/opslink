@@ -223,7 +223,7 @@ export function FleetTable({
           {onManageAgents && (
             <button className="mon-btn" type="button" onClick={onManageAgents}>
               <RadioTower />
-              {zh ? '部署 Agent' : 'Deploy agent'}
+              {zh ? '添加 Agent' : 'Add agent'}
             </button>
           )}
           <button

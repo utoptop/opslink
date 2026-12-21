@@ -112,6 +112,10 @@ pub(super) async fn dispatch(
     let mut host = k.permits(name, host).then(|| host.to_owned());
     let tool = catalog::known_tool(name);
     let result = catalog::dispatch(st, k, name, args).await;
+    // Workspace calls are audited with their workspace actor, never as a personal key.
+    if k.workspace_proof.is_some() {
+        return result;
+    }
     let elapsed = start.elapsed().as_millis() as i64;
     let mut request_id = None;
     let status = match &result {

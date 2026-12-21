@@ -46,7 +46,7 @@ pub(super) fn load(c: &Connection, ws: &str, id: &str) -> AppResult<Account> {
     .optional()?
     .ok_or_else(denied)
 }
-pub(super) fn list(c: &Connection, actor: &Actor, ws: &str) -> AppResult<Value> {
+pub(super) fn authorized(c: &Connection, actor: &Actor, ws: &str) -> AppResult<Vec<Account>> {
     require(c, actor, ws, "cloud.read", None)?;
     let access = super::super::access(c, actor, ws)?;
     let mut accounts = Vec::new();
@@ -56,6 +56,13 @@ pub(super) fn list(c: &Connection, actor: &Actor, ws: &str) -> AppResult<Value> 
         if access.group(&account.group_id) {
             accounts.push(account)
         }
+    }
+    Ok(accounts)
+}
+pub(super) fn list(c: &Connection, actor: &Actor, ws: &str) -> AppResult<Value> {
+    let mut accounts = authorized(c, actor, ws)?;
+    for account in &mut accounts {
+        if let Some(summary) = account.summary.as_object_mut() { summary.remove("_sync"); }
     }
     Ok(json!({"accounts":accounts,"providers":providers()}))
 }
@@ -67,7 +74,8 @@ pub(super) fn detail(
     cursor: Option<String>,
 ) -> AppResult<Value> {
     require(c, actor, ws, "cloud.read", None)?;
-    let a = load(c, ws, id)?;
+    let mut a = load(c, ws, id)?;
+    if let Some(summary) = a.summary.as_object_mut() { summary.remove("_sync"); }
     require(c, actor, ws, "cloud.read", Some(&a.group_id))?;
     let mut after = "";
     if let Some(token) = &cursor {
@@ -265,9 +273,13 @@ pub(super) fn finish(
     a: &Account,
     lease: &str,
     result: AppResult<Inventory>,
+    started: std::time::Instant,
 ) -> AppResult<Value> {
     let mut tx = c.unchecked_transaction()?;
-    let published = check(&tx, actor, a, lease).and(result).and_then(|inv| {
+    let timing = |error: Option<&str>| json!({"finished_at":Utc::now().timestamp(),
+        "duration_ms":started.elapsed().as_millis() as u64,"success":error.is_none(),"error":error});
+    let published = check(&tx, actor, a, lease).and(result).and_then(|mut inv| {
+        inv.summary["_sync"] = timing(None);
         let count = inv.items.len();
         let save = tx.savepoint()?;
         publish(&save, a, inv)?;
@@ -280,7 +292,9 @@ pub(super) fn finish(
             Ok(json!({"status":"synced","count":count,"version":a.version+1}))
         }
         Err(e) => {
-            tx.execute("UPDATE ws_cloud_accounts SET lease=NULL,lease_until=NULL,status='failed',next_sync=unixepoch()+(30 << min(failures,6)),failures=min(failures+1,6) WHERE ws=? AND id=? AND lease=?",params![a.ws,a.id,lease])?;
+            let info = timing(Some(e.code()));
+            tx.execute("UPDATE ws_cloud_accounts SET lease=NULL,lease_until=NULL,status='failed',next_sync=unixepoch()+(30 << min(failures,6)),failures=min(failures+1,6),
+                summary=json_set(summary,'$._sync',json(?)) WHERE ws=? AND id=? AND lease=?",params![info.to_string(),a.ws,a.id,lease])?;
             audit(&tx, actor, &a.ws, "cloud.sync", &a.id, "failed")?;
             Err(e)
         }

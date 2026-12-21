@@ -206,7 +206,11 @@ fn request<'a>(
                 return Err(invalid(id, "Invalid tool name"));
             };
             if !catalog.iter().any(|tool| tool["name"] == name) {
-                return Err(invalid(id, "Unknown or unavailable tool"));
+                let (status,code,message) = if super::catalog::known_tool(name)=="unknown" {
+                    (404,"NOT_FOUND","Unknown tool")
+                } else { (403,"CLIENT_SCOPE","Tool is outside this key's permissions") };
+                return Err((StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":id,
+                    "error":{"code":-32602,"message":message,"data":{"status":status,"code":code}}}))).into_response());
             }
             let args = params
                 .get("arguments")
@@ -245,20 +249,25 @@ fn tool_result(result: AppResult<Value>) -> Value {
             out
         }
         Err(e) => {
-            let message = match &e {
-                AppError::VaultLocked => "Vault locked. An administrator must unlock the vault.",
-                AppError::BadRequest(_) => {
-                    "Invalid arguments. Check the tool schema and request_id."
-                }
-                AppError::Conflict(_) => "Conflict. Check request_status before retrying.",
-                AppError::HostKeyMismatch(_) => {
-                    "Host identity changed. Verify the fingerprint in OpsLink."
-                }
-                AppError::NotFound(_) => "Resource not found or not in scope.",
+            let raw = match &e {
+                AppError::VaultLocked => "Vault locked. Check the independent grant or unlock the vault.",
+                AppError::HostKeyMismatch(_) => "Host identity changed. Verify the fingerprint in OpsLink.",
                 AppError::Unauthorized(_) => "Not authorized.",
+                AppError::BadRequest(m) | AppError::NotFound(m) | AppError::Conflict(m)
+                | AppError::Upstream(m) | AppError::Structured { message:m, .. } => m.as_str(),
+                AppError::Ssh(_) => "SSH operation failed. Check the host connection.",
                 _ => "Operation failed. Check OpsLink activity before retrying.",
             };
-            json!({"content":[{"type":"text","text":format!("{} · {message}",e.code())}],"isError":true})
+            let message:String=crate::ai::redactor::redact_sensitive(raw).chars()
+                .filter(|c| !c.is_control()).take(512).collect();
+            let status = e.status_code().as_u16();
+            let mut error = json!({"status":status,"code":e.code(),"message":message});
+            if let AppError::Structured{details,..}=&e
+                && let Some(upstream)=details["upstream_status"].as_u64().filter(|s| (400..=599).contains(s)) {
+                error["upstream_status"]=json!(upstream);
+            }
+            json!({"content":[{"type":"text","text":error.to_string()}],
+                "structuredContent":{"error":error},"isError":true})
         }
     }
 }

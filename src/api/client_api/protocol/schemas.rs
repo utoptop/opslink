@@ -1,21 +1,38 @@
 //! All three exporters use the exact same per-key list as MCP tools/list.
 use serde_json::{Value, json};
 
-/// OpenAI Responses API function tools, with optional parameters preserved.
-pub(in crate::api::client_api) fn openai(tools: &[Value]) -> Value {
+/// Keep extension fields out of native function definitions. Clients forward
+/// only `tools` and use the name-indexed hints for local confirmation policies.
+pub(in crate::api::client_api) fn openai(tools: &[Value], chat: bool) -> Value {
+    let mut annotations = json!({});
     let tools = tools
         .iter()
         .map(|tool| {
-            json!({
-                "type":"function",
-                "name":tool["name"],
-                "description":tool["description"],
+            let name = tool["name"].as_str().expect("catalog name");
+            let hints = &tool["annotations"];
+            let risk = if hints["destructiveHint"] == true {
+                "Potentially destructive. Confirm before calling."
+            } else if hints["readOnlyHint"] == true {
+                "Read-only."
+            } else {
+                "Has side effects."
+            };
+            annotations[name] = hints.clone();
+            let mut function = json!({
+                "name":name,
+                "description":format!("{risk} {}", tool["description"].as_str().unwrap_or_default()),
                 "parameters":tool["inputSchema"],
                 "strict":false
-            })
+            });
+            if chat {
+                json!({"type":"function","function":function})
+            } else {
+                function["type"] = json!("function");
+                function
+            }
         })
         .collect::<Vec<_>>();
-    json!({"tools":tools})
+    json!({"tools":tools,"annotations":annotations})
 }
 
 /// Gemini generateContent. parametersJsonSchema can express the nested
@@ -107,12 +124,27 @@ const OUTPUT: &str = "exit_code:i? stdout stderr truncated:b stdout_bytes:i stde
 const FRESH: &str = "sampled_at:s? age_secs:i? stale_after_secs:i freshness collection_status error_reason:s? collection_ms:i?";
 pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
     let mut schema = match name {
+        "cloud_accounts_list" | "cloud_sync_status" => {
+            let mut v = object("workspace_id", "workspace_id accounts");
+            let spec = if name == "cloud_accounts_list" {
+                "account_id name provider region status enabled:b last_sync:i? resource_count:i"
+            } else {
+                "account_id provider status success:b? last_sync:i? finished_at:i? duration_ms:i? error:s?"
+            };
+            v["properties"]["accounts"] = array(object(spec,"account_id provider status"));
+            v
+        }
+        "cloud_resources_list" => {
+            let mut v = object("workspace_id limit:i offset:i next_offset:i?", "workspace_id items limit offset");
+            v["properties"]["items"] = array(object("id name provider account_id resource_type state","id account_id provider resource_type"));
+            v
+        }
         "hosts_list" => list("hosts", object("host_id name", "host_id name")),
         "fleet_status" => {
             let mut v = object("generated_at stale_after_secs:i", "hosts generated_at");
             v["properties"]["hosts"] = array(object(
                 &format!(
-                    "{FRESH} host_id name cpu_percent:n? mem_used_percent:n? disk_max_percent:n? net_rx_bps:n? net_tx_bps:n? containers_running:i? containers_total:i? docker_available:b? docker_status"
+                    "{FRESH} host_id name cpu_percent:n? mem_used_percent:n? disk_max_percent:n? net_rx_bps:n? net_tx_bps:n? containers_running:i? containers_total:i? docker_available:b? docker_status docker_error:s?"
                 ),
                 "host_id name freshness collection_status",
             ));
@@ -121,7 +153,7 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
         "host_metrics" => {
             let mut v = object(
                 &format!(
-                    "{FRESH} host_id os_info uptime_secs:n? temperature_c:n? disk_read_bps:n? disk_write_bps:n? cpu_cores:i? cpu_percent:n? load1:n? load5:n? load15:n? mem_total_kb:i? mem_available_kb:i? mem_used_kb:i? mem_used_percent:n? swap_total_kb:i? swap_used_kb:i? swap_used_percent:n? net_rx_bps:n? net_tx_bps:n? docker_available:b docker_status unavailable:o"
+                    "{FRESH} host_id os_info uptime_secs:n? temperature_c:n? disk_read_bps:n? disk_write_bps:n? cpu_cores:i? cpu_percent:n? load1:n? load5:n? load15:n? mem_total_kb:i? mem_available_kb:i? mem_used_kb:i? mem_used_percent:n? swap_total_kb:i? swap_used_kb:i? swap_used_percent:n? net_rx_bps:n? net_tx_bps:n? docker_available:b docker_status docker_error:s? unavailable:o"
                 ),
                 "host_id sampled_at freshness collection_status",
             );
@@ -137,7 +169,7 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
         }
         "containers_list" => {
             let mut v = object(
-                &format!("{FRESH} docker_available:b docker_status"),
+                &format!("{FRESH} docker_available:b docker_status docker_error:s?"),
                 "sampled_at docker_available containers",
             );
             v["properties"]["containers"] = array(object(
@@ -200,7 +232,11 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
         "terminal_tail" => {
             json!({"type":"object","required":["output"],"properties":{"output":object("terminal_id host_id host_name control_enabled:b shared_since:s? last_output_at:s? total_buffered_lines:i returned_lines:i output_redacted read_only_notice","terminal_id output_redacted")}})
         }
-        "server_diagnose" | "compose_list" => object(
+        "task_logs" => object(
+            &format!("{OUTPUT} host_id tool request_id state result_locked:b"),
+            "host_id tool request_id state result_locked stdout stderr truncated",
+        ),
+        "server_diagnose" | "compose_list" | "container_logs" | "service_logs" => object(
             &format!("{OUTPUT} docker_status"),
             "exit_code stdout stderr truncated",
         ),
@@ -227,7 +263,7 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
             v["properties"]["state"] = json!({"enum":["queued","pending_approval","running","success","failed","unknown","timeout","cancelled"]});
             let mut r = object(
                 &format!(
-                    "{OUTPUT} outcome error message verified:b sent:b exit_verified:b terminal_id output_before:i content size:i cwd job:i job_id:i service_id host_id status async:b state project action"
+                    "{OUTPUT} outcome error message verified:b sent:b exit_verified:b terminal_id output_before:i content size:i offset:i limit:i bytes_read:i next_offset:i? eof:b cwd job:i job_id:i service_id host_id status async:b state project action"
                 ),
                 "",
             );

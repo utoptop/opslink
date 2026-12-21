@@ -40,7 +40,7 @@ def check():
                      "--security-opt=no-new-privileges","--cap-drop=ALL",
                      "-v",secret+":/run/secrets:ro","-v",data+":/data",
                      "-v",str(s.cfg)+":/etc/opslink/opslink.toml:ro",
-                     "-p","127.0.0.1::8080","opslink-test:3.0.1")
+                     "-p","127.0.0.1::8080","opslink-test:3.0.2")
         cleanup.callback(docker,"rm","-f",cid)
         def ready():
             s.cookie = ""
@@ -48,7 +48,7 @@ def check():
             for _ in range(90):
                 try:
                     status=s.api('/health')
-                    assert status['version']=='3.0.1' and status['revision'] in {identity(), identity(tree_only=True)}
+                    assert status['version']=='3.0.2' and status['revision'] in {identity(), identity(tree_only=True)}
                     assert s.api('/auth/status')['authenticated'] is False
                     docker("exec",cid,"/usr/local/bin/aegis-ssh","--healthcheck")
                     return

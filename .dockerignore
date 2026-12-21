@@ -21,9 +21,9 @@ web/test-results
 web/tests
 web/playwright-report
 docs/*
-!docs/3.0.1
-docs/3.0.1/*
-!docs/3.0.1/workspaces.openapi.json
+!docs/3.0.2
+docs/3.0.2/*
+!docs/3.0.2/workspaces.openapi.json
 .ruff_cache
 
 opslink.toml
@@ -36,4 +36,5 @@ secrets/
 **/__pycache__/
 *.pyc
 dist-release/
+agent/target/
 deploy/compose.digest.yml

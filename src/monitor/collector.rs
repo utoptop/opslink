@@ -13,11 +13,23 @@ printf '===AEGIS_OS===\n'
 uname -srm 2>/dev/null || true
 case $(uname -s) in
 Darwin)
+# Some macOS interfaces omit the hardware address. Map byte columns from
+# the right using the actual header (some netstat builds append Drop).
+mac_net() {
+  /usr/sbin/netstat -ibn 2>/dev/null | awk '
+  $1=="Name"{for(i=1;i<=NF;i++){if($i=="Ibytes")rx=NF-i;if($i=="Obytes")tx=NF-i}next}
+  tolower($3)~/^<link#/ && $1!="lo0" && $1!~/[*]$/ && rx>tx && NF>rx &&
+  $(NF-rx)~/^[0-9]+$/ && $(NF-tx)~/^[0-9]+$/ {print $1":",$(NF-rx),0,0,0,0,0,0,0,$(NF-tx)}'
+}
+mac_clock() { /bin/zsh -f -c 'zmodload zsh/datetime && print -r -- "$EPOCHREALTIME"' 2>/dev/null; }
+printf '===AEGIS_NET_BASE===\n'
+net_start=$(mac_clock)
+mac_net
 printf '===AEGIS_UPTIME===\n'
 sysctl -n kern.boottime 2>/dev/null | awk -v now="$(date +%s)" '$2=="sec"{ print now - $4 }'
 printf '===AEGIS_CPU===\n'
 sysctl -n hw.ncpu 2>/dev/null
-top -l 2 -s 1 -n 0 2>/dev/null | awk '/^CPU usage:/{v=$(NF-1)} END{if (v ~ /%$/) print 100-v}'
+top -l 2 -s 0 -R -F -n 0 2>/dev/null | awk '/^CPU usage:/{v=$(NF-1)} END{if (v ~ /%$/) print 100-v}'
 printf '===AEGIS_LOAD===\n'
 sysctl -n vm.loadavg 2>/dev/null | tr -d '{}'
 printf '===AEGIS_MEM===\n'
@@ -28,8 +40,9 @@ END{if(size>0 && ok) printf "MemAvailable: %.0f kB\n",p*size/1024}'
 sysctl -n vm.swapusage 2>/dev/null | awk '
 function kb(v){return v ~ /G$/ ? v*1048576 : v ~ /M$/ ? v*1024 : v ~ /K$/ ? v+0 : v/1024}
 $1=="total" && $7=="free"{printf "SwapTotal: %.0f kB\nSwapFree: %.0f kB\n",kb($3),kb($9)}'
+printf '===AEGIS_NET_CLOCK===\n%s\n%s\n' "$net_start" "$(mac_clock)"
 printf '===AEGIS_NET===\n'
-netstat -ibn 2>/dev/null | awk '$3~/^<Link#/ && $1!="lo0" && $1!~/[*]$/ {print $1":",$(NF-4),0,0,0,0,0,0,0,$(NF-1)}'
+mac_net
 printf '===AEGIS_PORTS===\n'
 netstat -an -p tcp 2>/dev/null | awk '$NF=="LISTEN"{ print $1,$2,$3,$4,$5,"-" }'
 printf '===AEGIS_APFS===\n'
@@ -72,9 +85,16 @@ if command -v docker >/dev/null 2>&1; then
       docker_read stats --no-stream --no-trunc --format '{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.NetIO}}\t{{.BlockIO}}\t{{.PIDs}}' 2>/dev/null || true
     fi
   else
-    case "$ps_out" in
-      *"unknown flag"*|*"template parsing error"*|*"not supported"*) printf 'DOCKER_UNSUPPORTED\n' ;;
-      *) printf 'DOCKER_ERR\n' ;;
+    case "$?:$ps_out" in
+      124:*|137:*|*"timed out"*|*"timeout"*|*"deadline exceeded"*) echo DOCKER_ERR_TIMEOUT ;;
+      *"permission denied"*|*"Permission denied"*|*"access denied"*) echo DOCKER_ERR_DENIED ;;
+      *"connection refused"*) echo DOCKER_ERR_REFUSED ;;
+      *"x509:"*|*"tls:"*) echo DOCKER_ERR_TLS ;;
+      *"context "*"not found"*) echo DOCKER_ERR_CONTEXT ;;
+      *"no such file or directory"*) echo DOCKER_ERR_MISSING ;;
+      *"Cannot connect to the Docker daemon"*) echo DOCKER_ERR_DAEMON ;;
+      *"unknown flag"*|*"template parsing error"*|*"not supported"*) echo DOCKER_UNSUPPORTED ;;
+      *) echo DOCKER_ERR ;;
     esac
   fi
 else
@@ -216,6 +236,16 @@ pub fn parse_sample_output(
                 .as_secs_f64()
         })
         .filter(|&dt| dt > 0.05);
+    // First SSH sample (or after a disconnect) has no controller baseline.
+    // Measure the bytes that arrived while top ran instead of inventing zeros.
+    let local_net = sections.get("===AEGIS_NET_CLOCK===").and_then(|clock| {
+        let (a, b) = clock.trim().split_once('\n')?;
+        let dt = b.trim().parse::<f64>().ok()? - a.trim().parse::<f64>().ok()?;
+        if !darwin || !(0.05..=10.0).contains(&dt) {
+            return None;
+        }
+        Some((dt, parse_net_dev(sections.get("===AEGIS_NET_BASE===")?)))
+    });
 
     let temperature_c = sections
         .get("===AEGIS_THERMAL===")
@@ -267,8 +297,12 @@ pub fn parse_sample_output(
     iface_names.sort();
     for iface in iface_names {
         let curr = raw_net[&iface];
-        let (rx_bps, tx_bps) = match (dt_secs, prev.and_then(|p| p.net.get(&iface))) {
-            (Some(dt), Some(old))
+        let baseline = dt_secs.zip(prev.and_then(|p| p.net.get(&iface))).or_else(|| {
+            let (dt, counters) = local_net.as_ref()?;
+            Some((*dt, counters.get(&iface)?))
+        });
+        let (rx_bps, tx_bps) = match baseline {
+            Some((dt, old))
                 if curr.rx_bytes >= old.rx_bytes && curr.tx_bytes >= old.tx_bytes =>
             {
                 let rx_rate = (curr.rx_bytes - old.rx_bytes) as f64 / dt;
@@ -385,6 +419,8 @@ pub fn parse_sample_output(
         }
     }
     let snapshot = HostSnapshot {
+        agent_metrics: sections.get("===AEGIS_AGENT===")
+            .and_then(|s| serde_json::from_str(s.trim()).ok()),
         unavailable,
         collection_ms: None,
         host_id: host_id.to_string(),
@@ -755,12 +791,8 @@ fn parse_docker(
     if header == "DOCKER_NONE" {
         return (false, Some("未发现 Docker CLI".into()), Vec::new());
     }
-    if header == "DOCKER_ERR" {
-        return (
-            false,
-            Some("Docker 守护进程不可用或无权限".into()),
-            Vec::new(),
-        );
+    if let Some(reason) = super::models::DockerStatus::connection_error(header) {
+        return (false, Some(reason.into()), Vec::new());
     }
     if header != "DOCKER_OK" {
         return (false, Some("未收到 Docker 采样".into()), Vec::new());
@@ -1021,6 +1053,56 @@ DOCKER_NONE"#;
             .unwrap()
             .normalize_cached();
         assert_eq!(legacy.docker_status, Available);
+    }
+
+    #[test]
+    fn darwin_network_initial_interval_and_adjacent_samples() {
+        let start = Instant::now();
+        let raw = "===AEGIS_OS===\nDarwin 27 arm64\n===AEGIS_NET_CLOCK===\n100.25\n100.75\n===AEGIS_NET_BASE===\nen0: 4294967296 0 0 0 0 0 0 0 100\n===AEGIS_NET===\nen0: 4294967396 0 0 0 0 0 0 0 300";
+        let (first, prev) = parse_sample_output("mac", raw, None, "a".into(), start);
+        assert_eq!((first.net_rx_bps, first.net_tx_bps), (Some(200.), Some(400.)));
+        let next = raw.replace("4294967396", "4294967496").replace("0 300", "0 600");
+        let (second, _) = parse_sample_output("mac", &next, Some(&prev), "b".into(), start + Duration::from_secs(2));
+        assert_eq!((second.net_rx_bps, second.net_tx_bps), (Some(50.), Some(150.)));
+        for invalid in ["100.24", "100.25", "NaN", ""] {
+            let (snap, _) = parse_sample_output("mac", &raw.replace("100.75", invalid), None, "a".into(), start);
+            assert!(snap.net_rx_bps.is_none() && snap.net_tx_bps.is_none());
+        }
+    }
+
+    #[test]
+    fn darwin_netstat_address_and_drop_columns_are_optional() {
+        let body = MONITOR_SAMPLE_SCRIPT.split_once("mac_net() {").unwrap().1.split_once("\n}").unwrap().0;
+        let cmd = body.replace("/usr/sbin/netstat -ibn 2>/dev/null", r#"cat <<'NET' "#);
+        let input = "Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll\nen0 1500 <Link#1> ab 1 0 1234 4 0 4567 0\nName Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll Drop\nutun9 1500 <link#2> 1 0 5678 4 0 6789 0 0";
+        let out = std::process::Command::new("/bin/sh").args(["-c", &format!("{cmd}\n{input}\nNET\n")]).output().unwrap();
+        assert!(out.status.success());
+        let counters = parse_net_dev(&String::from_utf8(out.stdout).unwrap());
+        assert_eq!((counters["en0"].rx_bytes, counters["utun9"].tx_bytes), (1234, 6789));
+    }
+
+    #[test]
+    fn docker_connection_reasons_never_echo_stderr() {
+        use super::super::models::DockerStatus;
+        let body = MONITOR_SAMPLE_SCRIPT.split_once("docker_read()").unwrap().1;
+        let script = format!("docker() {{ echo \"$MESSAGE\" >&2; return \"$CODE\"; }}\ndocker_read(){body}");
+        for (why, code, marker) in [
+            ("permission denied", "1", "DENIED"), ("connection refused", "1", "REFUSED"),
+            ("no such file or directory", "1", "MISSING"), ("x509:", "1", "TLS"),
+            ("", "124", "TIMEOUT"), ("Cannot connect to the Docker daemon", "1", "DAEMON"),
+        ] {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script.replace("command -v timeout", "command -v nonexistent_fixture_timeout")])
+                .env("MESSAGE", format!("{why} https://user:canary@example.test"))
+                .env("CODE", code).output().unwrap();
+            assert!(out.status.success());
+            let label = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(label.trim(), format!("DOCKER_ERR_{marker}"));
+            let (_, error, _) = parse_docker(&label, "");
+            assert!(DockerStatus::safe_error(error.as_deref()).is_some());
+            assert_eq!(DockerStatus::from_sample(Some(false), error.as_deref(), None), DockerStatus::ConnectionFailed);
+        }
+        assert!(DockerStatus::safe_error(Some("Docker credential canary")).is_none());
     }
 
     #[test]

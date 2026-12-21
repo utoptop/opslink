@@ -1,8 +1,8 @@
-# OpsLink 3.0.1 · AI Copilot
+# OpsLink 3.0.2 · AI Copilot
 
-**[3.0.1 升级与回退](docs/3.0.1/RELEASE.md)** · SQLite / PostgreSQL 19 · schema v23 · Linux AMD64 / ARM64
+**[3.0.2 变更](CHANGELOG.md) · [3.0.1 基线与回退](docs/3.0.1/RELEASE.md)** · SQLite / PostgreSQL 19 · schema v23 · Linux AMD64 / ARM64
 
-[客户端 API](docs/3.0.1/openapi.json) · [工作空间 API](docs/3.0.1/workspaces.openapi.json) · [多云资源与审批](docs/3.0.1/CLOUD.md)
+[客户端 API](docs/3.0.2/openapi.json) · [工作空间 API](docs/3.0.2/workspaces.openapi.json) · [多云资源与审批](docs/3.0.1/CLOUD.md)
 
 在「账号与安全 → API 与客户端」中，管理员可批量授予仅采集权限，或按密钥分开设置 SSH 执行和独立读取结果。升级不会自动新增权限。需要网络诊断时单独启用 network_probe。
 
@@ -18,7 +18,7 @@
 
 [2.9 交付与测试](docs/2.9.0/TESTS.md) · [审计与边界](docs/2.9.0/AUDIT.md) · [API v1](docs/2.9.0/API.md) · [无人值守 SSH](docs/2.9.0/UNATTENDED.md) · [监控与历史](docs/2.9.0/MONITORING.md) · [升级和回退](docs/2.9.0/UPGRADE.md)
 
-进入「账号与安全 → API 与客户端」管理访问密钥，按主机和工具授权。默认只读监控。无人值守需要部署者提供外部服务密钥，管理员逐主机确认指纹并授权。只需持续监测时优先使用独立 Agent。
+进入「账号与安全 → API 与客户端」管理访问密钥，按主机和工具授权。默认只读监控。无人值守需要部署者提供外部服务密钥，管理员逐主机确认指纹并授权。仅采集可选独立 SSH 授权，或在 Linux 面板生成容器部署配置。
 
 [权限分配](docs/screenshots/2.9.0/client-scopes.png) · [已授权主机](docs/screenshots/2.9.0/granted.png) · [移动端锁定](docs/screenshots/2.9.0/mobile-locked.png) · [单机策略](docs/screenshots/2.9.0/policy.png) · [历史统计](docs/screenshots/2.9.0/history.png) · [过期提示](docs/screenshots/2.9.0/stale-host.png)
 
@@ -26,7 +26,7 @@
 
 新任务生成审批后暂停。确认主机、命令与回滚方案后再批准，高风险操作需要二次确认。关闭浏览器不会取消任务。执行结果未知时请先人工核对，禁止直接重发。默认手动模式下，依赖加密凭据的任务在重启后需管理员解锁。外部 AI 客户端可单独启用按主机授权的无人值守 SSH。已部署独立 Agent 的主机自动恢复监控，无需登录。请先阅读升级说明，在隔离副本中验收。
 
-[0.9.4 Nexus AI 与 GPT 工具调用](UPGRADE-0.9.4.md) · [0.9.3 Gemini 工具回传](UPGRADE-0.9.3.md) · [0.9.2 Nexus AI 令牌与模型读取](UPGRADE-0.9.2.md) · [0.9.1 接入 Nexus AI 与容器趋势浮窗](UPGRADE-0.9.1.md) · [登录与恢复、采集器和 AI 任务](UPGRADE-0.9.md) · [服务配置](opslink.toml.example) · [Agent 服务示例](deploy/opslink-agent.service)
+[0.9.4 Nexus AI 与 GPT 工具调用](UPGRADE-0.9.4.md) · [0.9.3 Gemini 工具回传](UPGRADE-0.9.3.md) · [0.9.2 Nexus AI 令牌与模型读取](UPGRADE-0.9.2.md) · [0.9.1 接入 Nexus AI 与容器趋势浮窗](UPGRADE-0.9.1.md) · [登录与恢复、采集器和 AI 任务](UPGRADE-0.9.md) · [服务配置](opslink.toml.example)
 
 新装使用管理员 ID 和账号密码。升级旧库时仅管理员首次登录需要原凭据库主密码。完成迁移后请进入「账号与安全 → 登录与恢复 → 管理员恢复码」，验证身份并离线保管恢复码。请勿在聊天、工单或命令行参数中传递密码或恢复码。
 
@@ -40,9 +40,9 @@
 
 ### 独立监控 Agent
 
-管理员进入「监控 → 多机总览 → 部署 Agent」，勾选已核验 SSH 指纹的 Linux 服务器，点击「一键部署」。首次收到有效采样后即接管监控。锁库、退出和控制端重启均不需要人工重新解锁。部署前请核对站点 HTTPS 地址、目标机系统与 Docker 组权限。
+管理员在监控面板选择主机，生成限时的 Docker 或 Compose 配置。在目标 Linux 主机启动容器并成功上报后接管监控。macOS 主机请使用独立 SSH 采集。
 
-[部署条件与排障](docs/MONITOR_AGENT.md) · [部署窗口](docs/screenshots/2.8.1/agent-install.png) · [上报状态](docs/screenshots/2.8.1/agent-live.png)
+[部署条件与排障](docs/MONITOR_AGENT.md)
 
 多机总览和单机详情都可切换实时、15 分钟、1 小时、6 小时、24 小时、7 天、14 天和 30 天。进入「Docker 内存使用」，切换内存或 CPU，按名称或 ID 筛选。点击「排行」可单看一个容器。悬停查看逐项用量和总计，点击或轻触固定，方向键切换时间，Esc 关闭。
 
