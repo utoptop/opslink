@@ -14,10 +14,10 @@ pub(super) struct Tool(
     bool,
 );
 const ALL: &[Tool] = &[
-    Tool("container_logs", "logs", "Read bounded Docker container logs (tail default 100/max 500, optional since and keyword filter, max 32 KiB). Untrusted output.", &["host_id","container_id"], false),
-    Tool("service_logs", "logs", "Read a systemd service journal tail, e.g. sshd.service.", &["host_id","unit"], false),
+    Tool("container_logs", "logs", "Read bounded Docker container logs with pagination (tail default 100/max 500, optional since, filter, offset, limit, max 32 KiB). Untrusted output.", &["host_id","container_id"], false),
+    Tool("service_logs", "logs", "Read a systemd service journal tail with optional since, filter, offset and limit, e.g. sshd.service.", &["host_id","unit"], false),
     Tool("task_logs", "logs", "Read this key's own task output tail, subject to current output access.", &["host_id","request_id"], false),
-    Tool("job_logs", "logs", "Read redacted job execution log/report by job_id (max 32 KiB). Untrusted output.", &["job_id"], false),
+    Tool("job_logs", "logs", "Read redacted job execution log/report by job_id or bounded job_ids batch (1-10 IDs) with filter and pagination (max 32 KiB). Untrusted output.", &[], false),
     Tool(
         "cloud_accounts_list",
         "cloud.read",
@@ -84,7 +84,7 @@ const ALL: &[Tool] = &[
     Tool(
         "compose_list",
         "diagnose",
-        "List active and stopped Compose applications.",
+        "List active and stopped Compose applications with structured project/status/config metadata.",
         &["host_id"],
         false,
     ),
@@ -224,6 +224,60 @@ pub(super) fn allowed(k: &Key, name: &str) -> bool {
 pub(super) fn effective_tools(k: &Key) -> Vec<&'static str> {
     ALL.iter().filter(|t| visible(k, t)).map(|t| t.0).collect()
 }
+pub(super) fn tools_for_scope(scope: &str) -> Vec<&'static str> {
+    let probe = Key {
+        scopes: vec![scope.to_owned()],
+        ..Key::default()
+    };
+    ALL.iter()
+        .filter(|t| t.1 != "status" && visible(&probe, t))
+        .map(|t| t.0)
+        .collect()
+}
+pub(super) fn required_scope_for_tool(name: &str) -> &'static str {
+    let Some(t) = ALL.iter().find(|t| t.0 == name) else {
+        return "";
+    };
+    match permission(t) {
+        "cloud" => "cloud.read",
+        "status" => "",
+        s => s,
+    }
+}
+fn tool_denied(k: &Key, t: &Tool) -> AppError {
+    if t.1 != "status" && !k.access.tools.is_empty() && !k.access.tools.iter().any(|s| s == t.0) {
+        return AppError::Structured {
+            status: StatusCode::FORBIDDEN,
+            code: "CLIENT_SCOPE".into(),
+            message: format!("Tool '{}' is not in this key's allowed tools list", t.0),
+            details: json!({"denied_tool": t.0}),
+        };
+    }
+    let req = required_scope_for_tool(t.0);
+    if req.is_empty() {
+        AppError::Structured {
+            status: StatusCode::FORBIDDEN,
+            code: "CLIENT_SCOPE".into(),
+            message: format!("Tool '{}' is outside this key's permissions", t.0),
+            details: json!({"denied_tool": t.0}),
+        }
+    } else {
+        AppError::Structured {
+            status: StatusCode::FORBIDDEN,
+            code: "CLIENT_SCOPE".into(),
+            message: format!("Missing required permission '{req}' for tool '{}'", t.0),
+            details: json!({"missing_scope": req, "denied_tool": t.0}),
+        }
+    }
+}
+fn host_denied(host: &str) -> AppError {
+    AppError::Structured {
+        status: StatusCode::FORBIDDEN,
+        code: "CLIENT_SCOPE".into(),
+        message: format!("Host '{host}' is outside this key's authorized hosts"),
+        details: json!({"denied_host": host}),
+    }
+}
 fn permission(t: &Tool) -> &'static str {
     match t.0 {
         "server_exec" => "shell",
@@ -320,9 +374,10 @@ fn optional(name: &str) -> &'static [&'static str] {
             "request_id",
         ],
         "file_read" => &["offset", "limit"],
-        "container_logs" => &["tail", "lines", "since", "filter"],
-        "service_logs" | "task_logs" => &["lines"],
-        "job_logs" => &["host_id", "tail", "filter"],
+        "container_logs" => &["tail", "lines", "since", "filter", "offset", "limit"],
+        "service_logs" => &["lines", "tail", "since", "filter", "offset", "limit"],
+        "task_logs" => &["lines"],
+        "job_logs" => &["job_id", "job_ids", "host_id", "tail", "offset", "limit", "filter"],
         "metrics_history" => &["range", "from", "to", "limit", "cursor"],
         "network_probe" => &["port", "family", "count", "record_type"],
         _ => &[],
@@ -341,9 +396,14 @@ fn option_spec(name: &str, field: &str) -> Value {
         ("cloud_api_call", "request_id") => prop("request_id"),
         ("file_read", "limit") => json!({"type":"integer","minimum":4,"maximum":32768,"default":32768}),
         ("file_read", "offset") => json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64,"default":0}),
-        ("container_logs", "tail" | "lines") => json!({"type":"integer","minimum":1,"maximum":500,"default":100,"description":"Trailing line count (default 100, max 500)"}),
-        ("container_logs", "since") => json!({"type":"string","minLength":1,"maxLength":64,"description":"Relative duration (e.g. 10m, 2h) or RFC3339 / Unix timestamp"}),
-        ("container_logs" | "job_logs", "filter") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Case-insensitive keyword filter applied to log lines"}),
+        ("container_logs", "tail" | "lines") => json!({"type":"integer","minimum":1,"maximum":500,"default":100,"description":"Trailing line count fetched before pagination (default 100, max 500)"}),
+        ("service_logs", "tail" | "lines") => json!({"type":"integer","minimum":1,"maximum":500,"default":200,"description":"Trailing journal lines fetched before pagination (default 200, max 500)"}),
+        ("container_logs" | "service_logs", "since") => json!({"type":"string","minLength":1,"maxLength":64,"description":"Relative duration (e.g. 10m, 2h) or RFC3339 / Unix timestamp"}),
+        ("container_logs" | "service_logs" | "job_logs", "filter") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Case-insensitive keyword filter applied to log lines"}),
+        ("container_logs" | "service_logs" | "job_logs", "offset") => json!({"type":"integer","minimum":0,"maximum":10000,"default":0,"description":"Zero-based line offset for pagination"}),
+        ("container_logs" | "service_logs" | "job_logs", "limit") => json!({"type":"integer","minimum":1,"maximum":500,"description":"Maximum lines to return in this page (1-500)"}),
+        ("job_logs", "job_id") => json!({"type":"integer","minimum":1,"description":"Single job ID from jobs_list (provide job_id or job_ids)"}),
+        ("job_logs", "job_ids") => json!({"type":"array","minItems":1,"maxItems":10,"items":{"type":"integer","minimum":1},"description":"Bounded batch of 1-10 job IDs to fetch together (total output <= 32 KiB)"}),
         ("job_logs", "tail") => json!({"type":"integer","minimum":1,"maximum":500,"default":200,"description":"Trailing line count (default 200, max 500)"}),
         ("job_logs", "host_id") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Optional host_id to verify job ownership"}),
         (_, "lines") => json!({"type":"integer","minimum":1,"maximum":500,"default":200}),
@@ -433,7 +493,7 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
         .find(|t| t.0 == name)
         .ok_or_else(|| AppError::NotFound("Unknown client tool".into()))?;
     if !visible(k,t) {
-        return Err(denied());
+        return Err(tool_denied(k, t));
     }
     let obj = args.as_object().ok_or_else(|| bad("arguments must be a JSON object"))?;
     if let Some(field) = obj.keys().find(|f| !t.3.contains(&f.as_str()) && !optional(name).contains(&f.as_str())) {
@@ -465,7 +525,7 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
             "command" if redact_sensitive(s) != s => {
                 return Err(bad("command: do not include credentials"));
             }
-            "host_id" | "target_id" if !k.permits(name, s) => return Err(denied()),
+            "host_id" | "target_id" if !k.permits(name, s) => return Err(host_denied(s)),
             "request_id"
                 if !public_id(s)
                     || !s
@@ -517,15 +577,44 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
             _ => {}
         }
     }
+    if name == "job_logs" && args.get("job_id").is_none() && args.get("job_ids").is_none() {
+        return Err(bad("Missing required field: job_id or job_ids"));
+    }
     for &field in optional(name) {
         if let Some(v) = args.get(field) {
             let spec = option_spec(name, field);
             if spec["type"] == "integer" {
-                if !v.as_u64().is_some_and(|n| {
-                    n >= spec["minimum"].as_u64().unwrap_or(1)
-                        && n <= spec["maximum"].as_u64().unwrap_or(0)
-                }) {
+                let parsed = v.as_u64().or_else(|| {
+                    if field == "job_id" {
+                        v.as_str().and_then(|s| s.parse().ok())
+                    } else {
+                        None
+                    }
+                });
+                let min = spec["minimum"].as_u64().unwrap_or(1);
+                let max = spec["maximum"].as_u64().unwrap_or(u64::MAX);
+                if !parsed.is_some_and(|n| n >= min && n <= max) {
                     return Err(bad(&format!("Invalid numeric field: {field}")));
+                }
+            } else if spec["type"] == "array" {
+                let Some(arr) = v.as_array() else {
+                    return Err(bad(&format!("Invalid array field: {field}")));
+                };
+                let min_items = spec["minItems"].as_u64().unwrap_or(1) as usize;
+                let max_items = spec["maxItems"].as_u64().unwrap_or(10) as usize;
+                if arr.len() < min_items || arr.len() > max_items {
+                    return Err(bad(&format!(
+                        "Field {field} must contain between {min_items} and {max_items} items"
+                    )));
+                }
+                for item in arr {
+                    let valid = item
+                        .as_i64()
+                        .or_else(|| item.as_str().and_then(|s| s.parse().ok()))
+                        .is_some_and(|n| n >= 1);
+                    if !valid {
+                        return Err(bad(&format!("Invalid item in {field}")));
+                    }
                 }
             } else if spec["type"] == "object" {
                 if !v.is_null() && (!v.is_object() || v.to_string().len() > 48 * 1024) {
@@ -554,7 +643,7 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
                     return Err(bad("Invalid since: use relative duration (e.g. 10m, 2h), RFC3339 or Unix timestamp"));
                 }
                 if field == "host_id" && !k.permits(name, s) {
-                    return Err(denied());
+                    return Err(host_denied(s));
                 }
             }
         }
@@ -591,7 +680,7 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
         .find(|t| t.0 == name)
         .ok_or_else(|| AppError::NotFound("Unknown client tool".into()))?;
     if !visible(k, t_meta) {
-        return Err(denied());
+        return Err(tool_denied(k, t_meta));
     }
     if t_meta.0 != "cloud_accounts_list" && t_meta.0 != "cloud_api_call" {
         let h_check = arg(&args, "host_id").to_owned();
@@ -929,43 +1018,57 @@ async fn read(st: &AppState, k: &Key, name: &str, h: &str, args: &Value) -> AppR
                 .as_u64()
                 .or_else(|| args["lines"].as_u64())
                 .unwrap_or(if name == "container_logs" { 100 } else { 200 });
-            let filter = if name == "container_logs" {
+            let filter = if matches!(name, "container_logs" | "service_logs") {
                 arg(args, "filter")
             } else {
                 ""
             };
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = args["limit"].as_u64().map(|v| v as usize);
+            let since = arg(args, "since");
             let log_command;
             let command = match (name, arg(args, "check")) {
                 ("container_logs", _) => {
                     let id = docker::validate_container_id(arg(args, "container_id"))?;
-                    let since = match arg(args, "since") {
+                    let since_flag = match since {
                         "" => String::new(),
                         s => format!(" --since {s}"),
                     };
-                    log_command = format!("docker logs --timestamps --tail {lines}{since} {id}");
+                    log_command = format!("docker logs --timestamps --tail {lines}{since_flag} {id}");
                     &log_command
                 }
                 ("service_logs", _) => {
                     let unit = arg(args, "unit");
-                    log_command = build_service_logs_command(unit, lines);
+                    log_command = build_service_logs_command_with_since(
+                        unit,
+                        lines,
+                        (!since.is_empty()).then_some(since),
+                    );
                     &log_command
                 }
                 ("compose_list", _) => "docker compose ls --all --format json",
                 _ => crate::monitor::platform::diagnostic(arg(args, "check"))
                     .ok_or_else(|| bad("Invalid check"))?,
             };
-            let cap = if !filter.is_empty() { 262_144 } else { 32_768 };
+            let needs_wide_cap =
+                !filter.is_empty() || offset > 0 || limit.is_some() || name == "compose_list";
+            let cap = if needs_wide_cap { 262_144 } else { 32_768 };
             let res = ssh
                 .exec_command(command, Duration::from_secs(12), cap)
                 .await?;
             if name == "service_logs" {
-                return interpret_service_logs(arg(args, "unit"), res);
+                return interpret_service_logs_paged(arg(args, "unit"), res, filter, offset, limit);
             }
-            let mut output = if !filter.is_empty() {
-                clean_filtered(res, filter)
-            } else {
-                clean(res)
-            };
+            if name == "container_logs" {
+                return Ok(clean_paged(res, filter, offset, limit));
+            }
+            let mut output = clean(res);
+            if name == "compose_list" {
+                let raw_stdout = output["stdout"].as_str().unwrap_or("");
+                let projects = parse_compose_list(raw_stdout);
+                output["project_count"] = json!(projects.len());
+                output["projects"] = json!(projects);
+            }
             if name == "server_diagnose" && arg(args, "check") == "docker" {
                 use crate::monitor::models::DockerStatus;
                 output["docker_status"] = json!(match output["exit_code"].as_i64() {
@@ -1155,8 +1258,24 @@ async fn dispatch_cloud_api(st: &AppState, k: &Key, mut args: Value) -> AppResul
                 if v["ok"] == true { "executed" } else { "upstream_error" }
             }
             Err(e) => {
+                details["http_status"] = json!(e.status_code().as_u16());
                 details["error_code"] = json!(e.code());
-                "error"
+                if let Some(d) = e.details() {
+                    if let Some(us) = d.get("upstream_status") {
+                        details["upstream_status"] = us.clone();
+                    }
+                    if let Some(ue) = d.get("upstream_error") {
+                        details["upstream_error"] = ue.clone();
+                    }
+                }
+                if e.details()
+                    .and_then(|d| d.get("upstream_status").and_then(Value::as_u64))
+                    .is_some()
+                {
+                    "upstream_error"
+                } else {
+                    "error"
+                }
             }
         };
         let target = format!("cloud:{}", plan.account_id);
@@ -1251,43 +1370,241 @@ fn filter_lines(raw: &str, needle: &str) -> String {
         .join("\n")
 }
 
-fn clean_filtered(out: crate::ssh::ExecOutput, filter: &str) -> Value {
-    let stdout_raw = filter_lines(&redact_sensitive(&crate::ssh::plain(&out.stdout)), filter);
-    let stderr_raw = filter_lines(&redact_sensitive(&crate::ssh::plain(&out.stderr)), filter);
-    let stdout_bytes = stdout_raw.len();
-    let stderr_bytes = stderr_raw.len();
-    let (stdout, stdout_cut) = bound_utf8(&stdout_raw, 32_768);
-    let remaining = 32_768usize.saturating_sub(stdout.len());
-    let (stderr, stderr_cut) = bound_utf8(&stderr_raw, remaining);
-    let truncated = out.truncated || stdout_cut || stderr_cut;
+struct PagedText {
+    text: String,
+    total_lines: usize,
+    returned_lines: usize,
+    next_offset: Option<usize>,
+    has_more: bool,
+    cut: bool,
+    total_bytes: usize,
+}
+
+fn paginate_lines(
+    raw: &str,
+    filter: &str,
+    offset: usize,
+    limit: Option<usize>,
+    max_bytes: usize,
+) -> PagedText {
+    let filtered = if filter.is_empty() {
+        raw.to_owned()
+    } else {
+        filter_lines(raw, filter)
+    };
+    let all_lines: Vec<&str> = filtered.lines().collect();
+    let total_lines = all_lines.len();
+    let start = offset.min(total_lines);
+    let page_limit = limit.unwrap_or(total_lines.saturating_sub(start)).max(1);
+    let end_idx = if limit.is_some() {
+        (start + page_limit).min(total_lines)
+    } else {
+        total_lines
+    };
+    let slice = &all_lines[start..end_idx];
+    let joined = slice.join("\n");
+    let total_bytes = joined.len();
+    let (bounded, cut) = bound_utf8(&joined, max_bytes);
+    let returned_lines = if bounded.is_empty() {
+        0
+    } else {
+        bounded.lines().count()
+    };
+    let has_more = end_idx < total_lines || cut;
+    let next_offset = if end_idx < total_lines {
+        Some(end_idx)
+    } else if cut {
+        Some(start + returned_lines.max(1))
+    } else {
+        None
+    };
+    PagedText {
+        text: bounded,
+        total_lines,
+        returned_lines,
+        next_offset,
+        has_more,
+        cut,
+        total_bytes,
+    }
+}
+
+fn clean_paged(
+    out: crate::ssh::ExecOutput,
+    filter: &str,
+    offset: usize,
+    limit: Option<usize>,
+) -> Value {
+    let stdout_clean = redact_sensitive(&crate::ssh::plain(&out.stdout));
+    let stderr_clean = redact_sensitive(&crate::ssh::plain(&out.stderr));
+    let page = paginate_lines(&stdout_clean, filter, offset, limit, 32_768);
+    let remaining = 32_768usize.saturating_sub(page.text.len());
+    let stderr_filtered = if filter.is_empty() {
+        stderr_clean
+    } else {
+        filter_lines(&stderr_clean, filter)
+    };
+    let stderr_bytes = stderr_filtered.len();
+    let (stderr, stderr_cut) = bound_utf8(&stderr_filtered, remaining);
+    let truncated = out.truncated || page.cut || stderr_cut || page.has_more;
     json!({
         "exit_code": out.exit_code,
-        "stdout": stdout,
+        "stdout": page.text,
         "stderr": stderr,
         "truncated": truncated,
-        "stdout_bytes": stdout_bytes,
+        "stdout_bytes": page.total_bytes,
         "stderr_bytes": stderr_bytes,
-        "stdout_truncated": out.stdout_truncated || stdout_cut,
+        "stdout_truncated": out.stdout_truncated || page.cut,
         "stderr_truncated": out.stderr_truncated || stderr_cut,
-        "filter": filter,
+        "filter": if filter.is_empty() { Value::Null } else { json!(filter) },
+        "offset": offset,
+        "limit": limit,
+        "total_lines": page.total_lines,
+        "returned_lines": page.returned_lines,
+        "next_offset": page.next_offset,
+        "has_more": page.has_more,
         "untrusted": true
     })
 }
 
+fn normalize_compose_state(status: &str) -> (&'static str, Option<u64>) {
+    let lower = status.to_ascii_lowercase();
+    let count = lower
+        .split('(')
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|n| n.parse::<u64>().ok());
+    let has_running = lower.contains("running");
+    let has_exited = lower.contains("exited") || lower.contains("dead") || lower.contains("stopped");
+    let has_paused = lower.contains("paused");
+    let has_restarting = lower.contains("restarting");
+    let state = if has_running && (has_exited || has_paused || has_restarting) {
+        "mixed"
+    } else if has_running {
+        "running"
+    } else if has_restarting {
+        "restarting"
+    } else if has_paused {
+        "paused"
+    } else if has_exited {
+        "exited"
+    } else if lower.contains("created") {
+        "created"
+    } else {
+        "unknown"
+    };
+    (state, count)
+}
+
+pub(super) fn parse_compose_list(stdout: &str) -> Vec<Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let raw_items: Vec<Value> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<Value>>(trimmed).unwrap_or_default()
+    } else {
+        trimmed
+            .lines()
+            .filter_map(|line| {
+                let l = line.trim();
+                if l.starts_with('{') {
+                    serde_json::from_str::<Value>(l).ok()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    raw_items
+        .into_iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let name = obj
+                .get("Name")
+                .or_else(|| obj.get("name"))
+                .and_then(Value::as_str)?
+                .trim();
+            if name.is_empty() {
+                return None;
+            }
+            let status = obj
+                .get("Status")
+                .or_else(|| obj.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let (state, count) = normalize_compose_state(status);
+            let config_raw = obj
+                .get("ConfigFiles")
+                .or_else(|| obj.get("config_files"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let config_files: Vec<String> = config_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(redact_sensitive)
+                .collect();
+            Some(json!({
+                "name": redact_sensitive(name),
+                "status": redact_sensitive(status),
+                "state": state,
+                "service_count": count,
+                "config_files": config_files,
+            }))
+        })
+        .collect()
+}
+
+fn journalctl_since_arg(since: &str) -> String {
+    if since.bytes().all(|b| b.is_ascii_digit()) {
+        format!("@{since}")
+    } else if chrono::DateTime::parse_from_rfc3339(since).is_ok() {
+        since.to_owned()
+    } else {
+        format!("-{since}")
+    }
+}
+
+#[cfg(test)]
 pub(super) fn build_service_logs_command(unit: &str, lines: u64) -> String {
+    build_service_logs_command_with_since(unit, lines, None)
+}
+
+pub(super) fn build_service_logs_command_with_since(
+    unit: &str,
+    lines: u64,
+    since: Option<&str>,
+) -> String {
+    let since_flag = match since {
+        Some(s) if !s.is_empty() => format!(" --since='{}'", journalctl_since_arg(s)),
+        _ => String::new(),
+    };
     format!(
         "if command -v systemctl >/dev/null 2>&1; then \
          ls_state=$(systemctl show --property=LoadState --value -- {unit} 2>/dev/null || true); \
          if [ \"$ls_state\" = \"not-found\" ]; then printf 'OPSLINK_UNIT_NOT_FOUND\\n' >&2; exit 44; fi; \
          fi; \
          if ! command -v journalctl >/dev/null 2>&1; then printf 'OPSLINK_JOURNALCTL_MISSING\\n' >&2; exit 45; fi; \
-         journalctl --no-pager --quiet --output=short-iso --lines={lines} --unit={unit}"
+         journalctl --no-pager --quiet --output=short-iso --lines={lines}{since_flag} --unit={unit}"
     )
 }
 
+#[cfg(test)]
 pub(super) fn interpret_service_logs(
     unit: &str,
     res: crate::ssh::ExecOutput,
+) -> AppResult<Value> {
+    interpret_service_logs_paged(unit, res, "", 0, None)
+}
+
+pub(super) fn interpret_service_logs_paged(
+    unit: &str,
+    res: crate::ssh::ExecOutput,
+    filter: &str,
+    offset: usize,
+    limit: Option<usize>,
 ) -> AppResult<Value> {
     let stderr_plain = crate::ssh::plain(&res.stderr);
     if res.exit_code == Some(44) || stderr_plain.contains("OPSLINK_UNIT_NOT_FOUND") {
@@ -1303,7 +1620,7 @@ pub(super) fn interpret_service_logs(
             details: json!({"missing_command": "journalctl"}),
         });
     }
-    Ok(clean(res))
+    Ok(clean_paged(res, filter, offset, limit))
 }
 
 struct JobLogRow {
@@ -1320,13 +1637,81 @@ struct JobLogRow {
 }
 
 async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) -> AppResult<Value> {
+    let tail = args["tail"].as_u64().unwrap_or(200) as usize;
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = args["limit"].as_u64().map(|v| v as usize);
+    let filter = arg(args, "filter").to_owned();
+
+    if let Some(arr) = args.get("job_ids").and_then(Value::as_array) {
+        let mut ids: Vec<i64> = Vec::with_capacity(arr.len());
+        for item in arr {
+            let id = item
+                .as_i64()
+                .or_else(|| item.as_str().and_then(|s| s.parse().ok()))
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| bad("Invalid item in job_ids"))?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() || ids.len() > 10 {
+            return Err(bad("job_ids must contain 1 to 10 valid job IDs"));
+        }
+        let mut budget: usize = 32_768;
+        let mut items = Vec::with_capacity(ids.len());
+        let mut total_bytes = 0usize;
+        let mut returned_bytes = 0usize;
+        let mut any_truncated = false;
+        for jid in ids {
+            let item = read_single_job_log(
+                st,
+                k,
+                host_filter,
+                jid,
+                tail,
+                offset,
+                limit,
+                &filter,
+                budget,
+            )
+            .await?;
+            let used = item["returned_bytes"].as_u64().unwrap_or(0) as usize;
+            total_bytes += item["total_bytes"].as_u64().unwrap_or(0) as usize;
+            returned_bytes += used;
+            any_truncated |= item["truncated"].as_bool().unwrap_or(false);
+            budget = budget.saturating_sub(used);
+            items.push(item);
+        }
+        return Ok(json!({
+            "items": items,
+            "count": items.len(),
+            "truncated": any_truncated,
+            "total_bytes": total_bytes,
+            "returned_bytes": returned_bytes,
+            "untrusted": true
+        }));
+    }
+
     let job_id = args["job_id"]
         .as_i64()
         .or_else(|| args["job_id"].as_str().and_then(|s| s.parse().ok()))
         .filter(|n| *n >= 1)
         .ok_or_else(|| bad("Missing or invalid field: job_id"))?;
-    let tail = args["tail"].as_u64().unwrap_or(200) as usize;
-    let filter = arg(args, "filter").to_owned();
+    read_single_job_log(st, k, host_filter, job_id, tail, offset, limit, &filter, 32_768).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_single_job_log(
+    st: &AppState,
+    k: &Key,
+    host_filter: &str,
+    job_id: i64,
+    tail: usize,
+    offset: usize,
+    limit: Option<usize>,
+    filter: &str,
+    max_bytes: usize,
+) -> AppResult<Value> {
     let host_filter_owned = host_filter.to_owned();
     let key = k.clone();
     let row = st
@@ -1361,7 +1746,7 @@ async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) 
 
             let resolved_host: Option<String> = if target.starts_with("cloud:") {
                 if !key.allows("cloud.read") && !key.allows("cloud.write") {
-                    return Err(denied());
+                    return Err(missing_cloud_scope("cloud.read"));
                 }
                 None
             } else if kind.starts_with("postgres.") {
@@ -1391,7 +1776,7 @@ async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) 
                     )));
                 }
                 if !key.host(host_id) {
-                    return Err(denied());
+                    return Err(host_denied(host_id));
                 }
             } else if !host_filter_owned.is_empty() {
                 return Err(denied());
@@ -1485,7 +1870,6 @@ async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) 
         } else if let Some(ref cr) = row.child_report {
             redact_sensitive(&crate::ssh::plain(cr))
         } else {
-            // Strip bare "API · <id>" header if persisted output lines follow it.
             let body = row
                 .report
                 .split_once('\n')
@@ -1512,26 +1896,51 @@ async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) 
     let filtered = if filter.is_empty() {
         raw_log
     } else {
-        filter_lines(&raw_log, &filter)
+        filter_lines(&raw_log, filter)
     };
-    let lines_vec: Vec<&str> = filtered.lines().collect();
-    let skip = lines_vec.len().saturating_sub(tail);
-    let tailed = lines_vec[skip..].join("\n");
-    let total_bytes = tailed.len();
-    let (content, cut) = bound_utf8(&tailed, 32_768);
-    let returned_bytes = content.len();
+    let all_lines: Vec<&str> = filtered.lines().collect();
+    let (page, tail_skipped) = if offset > 0 || limit.is_some() {
+        (paginate_lines(&filtered, "", offset, limit, max_bytes), false)
+    } else {
+        let skip = all_lines.len().saturating_sub(tail);
+        let tailed = all_lines[skip..].join("\n");
+        let total_bytes = tailed.len();
+        let (content, cut) = bound_utf8(&tailed, max_bytes);
+        let returned_lines = if content.is_empty() {
+            0
+        } else {
+            content.lines().count()
+        };
+        (
+            PagedText {
+                text: content,
+                total_lines: all_lines.len(),
+                returned_lines,
+                next_offset: if cut {
+                    Some(skip + returned_lines.max(1))
+                } else {
+                    None
+                },
+                has_more: cut,
+                cut,
+                total_bytes,
+            },
+            skip > 0,
+        )
+    };
+    let returned_bytes = page.text.len();
     let (stdout_out, stdout_cut) = match stdout_val {
         Some(s) => {
-            let f = if filter.is_empty() { s } else { filter_lines(&s, &filter) };
-            let (b, c) = bound_utf8(&f, 32_768);
+            let f = if filter.is_empty() { s } else { filter_lines(&s, filter) };
+            let (b, c) = bound_utf8(&f, max_bytes);
             (Some(b), c)
         }
         None => (None, false),
     };
     let (stderr_out, stderr_cut) = match stderr_val {
         Some(s) => {
-            let f = if filter.is_empty() { s } else { filter_lines(&s, &filter) };
-            let (b, c) = bound_utf8(&f, 32_768);
+            let f = if filter.is_empty() { s } else { filter_lines(&s, filter) };
+            let (b, c) = bound_utf8(&f, max_bytes);
             (Some(b), c)
         }
         None => (None, false),
@@ -1544,13 +1953,20 @@ async fn read_job_logs(st: &AppState, k: &Key, host_filter: &str, args: &Value) 
         "status": row.status,
         "started": row.started,
         "finished": row.finished,
-        "log": content,
+        "log": page.text,
         "stdout": stdout_out,
         "stderr": stderr_out,
         "exit_code": exit_code_val,
         "result_locked": result_locked,
-        "truncated": skip > 0 || cut || stdout_cut || stderr_cut,
-        "total_bytes": total_bytes,
+        "filter": if filter.is_empty() { Value::Null } else { json!(filter) },
+        "offset": offset,
+        "limit": limit,
+        "total_lines": page.total_lines,
+        "returned_lines": page.returned_lines,
+        "next_offset": page.next_offset,
+        "has_more": page.has_more,
+        "truncated": tail_skipped || page.cut || page.has_more || stdout_cut || stderr_cut,
+        "total_bytes": page.total_bytes,
         "returned_bytes": returned_bytes,
         "untrusted": true
     }))

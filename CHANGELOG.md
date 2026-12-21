@@ -1,5 +1,13 @@
 # 变更记录
 
+## 3.0.6
+
+- 导航与云凭据彻底收口：左侧导航与页面标题将「项目与密钥 / Projects & secrets」更名为「项目与部署 / Projects」；新增 schema v25（`ws_cloud_shares` 跨工作空间引用共享表 + `cloud_key_migrations` 可回滚迁移账本），支持经明确授权的跨空间引用共享（不重复存储密钥、严控 workspace 隔离）及旧版 Cloudflare 凭据的幂等/可重复/可回滚迁移（不合并不同 Token）。
+- Cloudflare 凭据与两段式校验精细化：严格区分 OpsLink 内部账户 UUID、Cloudflare 32 位 hex Account ID 与校验返回的 Token ID（拒绝将 Token ID 当作 Account ID 保存）；表单按用户级 / 账户级（`cfat_`）动态切换必填项与校验端点；校验结果拆分展示 ① Token 有效性 与 ② Zones / DNS / R2 实际资源访问权限。
+- API 授权与独立调用（脱锁运行）：Key 权限变更自动同步工具白名单并即时刷新 `/openapi.json` 与 MCP `tools/list`，Key 卡片展示实际生效工具清单与关联云账户，工作空间服务账户支持原地编辑；打通已授权云账户（含写操作）的无网页会话/锁库/重启后独立解密执行（`unattended::cloud_scope`），不降低静态加密强度与授权隔离。
+- 错误处理与协议兼容：上游 403/4xx/5xx 透传或映射真实 HTTP 状态码，统一返回 `http_status` / `error_code` / `execution_status` / `upstream_status` / `upstream_error` / `request_id`；MCP 端点保持 JSON-RPC 2.0 兼容并明确返回 `isError: true` + 同款结构化错误体。
+- 结构化接口增强：`compose_list` 返回结构化 `projects`（名称/状态/配置文件/服务数）；`container_logs` / `service_logs` / `job_logs` 支持 `offset` / `limit` / `filter` / `since` 分页过滤，且 `job_logs` 支持 1–10 条有界批量查询（`job_ids`，总输出 ≤ 32 KiB）并修复 `file_read` / `file_list` 任务日志为空的问题。
+
 ## 3.0.5
 
 - 统一上游云服务商配置入口：彻底移除「项目与密钥 → 密钥库」中的 Cloudflare 入口，内置一次性迁移逻辑在凭据库解锁后将存量 `project_keys` 中的 Cloudflare 令牌平滑迁移至 `personal` 工作空间 `ws_cloud_accounts`。

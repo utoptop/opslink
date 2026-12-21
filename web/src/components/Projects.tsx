@@ -92,7 +92,7 @@ export default function Projects({ hosts, selected, onCompose, quick = false }: 
     ['projects', FolderKanban, t('项目', 'Projects')],
     ['sources', GitBranch, t('Git 来源', 'Git sources')],
     ['history', History, t('发布历史', 'Deployments')],
-    ['secrets', KeyRound, t('密钥库', 'Secrets')],
+    ['secrets', KeyRound, t('部署凭据', 'Deploy credentials')],
   ] as const;
   useEffect(() => {
     if (!callback) return;

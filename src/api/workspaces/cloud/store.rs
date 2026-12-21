@@ -59,16 +59,41 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         interval_secs: r.get(17)?,
         scheduled_at: r.get(18)?,
         summary,
+        shared: false,
+        source_ws: None,
+        shared_allow_write: None,
+        shares: Vec::new(),
     })
 }
+fn load_shares(c: &Connection, owner_ws: &str, account_id: &str) -> AppResult<Vec<CloudShare>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT target_ws, target_group_id, allow_write, granted_by, created_at \
+         FROM ws_cloud_shares WHERE owner_ws=? AND account_id=? ORDER BY target_ws",
+    )?;
+    let rows = stmt
+        .query_map(params![owner_ws, account_id], |r| {
+            Ok(CloudShare {
+                target_ws: r.get(0)?,
+                target_group_id: r.get(1)?,
+                allow_write: r.get(2)?,
+                granted_by: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
 pub(super) fn load(c: &Connection, ws: &str, id: &str) -> AppResult<Account> {
-    c.query_row(
-        &format!("{COLUMNS} WHERE a.ws=? AND a.id=?"),
-        params![ws, id],
-        row,
-    )
-    .optional()?
-    .ok_or_else(denied)
+    let mut acc = c
+        .query_row(
+            &format!("{COLUMNS} WHERE a.ws=? AND a.id=?"),
+            params![ws, id],
+            row,
+        )
+        .optional()?
+        .ok_or_else(denied)?;
+    acc.shares = load_shares(c, &acc.ws, &acc.id)?;
+    Ok(acc)
 }
 pub(super) fn authorized(c: &Connection, actor: &Actor, ws: &str) -> AppResult<Vec<Account>> {
     require(c, actor, ws, "cloud.read", None)?;
@@ -76,9 +101,44 @@ pub(super) fn authorized(c: &Connection, actor: &Actor, ws: &str) -> AppResult<V
     let mut accounts = Vec::new();
     let mut stmt = c.prepare(&format!("{COLUMNS} WHERE a.ws=? ORDER BY a.name,a.id"))?;
     for item in stmt.query_map([ws], row)? {
-        let account = item?;
+        let mut account = item?;
         if access.group(&account.group_id) {
-            accounts.push(account)
+            account.shares = load_shares(c, &account.ws, &account.id)?;
+            accounts.push(account);
+        }
+    }
+    // Include explicitly shared cloud account references (zero credential duplication).
+    let mut shared_stmt = c.prepare(
+        "SELECT s.owner_ws, s.account_id, s.target_group_id, s.allow_write \
+         FROM ws_cloud_shares s WHERE s.target_ws=? ORDER BY s.owner_ws, s.account_id",
+    )?;
+    let share_rows = shared_stmt
+        .query_map([ws], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (owner_ws, aid, target_group, allow_write) in share_rows {
+        if !access.group(&target_group) {
+            continue;
+        }
+        if let Some(mut acc) = c
+            .query_row(
+                &format!("{COLUMNS} WHERE a.ws=? AND a.id=?"),
+                params![owner_ws, aid],
+                row,
+            )
+            .optional()?
+        {
+            acc.shared = true;
+            acc.source_ws = Some(owner_ws);
+            acc.shared_allow_write = Some(allow_write);
+            acc.group_id = target_group;
+            accounts.push(acc);
         }
     }
     Ok(accounts)
@@ -222,6 +282,37 @@ pub(super) fn modify(
                     tx.execute(
                         "UPDATE ws_cloud_accounts SET delegated=?1,service_id=?2,interval_secs=coalesce(?3,0),scheduled_at=unixepoch()+?3 WHERE ws=?4 AND id=?5",
                         params![sealed,change.service_id,change.interval_secs,a.ws,a.id],
+                    )?;
+                }
+                "share" => {
+                    let target_ws = change.target_ws.as_deref().ok_or_else(bad)?;
+                    let target_group = change.target_group_id.as_deref().ok_or_else(bad)?;
+                    let allow_write = change.allow_write.unwrap_or(false);
+                    if target_ws == a.ws {
+                        return Err(bad());
+                    }
+                    // Strictly require cloud.manage in the target workspace & group too.
+                    require(&tx, actor, target_ws, "cloud.manage", Some(target_group))?;
+                    if !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM ws_groups WHERE ws=? AND id=?)",
+                        params![target_ws, target_group],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Err(denied());
+                    }
+                    tx.execute(
+                        "INSERT INTO ws_cloud_shares(owner_ws,account_id,target_ws,target_group_id,allow_write,granted_by) \
+                         VALUES(?1,?2,?3,?4,?5,?6) \
+                         ON CONFLICT(owner_ws,account_id,target_ws) DO UPDATE SET \
+                         target_group_id=excluded.target_group_id, allow_write=excluded.allow_write, granted_by=excluded.granted_by, created_at=unixepoch()",
+                        params![a.ws, a.id, target_ws, target_group, allow_write, actor.name],
+                    )?;
+                }
+                "unshare" => {
+                    let target_ws = change.target_ws.as_deref().ok_or_else(bad)?;
+                    tx.execute(
+                        "DELETE FROM ws_cloud_shares WHERE owner_ws=? AND account_id=? AND target_ws=?",
+                        params![a.ws, a.id, target_ws],
                     )?;
                 }
                 _ => return Err(bad()),

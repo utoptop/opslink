@@ -212,9 +212,26 @@ pub(super) async fn decode_with_context(
 
 pub(super) struct CfTokenVerify {
     pub token_type: &'static str,
+    pub token_id: Option<String>,
     pub status: String,
     pub endpoint: String,
     pub detail: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct CfPermCheck {
+    pub checked: bool,
+    pub readable: bool,
+    pub detail: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct CfDetailedVerify {
+    pub ok: bool,
+    pub sync_ready: bool,
+    pub token: Value,
+    pub permissions: Value,
+    pub summary: String,
 }
 
 pub(super) trait CfVerifyRpc {
@@ -249,40 +266,68 @@ impl CfVerifyRpc for LiveCfVerify {
 }
 
 /// Auto-compatible Cloudflare token verification:
-/// supports both User API Tokens (`/user/tokens/verify`) and
+/// supports explicit User API Tokens (`/user/tokens/verify`) and
 /// Account API Tokens (`/accounts/{account_id}/tokens/verify`, e.g. `cfat_...`).
-pub(super) async fn verify_cloudflare_token(
+/// Strictly preserves Token ID separately from Cloudflare Account ID.
+pub(super) async fn verify_cloudflare_token_typed(
     token: &str,
     account_id: &str,
+    requested_type: &str,
     rpc: &mut impl CfVerifyRpc,
 ) -> AppResult<CfTokenVerify> {
     let has_account_id =
         account_id.len() == 32 && account_id.bytes().all(|b| b.is_ascii_hexdigit());
     let looks_account_token = token.starts_with("cfat_");
+    let mode = match requested_type {
+        "user" => "user",
+        "account" => "account",
+        _ if looks_account_token => "account",
+        _ => "auto",
+    };
+    if mode == "account" && !has_account_id {
+        return Err(AppError::BadRequest(
+            "账户级 Cloudflare Token（cfat_）需要填写 32 位十六进制 Cloudflare Account ID 以调用 /accounts/{account_id}/tokens/verify 校验".into(),
+        ));
+    }
     let mut candidates: Vec<(&'static str, String)> = Vec::new();
-    if looks_account_token && has_account_id {
-        candidates.push(("account", format!("/accounts/{account_id}/tokens/verify")));
-        candidates.push(("user", "/user/tokens/verify".into()));
-    } else {
-        candidates.push(("user", "/user/tokens/verify".into()));
-        if has_account_id {
+    match mode {
+        "user" => {
+            candidates.push(("user", "/user/tokens/verify".into()));
+        }
+        "account" => {
             candidates.push(("account", format!("/accounts/{account_id}/tokens/verify")));
+        }
+        _ => {
+            candidates.push(("user", "/user/tokens/verify".into()));
+            if has_account_id {
+                candidates.push(("account", format!("/accounts/{account_id}/tokens/verify")));
+            }
         }
     }
     let mut last_err = String::new();
     for (kind, path) in &candidates {
         let (http, body) = rpc.get_verify(path, token).await?;
         let token_status = body["result"]["status"].as_str().unwrap_or_default();
+        let token_id = body["result"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
         if (200..300).contains(&http) && body["success"] == true {
+            if has_account_id && token_id.as_deref() == Some(account_id) {
+                return Err(AppError::BadRequest(
+                    "检测到填写的 Account ID 与 verify 返回的 Token ID 相同，请填入 Cloudflare 官方 32 位 Account ID 而非 Token ID".into(),
+                ));
+            }
             if token_status == "active" {
                 return Ok(CfTokenVerify {
                     token_type: kind,
+                    token_id,
                     status: token_status.to_owned(),
                     endpoint: path.clone(),
                     detail: if *kind == "account" {
-                        "账户级 Cloudflare Token 验证通过".into()
+                        "账户级 Cloudflare Token 有效".into()
                     } else {
-                        "用户级 Cloudflare Token 验证通过".into()
+                        "用户级 Cloudflare Token 有效".into()
                     },
                 });
             }
@@ -295,16 +340,180 @@ pub(super) async fn verify_cloudflare_token(
             extract_cloudflare_error(&body, None)
         );
     }
-    if looks_account_token && !has_account_id {
-        return Err(AppError::Upstream(
-            "检测到账户级 Cloudflare Token（cfat_），请填写 32 位 Cloudflare Account ID 以调用 /accounts/{account_id}/tokens/verify 校验".into(),
-        ));
-    }
     Err(AppError::Upstream(if last_err.is_empty() {
         "Cloudflare Token 验证失败，请检查 Token 与 Account ID".into()
     } else {
         last_err.chars().take(240).collect()
     }))
+}
+
+#[cfg(test)]
+pub(super) async fn verify_cloudflare_token(
+    token: &str,
+    account_id: &str,
+    rpc: &mut impl CfVerifyRpc,
+) -> AppResult<CfTokenVerify> {
+    verify_cloudflare_token_typed(token, account_id, "", rpc).await
+}
+
+/// Two-part Cloudflare verification:
+/// (1) Token validity (`token_id` strictly kept separate from `account_id`);
+/// (2) Actual read-only resource permission probes (Zones / DNS / R2) to surface missing scopes upfront.
+pub(super) async fn verify_cloudflare_detailed(
+    token: &str,
+    account_id: &str,
+    requested_type: &str,
+    check_r2: bool,
+    rpc: &mut impl CfVerifyRpc,
+) -> AppResult<CfDetailedVerify> {
+    let tok = verify_cloudflare_token_typed(token, account_id, requested_type, rpc).await?;
+    let has_account_id =
+        account_id.len() == 32 && account_id.bytes().all(|b| b.is_ascii_hexdigit());
+
+    // Probe 1: Zones read
+    let zones_path = if has_account_id {
+        format!("/zones?per_page=1&account.id={account_id}")
+    } else {
+        "/zones?per_page=1".into()
+    };
+    let (z_http, z_body) = rpc.get_verify(&zones_path, token).await?;
+    let mut sample_zone: Option<String> = None;
+    let mut zone_count: Option<u64> = None;
+    let zones_perm = if (200..300).contains(&z_http) && z_body["success"] == true {
+        let rows = z_body["result"].as_array();
+        zone_count = z_body["result_info"]["total_count"]
+            .as_u64()
+            .or_else(|| rows.map(|a| a.len() as u64));
+        sample_zone = rows
+            .and_then(|a| a.first())
+            .and_then(|z| z["id"].as_str())
+            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned);
+        CfPermCheck {
+            checked: true,
+            readable: true,
+            detail: format!("Zone:Read 正常（可见 {} 个域名）", zone_count.unwrap_or(0)),
+        }
+    } else {
+        CfPermCheck {
+            checked: true,
+            readable: false,
+            detail: format!(
+                "HTTP {z_http} · {}",
+                extract_cloudflare_error(&z_body, cloudflare_permission_hint(&zones_path))
+            ),
+        }
+    };
+
+    // Probe 2: DNS records read (if a zone is visible)
+    let dns_perm = if let Some(ref zid) = sample_zone {
+        let dns_path = format!("/zones/{zid}/dns_records?per_page=1");
+        let (d_http, d_body) = rpc.get_verify(&dns_path, token).await?;
+        if (200..300).contains(&d_http) && d_body["success"] == true {
+            CfPermCheck {
+                checked: true,
+                readable: true,
+                detail: "Zone:DNS:Read 正常".into(),
+            }
+        } else {
+            CfPermCheck {
+                checked: true,
+                readable: false,
+                detail: format!(
+                    "HTTP {d_http} · {}",
+                    extract_cloudflare_error(&d_body, cloudflare_permission_hint(&dns_path))
+                ),
+            }
+        }
+    } else {
+        CfPermCheck {
+            checked: false,
+            readable: false,
+            detail: if zones_perm.readable {
+                "当前无可见域名，已跳过 DNS 权限探测".into()
+            } else {
+                "Zones 读取失败，未执行 DNS 权限探测".into()
+            },
+        }
+    };
+
+    // Probe 3: R2 buckets read (when Account ID is set and either check_r2 or account-scoped)
+    let r2_perm = if has_account_id && check_r2 {
+        let r2_path = format!("/accounts/{account_id}/r2/buckets?per_page=1");
+        let (r_http, r_body) = rpc.get_verify(&r2_path, token).await?;
+        if (200..300).contains(&r_http) && r_body["success"] == true {
+            CfPermCheck {
+                checked: true,
+                readable: true,
+                detail: "Workers R2 Storage:Read 正常".into(),
+            }
+        } else {
+            CfPermCheck {
+                checked: true,
+                readable: false,
+                detail: format!(
+                    "HTTP {r_http} · {}",
+                    extract_cloudflare_error(&r_body, cloudflare_permission_hint(&r2_path))
+                ),
+            }
+        }
+    } else {
+        CfPermCheck {
+            checked: false,
+            readable: false,
+            detail: if !check_r2 {
+                "未启用 R2 同步，未探测 R2 权限".into()
+            } else {
+                "未配置 32 位 Cloudflare Account ID，无法探测 R2 权限".into()
+            },
+        }
+    };
+
+    let sync_ready =
+        zones_perm.readable && (!dns_perm.checked || dns_perm.readable) && (!check_r2 || r2_perm.readable);
+    let mut missing = Vec::new();
+    if !zones_perm.readable {
+        missing.push("Zone:Read");
+    }
+    if dns_perm.checked && !dns_perm.readable {
+        missing.push("Zone:DNS:Read");
+    }
+    if check_r2 && !r2_perm.readable {
+        missing.push("Workers R2 Storage:Read");
+    }
+    let summary = if sync_ready {
+        format!("{}；资源访问权限检查通过", tok.detail)
+    } else {
+        format!(
+            "{}，但资源权限不足（{}），同步可能失败",
+            tok.detail,
+            missing.join(" / ")
+        )
+    };
+
+    Ok(CfDetailedVerify {
+        ok: true,
+        sync_ready,
+        token: json!({
+            "valid": true,
+            "token_type": tok.token_type,
+            "token_id": tok.token_id,
+            "status": tok.status,
+            "endpoint": tok.endpoint,
+            "detail": tok.detail,
+        }),
+        permissions: json!({
+            "zones": {
+                "checked": zones_perm.checked,
+                "readable": zones_perm.readable,
+                "zone_count": zone_count,
+                "detail": zones_perm.detail,
+            },
+            "dns": dns_perm,
+            "r2": r2_perm,
+        }),
+        summary,
+    })
 }
 
 pub(super) async fn decode(mut response: reqwest::Response) -> AppResult<Value> {

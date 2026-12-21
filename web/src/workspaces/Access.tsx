@@ -81,6 +81,7 @@ export function Access({ keys }: { keys: boolean }) {
   const expired = (k: Key) => k.expired ?? k.expires * 1000 <= Date.now();
   const inactive = space.keys.filter((k) => k.revoked || expired(k)).slice(0, 100);
   const editing = dialog?.kind === 'token' && dialog.action === 'edit' ? dialog.key : undefined;
+  const editingAccount = dialog?.kind === 'account' && dialog.action === 'edit' ? dialog.account : undefined;
   const active =
     services.find((s) => s.id === (editing?.service_id || service)) ?? (!editing ? services[0] : undefined);
   const names: Record<string, string> = {
@@ -124,7 +125,11 @@ export function Access({ keys }: { keys: boolean }) {
           ...(!action || action === 'update' ? { role: value(f, 'role'), group_ids } : {}),
         });
       case 'account':
-        return post(url + '/services', { id: dialog.account.id, action });
+        return post(url + '/services', {
+          id: dialog.account.id,
+          action,
+          ...(action === 'edit' ? { name, permissions, group_ids } : {}),
+        });
       case 'cleanup':
         return post(url + '/keys', { action: 'cleanup', ids: dialog.keys.map((k) => k.id) });
       case 'token':
@@ -268,13 +273,20 @@ export function Access({ keys }: { keys: boolean }) {
                     {groupNames(s.group_ids)} · {s.permissions.join(' · ')}
                   </p>
                 </div>
-                <button
-                  onClick={() =>
-                    show({ kind: 'account', account: s, action: s.disabled ? 'enable' : 'disable' })
-                  }
-                >
-                  {names[s.disabled ? 'enable' : 'disable']}
-                </button>
+                <div className="ws-row">
+                  {!s.disabled && (
+                    <button onClick={() => show({ kind: 'account', account: s, action: 'edit' })}>
+                      {names.update}
+                    </button>
+                  )}
+                  <button
+                    onClick={() =>
+                      show({ kind: 'account', account: s, action: s.disabled ? 'enable' : 'disable' })
+                    }
+                  >
+                    {names[s.disabled ? 'enable' : 'disable']}
+                  </button>
+                </div>
               </div>
             ))}
           </section>
@@ -323,6 +335,17 @@ export function Access({ keys }: { keys: boolean }) {
                       {k.host_ids.join(', ') || t('动态范围', 'Dynamic scope')}
                     </p>
                     <p>{k.permissions.join(' · ')}</p>
+                    {(k.permissions.includes('cloud.read') || k.permissions.includes('cloud.write')) && (
+                      <small style={{ display: 'block', marginBottom: '0.2rem' }}>
+                        {t('生效云 MCP 工具', 'Effective cloud MCP tools')}:{' '}
+                        <code>
+                          {[
+                            ...(k.permissions.includes('cloud.read') ? ['cloud_accounts_list'] : []),
+                            'cloud_api_call',
+                          ].join(' · ')}
+                        </code>
+                      </small>
+                    )}
                     <small>
                       {t('到期', 'Expires')} {date(k.expires)} · {t('上次调用', 'Last used')}{' '}
                       {date(k.last_used)}
@@ -404,10 +427,10 @@ export function Access({ keys }: { keys: boolean }) {
               <Groups selected={member?.group_ids} />
             </>
           )}
-          {(editing || ['role', 'service', 'key'].includes(dialog.kind)) && (
+          {(editing || editingAccount || ['role', 'service', 'key'].includes(dialog.kind)) && (
             <label>
               {t('名称', 'Name')}
-              <input required name="name" defaultValue={editing?.name} maxLength={48} />
+              <input required name="name" defaultValue={editing?.name || editingAccount?.name} maxLength={48} />
             </label>
           )}
           {dialog.kind === 'role' && (
@@ -417,13 +440,13 @@ export function Access({ keys }: { keys: boolean }) {
               )}
             />
           )}
-          {dialog.kind === 'service' && (
+          {(dialog.kind === 'service' || editingAccount) && (
             <>
               <Permissions
                 options={delegatable.filter((p) => space.permissions.includes(p))}
-                checked={['monitor.read']}
+                checked={editingAccount?.permissions ?? ['monitor.read']}
               />
-              <Groups required />
+              <Groups required selected={editingAccount?.group_ids} />
             </>
           )}
           {editing && (

@@ -122,19 +122,34 @@ fn read(
     if let Some(id) = args.get("account_id") {
         accounts.retain(|a| id == &a.id);
         if accounts.is_empty() {
-            let exists = id.as_str().is_some_and(|raw| {
-                c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws=? AND id=?)",
+            let raw = id.as_str().unwrap_or("");
+            let in_ws = !raw.is_empty()
+                && c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws=?1 AND id=?2 \
+                     UNION ALL SELECT 1 FROM ws_cloud_shares WHERE target_ws=?1 AND account_id=?2)",
                     params![ws, raw],
                     |r| r.get::<_, bool>(0),
                 )
-                .unwrap_or(false)
-            });
-            return Err(if exists {
-                denied()
-            } else {
-                AppError::NotFound("Unknown cloud account_id".into())
-            });
+                .unwrap_or(false);
+            if in_ws {
+                return Err(denied());
+            }
+            let in_other_ws = !raw.is_empty()
+                && c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws!=?1 AND id=?2)",
+                    params![ws, raw],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            if in_other_ws {
+                return Err(AppError::Structured {
+                    status: axum::http::StatusCode::FORBIDDEN,
+                    code: "WORKSPACE_SCOPE".into(),
+                    message: "Cloud account belongs to another workspace and is not shared with this workspace".into(),
+                    details: json!({"workspace_id": ws, "account_id": raw}),
+                });
+            }
+            return Err(AppError::NotFound("Unknown cloud account_id".into()));
         }
     }
     if let Some(provider) = args.get("provider") {
@@ -177,9 +192,10 @@ fn read(
         "cloud_accounts_list" => accounts
             .iter()
             .map(|a| {
+                let effective_write = can_write && a.shared_allow_write.unwrap_or(true);
                 let levels: Vec<&str> = if a.live().is_err() {
                     vec![]
-                } else if can_write {
+                } else if effective_write {
                     vec!["read", "write"]
                 } else {
                     vec!["read"]
@@ -192,6 +208,9 @@ fn read(
                     "region": if a.provider == "cloudflare" { "" } else { &a.region },
                     "provider_account_id": if a.provider == "cloudflare" { &a.account_id } else { "" },
                     "enabled": a.enabled,
+                    "unattended": a.delegated,
+                    "shared": a.shared,
+                    "source_ws": a.source_ws,
                     "allowed_levels": levels,
                     "status": a.status,
                     "last_error": a.last_error,
@@ -238,9 +257,11 @@ fn sync_status(a: &Account) -> Value {
 }
 
 pub(in crate::api) struct CloudCallPlan {
+    pub workspace_id: String,
     pub account_id: String,
     pub provider: String,
     pub stamp: String,
+    pub delegated: bool,
     pub is_write: bool,
     pub is_high_risk: bool,
     pub audit_details: Value,
@@ -829,11 +850,29 @@ pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppRe
         }
         _ => return Err(denied()),
     };
-    let audit_details = build_audit_details(account, args, is_write, is_high_risk);
+    if is_write && account.shared_allow_write == Some(false) {
+        return Err(AppError::Structured {
+            status: axum::http::StatusCode::FORBIDDEN,
+            code: "CLIENT_SCOPE".into(),
+            message: "Shared cloud account is read-only in this workspace".into(),
+            details: json!({
+                "account_id": account.id,
+                "source_ws": account.source_ws,
+                "missing_scope": "cloud.write",
+            }),
+        });
+    }
+    let mut audit_details = build_audit_details(account, args, is_write, is_high_risk);
+    audit_details["workspace_id"] = json!(account.ws);
+    if let Some(ref src) = account.source_ws {
+        audit_details["source_workspace_id"] = json!(src);
+    }
     Ok(CloudCallPlan {
+        workspace_id: account.ws.clone(),
         account_id: account.id.clone(),
         provider: account.provider.clone(),
         stamp,
+        delegated: account.delegated,
         is_write,
         is_high_risk,
         audit_details,
@@ -846,32 +885,64 @@ fn load_authorized_account(
     principal: &str,
     service: bool,
     account_id: &str,
-) -> AppResult<(Actor, Account, String, Option<String>)> {
+) -> AppResult<(Actor, String, Account, String, Option<String>)> {
     let (actor, ws) = resolve_actor(c, principal, service)?;
     let rights = access(c, &actor, &ws)?;
     if !rights.permits("cloud.read") && !rights.permits("cloud.write") {
         return Err(denied());
     }
-    let exists: bool = c.query_row(
+    let owned: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws=? AND id=?)",
         params![ws, account_id],
         |r| r.get(0),
     )?;
-    if !exists {
+    let account = if owned {
+        let account = store::load(c, &ws, account_id)?;
+        if !rights.group(&account.group_id) {
+            return Err(denied());
+        }
+        account
+    } else if let Some((owner_ws, target_group_id, allow_write)) = c
+        .query_row(
+            "SELECT owner_ws, target_group_id, allow_write FROM ws_cloud_shares WHERE target_ws=? AND account_id=?",
+            params![ws, account_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
+        )
+        .optional()?
+    {
+        if !rights.group(&target_group_id) {
+            return Err(denied());
+        }
+        let mut account = store::load(c, &owner_ws, account_id)?;
+        account.shared = true;
+        account.source_ws = Some(owner_ws);
+        account.shared_allow_write = Some(allow_write);
+        account.shares.clear();
+        account
+    } else {
+        let in_other_ws: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws!=? AND id=?)",
+            params![ws, account_id],
+            |r| r.get(0),
+        )?;
+        if in_other_ws {
+            return Err(AppError::Structured {
+                status: axum::http::StatusCode::FORBIDDEN,
+                code: "WORKSPACE_SCOPE".into(),
+                message: "Cloud account belongs to another workspace and is not shared with this workspace".into(),
+                details: json!({"workspace_id": ws, "account_id": account_id}),
+            });
+        }
         return Err(AppError::NotFound(format!(
             "Unknown cloud account_id: {account_id}"
         )));
-    }
-    let account = store::load(c, &ws, account_id)?;
-    if !rights.group(&account.group_id) {
-        return Err(denied());
-    }
+    };
     if account.live().is_err() {
         return Err(AppError::Structured {
             status: axum::http::StatusCode::FORBIDDEN,
             code: "CLOUD_DISABLED".into(),
             message: "Cloud account is disabled or expired".into(),
-            details: Value::Null,
+            details: json!({"account_id": account.id}),
         });
     }
     let (encrypted, delegated): (String, Option<String>) = c.query_row(
@@ -879,7 +950,7 @@ fn load_authorized_account(
         params![account.ws, account.id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok((actor, account, encrypted, delegated))
+    Ok((actor, ws, account, encrypted, delegated))
 }
 
 fn account_stamp(account: &Account, encrypted: &str) -> String {
@@ -894,9 +965,166 @@ pub(in crate::api) fn prepare_cloud_call(
 ) -> AppResult<CloudCallPlan> {
     let account_id = opt_str(args, "account_id")
         .ok_or_else(|| AppError::BadRequest("Missing required field: account_id".into()))?;
-    let (_, account, encrypted, _) = load_authorized_account(c, principal, service, account_id)?;
+    let (_, caller_ws, account, encrypted, delegated) =
+        load_authorized_account(c, principal, service, account_id)?;
     let stamp = account_stamp(&account, &encrypted);
-    plan_call(&account, args, stamp)
+    let mut plan = plan_call(&account, args, stamp)?;
+    plan.workspace_id = caller_ws.clone();
+    plan.delegated = delegated.is_some();
+    plan.audit_details["workspace_id"] = json!(caller_ws);
+    Ok(plan)
+}
+
+fn extract_upstream_error(provider: &str, body: &Value) -> Value {
+    if provider == "cloudflare"
+        && let Some(errors) = body.get("errors").and_then(Value::as_array)
+        && !errors.is_empty()
+    {
+        let summary = errors
+            .iter()
+            .take(3)
+            .map(|e| {
+                let code = e["code"].as_i64().unwrap_or(0);
+                let msg = e["message"].as_str().unwrap_or("Cloudflare error");
+                format!("[{code}] {}", redact_sensitive(msg))
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return json!(summary);
+    }
+    if provider == "tencent"
+        && let Some(err) = body.get("Response").and_then(|r| r.get("Error"))
+    {
+        let code = err["Code"].as_str().unwrap_or("TencentError");
+        let msg = err["Message"].as_str().unwrap_or("Tencent Cloud error");
+        return json!(format!("[{code}] {}", redact_sensitive(msg)));
+    }
+    if provider == "aliyun"
+        && (body.get("Code").is_some() || body.get("Message").is_some())
+    {
+        let code = body["Code"].as_str().unwrap_or("AliyunError");
+        let msg = body["Message"].as_str().unwrap_or("Aliyun error");
+        return json!(format!("[{code}] {}", redact_sensitive(msg)));
+    }
+    if provider == "netcup" {
+        if let Some(msg) = body
+            .get("longmessage")
+            .or_else(|| body.get("shortmessage"))
+            .or_else(|| body.get("message"))
+            .and_then(Value::as_str)
+        {
+            return json!(redact_sensitive(msg));
+        }
+    }
+    if let Some(s) = body.as_str() {
+        let clean = redact_sensitive(s);
+        let end = if clean.len() <= 512 {
+            clean.len()
+        } else {
+            clean.floor_char_boundary(512)
+        };
+        return json!(&clean[..end]);
+    }
+    if let Some(msg) = body
+        .get("message")
+        .or_else(|| body.get("error"))
+        .and_then(Value::as_str)
+    {
+        return json!(redact_sensitive(msg));
+    }
+    let raw = redact_sensitive(&body.to_string());
+    let end = if raw.len() <= 512 {
+        raw.len()
+    } else {
+        raw.floor_char_boundary(512)
+    };
+    json!(&raw[..end])
+}
+
+pub(super) fn map_cloud_http_result(
+    plan: &CloudCallPlan,
+    req_id: Option<&str>,
+    bounded: transport::BoundedResponse,
+) -> AppResult<Value> {
+    if bounded.http_status < 400 {
+        let mut out = json!({
+            "ok": true,
+            "outcome": "success",
+            "execution_status": "success",
+            "workspace_id": plan.workspace_id,
+            "account_id": plan.account_id,
+            "provider": plan.provider,
+            "operation": if plan.is_write { "write" } else { "read" },
+            "high_risk": plan.is_high_risk,
+            "http_status": bounded.http_status,
+            "body": bounded.body,
+            "truncated": bounded.truncated,
+            "original_bytes": bounded.original_bytes,
+            "untrusted": true,
+        });
+        if let Some(rid) = req_id.filter(|s| !s.is_empty()) {
+            out["request_id"] = json!(rid);
+        }
+        if let Some(returned) = bounded.returned_bytes {
+            out["returned_bytes"] = json!(returned);
+        }
+        if let Some(notice) = bounded.truncation_notice {
+            out["truncation_notice"] = json!(notice);
+        }
+        return Ok(out);
+    }
+
+    use axum::http::StatusCode;
+    let (status, error_code) = match bounded.http_status {
+        400 => (StatusCode::BAD_REQUEST, "UPSTREAM_BAD_REQUEST"),
+        401 => (StatusCode::BAD_GATEWAY, "UPSTREAM_UNAUTHORIZED"),
+        403 => (StatusCode::FORBIDDEN, "UPSTREAM_FORBIDDEN"),
+        404 => (StatusCode::NOT_FOUND, "UPSTREAM_NOT_FOUND"),
+        409 => (StatusCode::CONFLICT, "UPSTREAM_CONFLICT"),
+        422 => (StatusCode::UNPROCESSABLE_ENTITY, "UPSTREAM_UNPROCESSABLE"),
+        429 => (StatusCode::TOO_MANY_REQUESTS, "UPSTREAM_RATE_LIMITED"),
+        s if (400..500).contains(&s) => (
+            StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY),
+            "UPSTREAM_CLIENT_ERROR",
+        ),
+        _ => (StatusCode::BAD_GATEWAY, "UPSTREAM_SERVER_ERROR"),
+    };
+    let upstream_error = extract_upstream_error(&plan.provider, &bounded.body);
+    let summary = upstream_error
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Upstream {} API returned HTTP {}: {s}", plan.provider, bounded.http_status))
+        .unwrap_or_else(|| format!("Upstream {} API returned HTTP {}", plan.provider, bounded.http_status));
+    let mut details = json!({
+        "http_status": status.as_u16(),
+        "error_code": error_code,
+        "execution_status": "failed",
+        "upstream_status": bounded.http_status,
+        "upstream_error": upstream_error,
+        "workspace_id": plan.workspace_id,
+        "account_id": plan.account_id,
+        "provider": plan.provider,
+        "operation": if plan.is_write { "write" } else { "read" },
+        "body": bounded.body,
+        "truncated": bounded.truncated,
+        "original_bytes": bounded.original_bytes,
+        "untrusted": true,
+    });
+    if let Some(rid) = req_id.filter(|s| !s.is_empty()) {
+        details["request_id"] = json!(rid);
+    }
+    if let Some(returned) = bounded.returned_bytes {
+        details["returned_bytes"] = json!(returned);
+    }
+    if let Some(notice) = bounded.truncation_notice {
+        details["truncation_notice"] = json!(notice);
+    }
+    Err(AppError::Structured {
+        status,
+        code: error_code.into(),
+        message: summary,
+        details,
+    })
 }
 
 pub(in crate::api) async fn execute_cloud_call(
@@ -909,23 +1137,33 @@ pub(in crate::api) async fn execute_cloud_call(
     let account_id = opt_str(args, "account_id")
         .ok_or_else(|| AppError::BadRequest("Missing required field: account_id".into()))?
         .to_owned();
+    let req_id = opt_str(args, "request_id").map(str::to_owned);
     let principal_owned = principal.to_owned();
     let args_clone = args.clone();
     let expected = expected_stamp.map(str::to_owned);
-    let (actor, account, encrypted, delegated, plan) = st
+    let (actor, caller_ws, account, encrypted, delegated, plan) = st
         .db
         .with_conn(move |c| {
-            let (actor, account, encrypted, delegated) =
+            let (actor, caller_ws, account, encrypted, delegated) =
                 load_authorized_account(c, &principal_owned, service, &account_id)?;
             let stamp = account_stamp(&account, &encrypted);
             if expected.as_deref().is_some_and(|exp| exp != stamp) {
                 return Err(conflict());
             }
-            let plan = plan_call(&account, &args_clone, stamp)?;
-            Ok((actor, account, encrypted, delegated, plan))
+            let mut plan = plan_call(&account, &args_clone, stamp)?;
+            plan.workspace_id = caller_ws.clone();
+            plan.delegated = delegated.is_some();
+            plan.audit_details["workspace_id"] = json!(caller_ws);
+            Ok((actor, caller_ws, account, encrypted, delegated, plan))
         })
         .await?;
 
+    // Only attempt Web vault decryption when `st.vault` holds the Web master epoch (not a scoped `svc-*` vault).
+    let web_vault_unlocked = st
+        .vault
+        .epoch()
+        .await
+        .is_some_and(|e| !e.is_empty() && !e.starts_with("svc-"));
     let plain = if service {
         if let Some(cipher) = delegated {
             account
@@ -934,16 +1172,14 @@ pub(in crate::api) async fn execute_cloud_call(
                 .decrypt(account.aad().as_bytes(), &cipher)
                 .await
                 .map_err(|_| AppError::VaultLocked)?
-        } else if st.vault.is_unlocked().await {
+        } else if web_vault_unlocked {
             st.vault.decrypt(account.aad().as_bytes(), &encrypted).await?
         } else {
             return Err(AppError::VaultLocked);
         }
-    } else if st.vault.is_unlocked().await {
+    } else if web_vault_unlocked {
         st.vault.decrypt(account.aad().as_bytes(), &encrypted).await?
-    } else if !plan.is_write
-        && let Some(cipher) = delegated
-    {
+    } else if let Some(cipher) = delegated {
         account
             .service(st)
             .await?
@@ -961,36 +1197,20 @@ pub(in crate::api) async fn execute_cloud_call(
     let response = execute_generic(&cred, &plan.spec).await;
     drop(cred);
 
+    let mapped = match response {
+        Ok(bounded) => map_cloud_http_result(&plan, req_id.as_deref(), bounded),
+        Err(e) => Err(e),
+    };
+
     if service {
-        let ws = account.ws.clone();
+        let ws = caller_ws;
         let aid = account.id.clone();
-        let outcome = if response.is_ok() { "success" } else { "failed" };
+        let outcome = if mapped.is_ok() { "success" } else { "failed" };
         let _ = st
             .db
             .with_conn(move |c| audit(c, &actor, &ws, "cloud_api_call", &aid, outcome))
             .await;
     }
 
-    let bounded = response?;
-    let ok = bounded.http_status < 400;
-    let mut out = json!({
-        "ok": ok,
-        "outcome": if ok { "success" } else { "failed" },
-        "account_id": plan.account_id,
-        "provider": plan.provider,
-        "operation": if plan.is_write { "write" } else { "read" },
-        "high_risk": plan.is_high_risk,
-        "http_status": bounded.http_status,
-        "body": bounded.body,
-        "truncated": bounded.truncated,
-        "original_bytes": bounded.original_bytes,
-        "untrusted": true,
-    });
-    if let Some(returned) = bounded.returned_bytes {
-        out["returned_bytes"] = json!(returned);
-    }
-    if let Some(notice) = bounded.truncation_notice {
-        out["truncation_notice"] = json!(notice);
-    }
-    Ok(out)
+    mapped
 }

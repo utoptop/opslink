@@ -29,6 +29,7 @@ type Credential = ClientPolicy & {
   hint: string;
   host_ids: string[];
   scopes: string[];
+  effective_tools?: string[];
   direct: boolean;
   expires: number;
   revoked: number | null;
@@ -42,6 +43,9 @@ type CloudAccountSummary = {
   region?: string;
   provider_account_id?: string;
   enabled: boolean;
+  unattended?: boolean;
+  shared?: boolean;
+  source_ws?: string | null;
   status: string;
   last_error?: string | null;
   resource_count: number;
@@ -570,7 +574,10 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                           <small>ID:{acc.provider_account_id.slice(0, 8)}…</small>
                         )}
                         <small>
-                          {acc.enabled ? acc.status : t('已停用', 'disabled')} · {acc.resource_count}
+                          {acc.enabled ? acc.status : t('已停用', 'disabled')}
+                          {acc.unattended ? ' · ' + t('独立运行', 'unattended') : ''}
+                          {acc.shared && acc.source_ws ? ` · ${t('来自', 'from')} ${acc.source_ws}` : ''} ·{' '}
+                          {acc.resource_count}
                         </small>
                       </span>
                     ))}
@@ -809,13 +816,28 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                           ? ' (' +
                             board.cloud_accounts
                               .filter((a) => a.enabled)
-                              .map((a) => `${a.name}[${a.provider}]`)
+                              .map(
+                                (a) =>
+                                  `${a.name}[${a.provider}${a.unattended ? '/独立' : ''}${a.shared && a.source_ws ? `/共享:${a.source_ws}` : ''}]`,
+                              )
                               .join(', ') +
                             ')'
                           : ''}
                       </small>
                     )}
-                    {!!k.tools?.length && <p>{k.tools.join(' · ')}</p>}
+                    {!!k.effective_tools?.length && (
+                      <details style={{ margin: '0.2rem 0' }}>
+                        <summary style={{ cursor: 'pointer', fontSize: '0.84rem' }}>
+                          {t('实际生效工具清单', 'Effective tools')} · {k.effective_tools.length}
+                          {k.tools?.length
+                            ? ` (${t('已启用白名单', 'allowlist active')})`
+                            : ` (${t('跟随权限范围自动同步', 'auto-synced with scopes')})`}
+                        </summary>
+                        <p style={{ marginTop: '0.25rem', fontSize: '0.8rem', lineHeight: 1.5 }}>
+                          {k.effective_tools.join(' · ')}
+                        </p>
+                      </details>
+                    )}
                     {Object.entries(k.actions || {}).map(([tool, ops]) => (
                       <small key={tool}>
                         {tool} · {ops.join(' / ')}
@@ -874,9 +896,14 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                         </button>
                       )}
                       {active && (
-                        <button disabled={busy} onClick={() => void start(k)}>
-                          {t('轮换与权限', 'Rotate & edit')}
-                        </button>
+                        <>
+                          <button disabled={busy} onClick={() => void start(k, 'policy')}>
+                            {t('编辑权限', 'Edit policy')}
+                          </button>
+                          <button disabled={busy} onClick={() => void start(k, 'rotate')}>
+                            {t('轮换密钥', 'Rotate')}
+                          </button>
+                        </>
                       )}
                       {canTurbo && (
                         <button

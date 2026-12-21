@@ -34,6 +34,7 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/{id}/cloud", get(list).post(create))
         .route("/{id}/cloud/test", post(test_credentials))
+        .route("/{id}/cloud/migrate", post(manage_migration))
         .route("/{id}/cloud/{account}", get(detail).post(update))
         .layer(DefaultBodyLimit::max(12 * 1024))
 }
@@ -143,6 +144,8 @@ struct Create {
     region: String,
     #[serde(default)]
     account_id: String,
+    #[serde(default)]
+    token_type: String,
     credential: Credential,
     expires: Option<i64>,
     #[serde(default)]
@@ -194,9 +197,20 @@ impl Create {
         };
         let valid = match self.provider.as_str() {
             "cloudflare" => {
+                if !matches!(self.token_type.as_str(), "" | "user" | "account") {
+                    return Err(bad());
+                }
+                let requires_aid = self.token_type == "account"
+                    || self.credential.token.starts_with("cfat_")
+                    || self.extra.iter().any(|s| s == "r2");
+                if requires_aid && aid.is_empty() {
+                    return Err(AppError::BadRequest(
+                        "账户级 Cloudflare Token（cfat_）或启用 R2 时必须填写 32 位 Cloudflare Account ID".into(),
+                    ));
+                }
                 r.is_empty()
                     && self.extra.iter().all(|s| s == "r2")
-                    && ((aid.is_empty() && self.extra.is_empty())
+                    && ((aid.is_empty() && !requires_aid)
                         || (aid.len() == 32 && aid.bytes().all(|b| b.is_ascii_hexdigit())))
             }
             "netcup" => {
@@ -229,6 +243,15 @@ impl Create {
 }
 
 #[derive(Deserialize, Serialize, Clone)]
+struct CloudShare {
+    target_ws: String,
+    target_group_id: String,
+    allow_write: bool,
+    granted_by: String,
+    created_at: i64,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
 struct Account {
     ws: String,
     id: String,
@@ -253,6 +276,14 @@ struct Account {
     scheduled_at: Option<i64>,
     count: i64,
     summary: Value,
+    #[serde(default)]
+    shared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_ws: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_allow_write: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shares: Vec<CloudShare>,
 }
 impl Account {
     fn aad(&self) -> String {
@@ -310,20 +341,21 @@ async fn list(
         .await
 }
 
-/// One-time smooth migration: move legacy `project_keys(kind='cloudflare')` rows into
-/// the `personal` workspace `ws_cloud_accounts` table once the vault is unlocked.
+/// Idempotent, repeatable, reversible migration: move legacy `project_keys(kind='cloudflare')`
+/// rows into `personal` workspace `ws_cloud_accounts` without merging distinct tokens,
+/// recording full rollback metadata in `cloud_key_migrations`.
 pub(in crate::api) async fn migrate_legacy_cloudflare_keys(
     st: &AppState,
     actor_name: &str,
 ) -> AppResult<usize> {
-    let legacy: Vec<(String, String, String)> = st
+    let legacy: Vec<(String, String, String, Option<i64>)> = st
         .db
         .with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT id, label, ciphertext FROM project_keys WHERE kind='cloudflare' ORDER BY updated ASC, id ASC",
+                "SELECT id, label, ciphertext, verified FROM project_keys WHERE kind='cloudflare' ORDER BY updated ASC, id ASC",
             )?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })
@@ -357,7 +389,7 @@ pub(in crate::api) async fn migrate_legacy_cloudflare_keys(
         .await?;
 
     let mut migrated = 0usize;
-    for (old_id, label, ciphertext) in legacy {
+    for (old_id, label, ciphertext, verified) in legacy {
         let aad_old = format!("project-key:cloudflare:{old_id}");
         let Ok(token) = st.vault.decrypt(aad_old.as_bytes(), &ciphertext).await else {
             continue;
@@ -425,10 +457,16 @@ pub(in crate::api) async fn migrate_legacy_cloudflare_keys(
             scheduled_at: None,
             count: 0,
             summary: json!({"migrated_from_project_key": old_id}),
+            shared: false,
+            source_ws: None,
+            shared_allow_write: None,
+            shares: Vec::new(),
         };
         let raw = Zeroizing::new(serde_json::to_string(&cred)?);
         let encrypted = st.vault.encrypt(account.aad().as_bytes(), &raw).await?;
         let actor_str = actor_name.to_owned();
+        let orig_label = label.clone();
+        let orig_cipher = ciphertext.clone();
         let moved = st
             .db
             .with_conn(move |c| {
@@ -458,6 +496,14 @@ pub(in crate::api) async fn migrate_legacy_cloudflare_keys(
                     ],
                 )?;
                 tx.execute(
+                    "INSERT INTO cloud_key_migrations(legacy_id,kind,label,legacy_ciphertext,legacy_verified,target_ws,target_account_id,migrated_at,rolled_back_at) \
+                     VALUES(?1,'cloudflare',?2,?3,?4,'personal',?5,unixepoch(),NULL) \
+                     ON CONFLICT(legacy_id) DO UPDATE SET \
+                     label=excluded.label, legacy_ciphertext=excluded.legacy_ciphertext, legacy_verified=excluded.legacy_verified, \
+                     target_ws=excluded.target_ws, target_account_id=excluded.target_account_id, migrated_at=unixepoch(), rolled_back_at=NULL",
+                    params![old_id, orig_label, orig_cipher, verified, account.id],
+                )?;
+                tx.execute(
                     "DELETE FROM project_keys WHERE id=? AND kind='cloudflare'",
                     [&old_id],
                 )?;
@@ -485,6 +531,101 @@ pub(in crate::api) async fn migrate_legacy_cloudflare_keys(
     Ok(migrated)
 }
 
+/// Reversible rollback for legacy Cloudflare credentials migrated via `migrate_legacy_cloudflare_keys`.
+/// Restores original `project_keys` rows verbatim and removes migrated `ws_cloud_accounts` entries.
+pub(in crate::api) async fn rollback_legacy_cloudflare_migration(
+    st: &AppState,
+    actor_name: &str,
+    legacy_id: Option<&str>,
+) -> AppResult<usize> {
+    let target_legacy = legacy_id.map(str::to_owned);
+    let actor_str = actor_name.to_owned();
+    st.db
+        .with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let mut stmt = tx.prepare(
+                "SELECT legacy_id, kind, label, legacy_ciphertext, legacy_verified, target_ws, target_account_id \
+                 FROM cloud_key_migrations WHERE rolled_back_at IS NULL AND (?1 IS NULL OR legacy_id=?1) ORDER BY migrated_at DESC",
+            )?;
+            let rows: Vec<(String, String, String, String, Option<i64>, String, String)> = stmt
+                .query_map([&target_legacy], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let mut rolled_back = 0usize;
+            for (lid, kind, label, cipher, verified, tws, tid) in rows {
+                tx.execute(
+                    "INSERT OR IGNORE INTO project_keys(id,kind,label,ciphertext,verified) VALUES(?1,?2,?3,?4,?5)",
+                    params![lid, kind, label, cipher, verified],
+                )?;
+                tx.execute(
+                    "DELETE FROM ws_cloud_accounts WHERE ws=?1 AND id=?2",
+                    params![tws, tid],
+                )?;
+                tx.execute(
+                    "UPDATE cloud_key_migrations SET rolled_back_at=unixepoch() WHERE legacy_id=?1",
+                    [&lid],
+                )?;
+                let actor = Actor {
+                    name: actor_str.clone(),
+                    session: None,
+                    proof: None,
+                };
+                audit(&tx, &actor, &tws, "cloud.migrate_rollback", &tid, "success")?;
+                rolled_back += 1;
+            }
+            tx.commit()?;
+            Ok(rolled_back)
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationReq {
+    action: String,
+    legacy_id: Option<String>,
+}
+
+async fn manage_migration(
+    State(st): State<AppState>,
+    actor: Actor,
+    Path(ws): Path<String>,
+    body: Result<Json<MigrationReq>, JsonRejection>,
+) -> AppResult<Json<Value>> {
+    let Json(req) = body.map_err(|_| bad())?;
+    if ws != "personal" || actor.session.is_none() {
+        return Err(denied());
+    }
+    let who = actor.clone();
+    st.db
+        .with_conn(move |c| require(c, &who, "personal", "cloud.manage", None))
+        .await?;
+    unlocked(&st, &actor).await?;
+    match req.action.as_str() {
+        "migrate" => {
+            let count = migrate_legacy_cloudflare_keys(&st, &actor.name).await?;
+            Ok(Json(json!({"action":"migrate","migrated":count})))
+        }
+        "rollback" => {
+            let count =
+                rollback_legacy_cloudflare_migration(&st, &actor.name, req.legacy_id.as_deref())
+                    .await?;
+            Ok(Json(json!({"action":"rollback","rolled_back":count})))
+        }
+        _ => Err(bad()),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TestCreds {
@@ -493,6 +634,10 @@ struct TestCreds {
     account_id: String,
     #[serde(default)]
     region: String,
+    #[serde(default)]
+    token_type: String,
+    #[serde(default)]
+    extra: Vec<String>,
     credential: Credential,
     expires: Option<i64>,
 }
@@ -527,15 +672,22 @@ async fn test_credentials(
     }
     let client = transport::client()?;
     let mut verifier = transport::LiveCfVerify { client };
-    let res = transport::verify_cloudflare_token(&req.credential.token, &req.account_id, &mut verifier)
-        .await?;
+    let check_r2 = req.extra.iter().any(|s| s == "r2");
+    let res = transport::verify_cloudflare_detailed(
+        &req.credential.token,
+        &req.account_id,
+        &req.token_type,
+        check_r2,
+        &mut verifier,
+    )
+    .await?;
     Ok(Json(json!({
-        "ok": true,
+        "ok": res.ok,
+        "sync_ready": res.sync_ready,
         "provider": "cloudflare",
-        "token_type": res.token_type,
-        "status": res.status,
-        "endpoint": res.endpoint,
-        "detail": res.detail,
+        "token": res.token,
+        "permissions": res.permissions,
+        "summary": res.summary,
     })))
 }
 #[derive(Deserialize)]
@@ -585,6 +737,10 @@ async fn create(
         scheduled_at: None,
         count: 0,
         summary: json!({}),
+        shared: false,
+        source_ws: None,
+        shared_allow_write: None,
+        shares: Vec::new(),
     };
     let (who, target) = (actor.clone(), account.clone());
     st.db
@@ -609,6 +765,9 @@ struct Change {
     service_id: Option<String>,
     interval_secs: Option<i64>,
     expires: Option<i64>,
+    target_ws: Option<String>,
+    target_group_id: Option<String>,
+    allow_write: Option<bool>,
 }
 async fn update(
     State(st): State<AppState>,
@@ -619,7 +778,17 @@ async fn update(
     let Json(mut change) = body.map_err(|_| bad())?;
     if !matches!(
         change.action.as_str(),
-        "sync" | "test" | "grant" | "revoke" | "disable" | "enable" | "remove" | "rename" | "rotate"
+        "sync"
+            | "test"
+            | "grant"
+            | "revoke"
+            | "disable"
+            | "enable"
+            | "remove"
+            | "rename"
+            | "rotate"
+            | "share"
+            | "unshare"
     ) || change.name.is_some() != (change.action == "rename")
         || change.credential.is_some() != (change.action == "rotate")
         || (change.account_id.is_some() && change.action != "rotate")
@@ -628,6 +797,14 @@ async fn update(
         || change
             .interval_secs
             .is_some_and(|i| change.action != "grant" || !(300..=86400).contains(&i))
+        || (change.action == "share"
+            && (change.target_ws.as_deref().unwrap_or("").is_empty()
+                || change.target_group_id.as_deref().unwrap_or("").is_empty()))
+        || (change.action == "unshare" && change.target_ws.as_deref().unwrap_or("").is_empty())
+        || (!matches!(change.action.as_str(), "share" | "unshare")
+            && (change.target_ws.is_some()
+                || change.target_group_id.is_some()
+                || change.allow_write.is_some()))
     {
         return Err(bad());
     }
@@ -705,19 +882,22 @@ async fn update(
                 if account.provider == "cloudflare" {
                     let client = transport::client()?;
                     let mut verifier = transport::LiveCfVerify { client };
-                    let res = transport::verify_cloudflare_token(
+                    let check_r2 = account.extra.iter().any(|s| s == "r2");
+                    let res = transport::verify_cloudflare_detailed(
                         &credential.token,
                         &account.account_id,
+                        "",
+                        check_r2,
                         &mut verifier,
                     )
                     .await?;
                     return Ok(Json(json!({
-                        "ok": true,
+                        "ok": res.ok,
+                        "sync_ready": res.sync_ready,
                         "provider": "cloudflare",
-                        "token_type": res.token_type,
-                        "status": res.status,
-                        "endpoint": res.endpoint,
-                        "detail": res.detail,
+                        "token": res.token,
+                        "permissions": res.permissions,
+                        "summary": res.summary,
                     })));
                 }
                 return sync(st, actor, account, credential).await.map(Json);

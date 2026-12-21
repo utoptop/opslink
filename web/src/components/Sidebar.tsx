@@ -71,7 +71,7 @@ export function Sidebar(p: Navigation) {
     [
       zh ? '运维' : 'Operations',
       [
-        ['projects', Boxes, zh ? '项目与密钥' : 'Projects & secrets'],
+        ['projects', Boxes, zh ? '项目与部署' : 'Projects'],
         ['compose', Layers3, 'Compose'],
         ['workspaces', Building2, zh ? '工作空间' : 'Workspaces'],
         ['ops', Workflow, zh ? '运维中心' : 'Operations'],

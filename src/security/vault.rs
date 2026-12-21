@@ -80,11 +80,15 @@ impl VaultManager {
     }
 
     pub(crate) fn service(key: Zeroizing<[u8; 32]>) -> Self {
+        Self::service_with_epoch(key, String::new())
+    }
+
+    pub(crate) fn service_with_epoch(key: Zeroizing<[u8; 32]>, epoch: String) -> Self {
         Self {
             grant: None,
             idle_timeout: Duration::MAX,
             inner: RwLock::new(Some(UnlockedState {
-                epoch: String::new(),
+                epoch,
                 key,
                 unlocked_at: Instant::now(),
                 last_activity: Instant::now(),

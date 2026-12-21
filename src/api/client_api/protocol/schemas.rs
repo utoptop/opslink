@@ -114,7 +114,7 @@ pub(in crate::api::client_api) fn openapi_filtered(
         "info":{"title":"OpsLink","version":env!("CARGO_PKG_VERSION"),
             "description":info_desc},
         "servers":[{"url":origin.trim_end_matches('/')}],
-        "components":{"responses":{"Rejected":{"description":"Authentication, policy, validation, concurrency or upstream error","content":{"application/json":{"schema":{"type":"object","required":["code","error"],"properties":{"code":{"type":"string"},"error":{"type":"string"},"details":{}}}}}}},"securitySchemes":{"OpsLinkKey":{"type":"http","scheme":"bearer"}}},
+        "components":{"responses":{"Rejected":{"description":"Authentication, policy, validation, concurrency or upstream error","content":{"application/json":{"schema":{"type":"object","required":["http_status","code","error_code","execution_status","error"],"properties":{"http_status":{"type":"integer"},"code":{"type":"string"},"error_code":{"type":"string"},"execution_status":{"type":"string"},"error":{"type":"string"},"upstream_status":{"type":["integer","null"]},"upstream_error":{},"request_id":{"type":["string","null"]},"details":{}}}}}}},"securitySchemes":{"OpsLinkKey":{"type":"http","scheme":"bearer"}}},
         "security":[{"OpsLinkKey":[]}],"paths":paths
     })
 }
@@ -153,7 +153,7 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
         "cloud_accounts_list" => {
             let mut v = object("workspace_id", "workspace_id accounts");
             let mut row = object(
-                "account_id provider name note region provider_account_id enabled:b status last_error:s? last_sync:i? resource_count:i",
+                "account_id provider name note region provider_account_id enabled:b unattended:b shared:b source_ws:s? status last_error:s? last_sync:i? resource_count:i",
                 "account_id provider name enabled allowed_levels",
             );
             row["properties"]["allowed_levels"] = array(json!({"type":"string","enum":["read","write"]}));
@@ -268,11 +268,31 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
             &format!("{OUTPUT} host_id tool request_id state result_locked:b"),
             "host_id tool request_id state result_locked stdout stderr truncated",
         ),
-        "job_logs" => object(
-            "job_id:i kind host_id:s? target status started:i finished:i? log stdout:s? stderr:s? exit_code:i? result_locked:b? truncated:b total_bytes:i returned_bytes:i untrusted:b",
-            "job_id kind status log truncated total_bytes returned_bytes",
+        "job_logs" => {
+            let single = object(
+                "job_id:i kind host_id:s? target status started:i finished:i? log stdout:s? stderr:s? exit_code:i? result_locked:b? filter:s? offset:i limit:i? total_lines:i returned_lines:i next_offset:i? has_more:b truncated:b total_bytes:i returned_bytes:i untrusted:b",
+                "truncated total_bytes returned_bytes",
+            );
+            let mut v = single.clone();
+            v["properties"]["count"] = json!({"type":"integer"});
+            v["properties"]["items"] = array(single);
+            v
+        }
+        "compose_list" => {
+            let mut v = object(
+                &format!("{OUTPUT} project_count:i"),
+                "exit_code stdout stderr truncated projects",
+            );
+            let mut proj = object("name status state service_count:i?", "name status state");
+            proj["properties"]["config_files"] = array(json!({"type":"string"}));
+            v["properties"]["projects"] = array(proj);
+            v
+        }
+        "container_logs" | "service_logs" => object(
+            &format!("{OUTPUT} filter:s? offset:i limit:i? total_lines:i returned_lines:i next_offset:i? has_more:b"),
+            "exit_code stdout stderr truncated",
         ),
-        "server_diagnose" | "compose_list" | "container_logs" | "service_logs" => object(
+        "server_diagnose" => object(
             &format!("{OUTPUT} docker_status filter:s?"),
             "exit_code stdout stderr truncated",
         ),

@@ -122,8 +122,17 @@ impl AppError {
 
 #[derive(Serialize)]
 struct ErrorBody<'a> {
+    http_status: u16,
     code: &'a str,
+    error_code: &'a str,
+    execution_status: &'static str,
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_error: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Value>,
 }
@@ -133,6 +142,22 @@ impl IntoResponse for AppError {
         let status = self.status_code();
         let code = self.code().to_string();
         let details = self.details();
+        let upstream_status = details
+            .as_ref()
+            .and_then(|d| d.get("upstream_status"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok());
+        let upstream_error = details
+            .as_ref()
+            .and_then(|d| d.get("upstream_error"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let request_id = details
+            .as_ref()
+            .and_then(|d| d.get("request_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let message = match &self {
             Self::Internal(inner) => {
                 tracing::error!(error = %inner, "internal server error");
@@ -144,8 +169,14 @@ impl IntoResponse for AppError {
         (
             status,
             Json(ErrorBody {
+                http_status: status.as_u16(),
                 code: &code,
+                error_code: &code,
+                execution_status: "failed",
                 error: message,
+                upstream_status,
+                upstream_error,
+                request_id,
                 details,
             }),
         )

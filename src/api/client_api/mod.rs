@@ -613,13 +613,27 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
   let rows=c.prepare("SELECT id,name,k.hint,json(scopes),direct,created,expires,last_used,revoked,(SELECT json_group_array(host_id) FROM client_targets WHERE key_id=k.id),CASE WHEN turbo_until>unixepoch() AND revoked IS NULL AND turbo_epoch=?2 THEN turbo_until END,
       coalesce(a.host_tags,'[]'),coalesce(a.tools,'[]'),coalesce(a.actions,'{}'),coalesce(a.priority,1),coalesce(a.disabled,0),coalesce(a.version,0),p.valid_until,p.hint
       FROM client_keys k LEFT JOIN client_access a ON a.key_id=k.id LEFT JOIN client_previous p ON p.key_id=k.id AND p.valid_until>unixepoch() WHERE owner=?1 AND k.digest<>'deleted:'||k.id ORDER BY revoked IS NULL AND expires>unixepoch() DESC,created DESC LIMIT 100")?
-    .query_map(params![owner,grant],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"hint":r.get::<_,String>(2)?,
+    .query_map(params![owner,grant],|r|{
+      let scopes_raw: String = r.get(3)?;
+      let tools_raw: String = r.get(12)?;
+      let scopes_vec: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
+      let tools_vec: Vec<String> = serde_json::from_str(&tools_raw).unwrap_or_default();
+      let preview = Key {
+          scopes: scopes_vec.clone(),
+          access: Access {
+              tools: tools_vec.clone(),
+              ..Access::default()
+          },
+          ..Key::default()
+      };
+      let eff = catalog::effective_tools(&preview);
+      Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"hint":r.get::<_,String>(2)?,
       "host_tags":serde_json::from_str::<Value>(&r.get::<_,String>(11)?).unwrap_or_default(),
-      "tools":serde_json::from_str::<Value>(&r.get::<_,String>(12)?).unwrap_or_default(),
+      "tools":tools_vec,"effective_tools":eff,
       "actions":serde_json::from_str::<Value>(&r.get::<_,String>(13)?).unwrap_or_default(),
       "priority":r.get::<_,u8>(14)?,"disabled":r.get::<_,bool>(15)?,"version":r.get::<_,i64>(16)?,
       "previous_until":r.get::<_,Option<i64>>(17)?,"previous_hint":r.get::<_,Option<String>>(18)?,
-      "turbo_until":r.get::<_,Option<i64>>(10)?,"scopes":serde_json::from_str::<Value>(&r.get::<_,String>(3)?).unwrap_or_default(),"direct":r.get::<_,bool>(4)?,"created":r.get::<_,i64>(5)?,"expires":r.get::<_,i64>(6)?,"last_used":r.get::<_,Option<i64>>(7)?,"revoked":r.get::<_,Option<i64>>(8)?,"host_ids":serde_json::from_str::<Value>(&r.get::<_,String>(9)?).unwrap_or_default()})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+      "turbo_until":r.get::<_,Option<i64>>(10)?,"scopes":scopes_vec,"direct":r.get::<_,bool>(4)?,"created":r.get::<_,i64>(5)?,"expires":r.get::<_,i64>(6)?,"last_used":r.get::<_,Option<i64>>(7)?,"revoked":r.get::<_,Option<i64>>(8)?,"host_ids":serde_json::from_str::<Value>(&r.get::<_,String>(9)?).unwrap_or_default()}))})?.collect::<rusqlite::Result<Vec<_>>>()?;
   let items=c.prepare("SELECT r.id,k.name,r.host_id,r.tool,r.status,r.created,r.request_id,r.payload,r.key_id,r.mode,r.phase,r.svc,r.wait_ms,coalesce(a.priority,1) FROM client_requests r JOIN client_keys k ON k.id=r.key_id LEFT JOIN client_admissions a ON a.task_id=r.id WHERE k.owner=? ORDER BY r.status='pending' DESC,r.created DESC LIMIT 80")?
    .query_map([&owner],|r|Ok(json!({"id":r.get::<_,String>(0)?,"key_name":r.get::<_,String>(1)?,"host_id":r.get::<_,String>(2)?,"tool":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"created":r.get::<_,i64>(5)?,"request_id":r.get::<_,String>(6)?,"payload":r.get::<_,String>(7)?,"key_id":r.get::<_,String>(8)?,"mode":r.get::<_,String>(9)?,"phase":r.get::<_,Option<String>>(10)?,"svc":r.get::<_,bool>(11)?,"queue_ms":r.get::<_,Option<i64>>(12)?,"priority":r.get::<_,u8>(13)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
   let cloud_accounts = crate::api::workspaces::client_cloud_accounts(c, &owner, false, true, &json!({}))

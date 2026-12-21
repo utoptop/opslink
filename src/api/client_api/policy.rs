@@ -17,8 +17,13 @@ pub(super) fn state(r: &Value) -> Value {
 }
 pub(super) async fn for_record(st: &AppState, r: &Value) -> AppResult<AppState> {
     if r["svc"] == true {
-        let scoped =
-            unattended::scope(st, catalog::arg(r, "key_id"), catalog::arg(r, "host_id")).await?;
+        let host = catalog::arg(r, "host_id");
+        let kid = catalog::arg(r, "key_id");
+        let scoped = if let Some(account_id) = host.strip_prefix("cloud:") {
+            unattended::cloud_scope(st, kid, account_id).await?
+        } else {
+            unattended::scope(st, kid, host).await?
+        };
         if !scoped
             .vault
             .epoch()
@@ -128,7 +133,7 @@ async fn change(
     let hint = token.as_ref().map(|t| t[..11].to_string());
     let digest = token.as_deref().map(hash_session_token);
     let kid = id.clone();
-    let (invalidate,previous_until,version)=st.db.with_conn(move|c|{
+    let (invalidate,previous_until,version,effective_tools)=st.db.with_conn(move|c|{
         let tx=c.unchecked_transaction()?;
         let k=load(&tx,&kid,true).map_err(|_|denied())?;
         if k.owner!=owner || !tx.query_row("SELECT EXISTS(SELECT 1 FROM identities i JOIN sessions s ON s.token_hash=i.token WHERE i.token=? AND i.username=? AND i.grant_epoch=? AND unixepoch(s.expires_at)>unixepoch())",params![sid,owner,epoch],|r|r.get::<_,bool>(0))?{return Err(denied())}
@@ -141,24 +146,58 @@ async fn change(
         let mut a=k.access.clone();
         if let Some(value)=r.host_tags{a.host_tags=value;}
         let tools_provided = r.tools.is_some();
+        let actions_provided = r.actions.is_some();
         if let Some(value)=r.tools{a.tools=value;}
-        if !tools_provided && !a.tools.is_empty() {
-            let added_read = scopes.iter().any(|s| s == "cloud.read")
-                && !k.scopes.iter().any(|s| s == "cloud.read");
-            let added_write = scopes.iter().any(|s| s == "cloud.write")
-                && !k.scopes.iter().any(|s| s == "cloud.write");
-            if added_read {
-                a.tools.push("cloud_accounts_list".into());
-                a.tools.push("cloud_api_call".into());
+        if !tools_provided && !a.tools.is_empty() && scopes != k.scopes {
+            for s in &scopes {
+                if !k.scopes.iter().any(|old| old == s) {
+                    for tool_name in catalog::tools_for_scope(s) {
+                        if !a.tools.iter().any(|existing| existing == tool_name) {
+                            a.tools.push(tool_name.to_owned());
+                        }
+                    }
+                }
             }
-            if added_write {
-                a.tools.push("cloud_api_call".into());
-            }
+            let preview_scopes = Key {
+                scopes: scopes.clone(),
+                ..Key::default()
+            };
+            a.tools.retain(|name| catalog::allowed(&preview_scopes, name));
         }
         if let Some(value)=r.actions{a.actions=value;}
+        if !actions_provided && !a.actions.is_empty() && (scopes != k.scopes || tools_provided) {
+            let preview_key = Key {
+                scopes: scopes.clone(),
+                access: Access {
+                    tools: a.tools.clone(),
+                    ..Access::default()
+                },
+                ..Key::default()
+            };
+            a.actions.retain(|tool_name, _| catalog::allowed(&preview_key, tool_name));
+        }
         if let Some(value)=r.priority{a.priority=value;}
         if let Some(value)=r.disabled{a.disabled=value;}
-        if adjusts || r.disabled==Some(false) || rotate {a.validate(&hosts,&scopes,direct)?;}
+        let mut direct = direct;
+        if adjusts || r.disabled==Some(false) || rotate {
+            if direct {
+                let check_key = Key {
+                    scopes: scopes.clone(),
+                    access: a.clone(),
+                    ..Key::default()
+                };
+                if !check_key.writable() && r.direct.is_none() {
+                    direct = false;
+                }
+            }
+            a.validate(&hosts,&scopes,direct)?;
+        }
+        let effective_preview = Key {
+            scopes: scopes.clone(),
+            access: a.clone(),
+            ..Key::default()
+        };
+        let effective_tools: Vec<&'static str> = catalog::effective_tools(&effective_preview);
         let invalidate=(rotate && grace==0) || r.days.is_some() || scopes!=k.scopes || hosts!=k.hosts
             || direct!=k.direct || a.disabled!=k.access.disabled || a.host_tags!=k.access.host_tags
             || a.tools!=k.access.tools || a.actions!=k.access.actions || a.priority!=k.access.priority;
@@ -196,13 +235,13 @@ async fn change(
         if r.end_overlap{audit(&tx,&kid,&owner,"key.end_overlap",None,"ok")?;}
         let previous_until=tx.query_row("SELECT valid_until FROM client_previous WHERE key_id=? AND valid_until>unixepoch()",[&kid],|r|r.get::<_,i64>(0)).optional()?;
         tx.commit()?;
-        Ok((invalidate,previous_until,a.version))
+        Ok((invalidate,previous_until,a.version,effective_tools))
     }).await?;
     if invalidate {
         st.unattended.revoke(&id).await;
     }
     actions::notify();
-    let mut response = json!({"id":id,"ok":true,"version":version,"previous_until":previous_until});
+    let mut response = json!({"id":id,"ok":true,"version":version,"previous_until":previous_until,"effective_tools":effective_tools});
     if let Some(t) = token {
         response["token"] = json!(t)
     }

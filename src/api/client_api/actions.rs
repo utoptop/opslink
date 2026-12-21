@@ -10,6 +10,7 @@ static WORKERS: Semaphore = Semaphore::const_new(4);
 
 struct Request {
     id: String,
+    rid: String,
     kid: String,
     generation: i64,
     serial: i64,
@@ -27,7 +28,7 @@ fn digest(op: &str, args: &Value) -> String {
     hash_session_token(&json!([op, args]).to_string())
 }
 fn find(c: &Connection, id: &str) -> AppResult<Request> {
-    c.query_row("SELECT id,key_id,host_id,tool,stamp,digest,payload,mode,generation,svc,coalesce(a.serial,0),coalesce(a.priority,1) FROM client_requests r LEFT JOIN client_admissions a ON a.task_id=r.id WHERE id=? AND status='pending' AND created>unixepoch()-600",[id],|r|Ok(Request{id:r.get(0)?,kid:r.get(1)?,host:r.get(2)?,tool:r.get(3)?,stamp:r.get(4)?,digest:r.get(5)?,payload:r.get(6)?,mode:r.get(7)?,generation:r.get(8)?,svc:r.get(9)?,serial:r.get(10)?,priority:r.get(11)?,turbo_until:None})).optional()?.ok_or_else(stale)
+    c.query_row("SELECT id,request_id,key_id,host_id,tool,stamp,digest,payload,mode,generation,svc,coalesce(a.serial,0),coalesce(a.priority,1) FROM client_requests r LEFT JOIN client_admissions a ON a.task_id=r.id WHERE id=? AND status='pending' AND created>unixepoch()-600",[id],|r|Ok(Request{id:r.get(0)?,rid:r.get(1)?,kid:r.get(2)?,host:r.get(3)?,tool:r.get(4)?,stamp:r.get(5)?,digest:r.get(6)?,payload:r.get(7)?,mode:r.get(8)?,generation:r.get(9)?,svc:r.get(10)?,serial:r.get(11)?,priority:r.get(12)?,turbo_until:None})).optional()?.ok_or_else(stale)
 }
 pub(super) async fn status(st: &AppState, k: &Key, request_id: &str) -> AppResult<Value> {
     report(st, &k.id, request_id, Some(k)).await
@@ -80,9 +81,15 @@ pub(super) async fn decrypt_request_result(
         .await
         .ok()?;
     if svc {
-        crate::security::unattended::verify(&scope, key, host, &auth_epoch)
-            .await
-            .ok()?;
+        if let Some(account_id) = host.strip_prefix("cloud:") {
+            crate::security::unattended::verify_cloud(&scope, key, account_id, &auth_epoch)
+                .await
+                .ok()?;
+        } else {
+            crate::security::unattended::verify(&scope, key, host, &auth_epoch)
+                .await
+                .ok()?;
+        }
     } else if st.vault.epoch().await.as_ref() != Some(&auth_epoch) {
         return None;
     }
@@ -114,7 +121,37 @@ pub(super) fn format_client_job_output(report: &Value) -> (String, String, Optio
         combined.push_str(&stderr);
     }
     if combined.is_empty() {
-        if let Some(msg) = report["message"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(content) = report.get("content").and_then(Value::as_str) {
+            let size = report["size"].as_u64().unwrap_or(content.len() as u64);
+            let offset = report["offset"].as_u64().unwrap_or(0);
+            let bytes_read = report["bytes_read"].as_u64().unwrap_or(content.len() as u64);
+            let eof = report["eof"].as_bool().unwrap_or(false);
+            let body = clean_text(content);
+            combined = if body.is_empty() {
+                format!("file_read: size={size} offset={offset} bytes_read={bytes_read} eof={eof} (empty)")
+            } else {
+                format!("file_read: size={size} offset={offset} bytes_read={bytes_read} eof={eof}\n{body}")
+            };
+        } else if let Some(entries) = report.get("entries").and_then(Value::as_array) {
+            let cwd = report["cwd"].as_str().unwrap_or("");
+            let mut lines = Vec::with_capacity(entries.len() + 1);
+            lines.push(format!(
+                "file_list: {} ({} entries)",
+                clean_text(cwd),
+                entries.len()
+            ));
+            for entry in entries.iter().take(200) {
+                let kind = entry["kind"].as_str().unwrap_or("entry");
+                let perms = entry["permissions_rwx"].as_str().unwrap_or("---------");
+                let size = entry["size"].as_u64().unwrap_or(0);
+                let name = entry["name"]
+                    .as_str()
+                    .or_else(|| entry["path"].as_str())
+                    .unwrap_or("");
+                lines.push(format!("{kind:<5} {perms} {size:>10} {}", clean_text(name)));
+            }
+            combined = lines.join("\n");
+        } else if let Some(msg) = report["message"].as_str().filter(|s| !s.is_empty()) {
             combined = clean_text(msg);
         } else if let Some(body) = report.get("body").filter(|v| !v.is_null()) {
             let mut copy = body.clone();
@@ -129,11 +166,8 @@ pub(super) fn format_client_job_output(report: &Value) -> (String, String, Optio
     (stdout, stderr, exit_code, combined)
 }
 
-fn format_persisted_job_report(req_id: &str, tool: &str, report: &Value) -> String {
+pub(super) fn format_persisted_job_report(req_id: &str, _tool: &str, report: &Value) -> String {
     let header = format!("API · {req_id}");
-    if matches!(tool, "file_read" | "file_list") {
-        return header;
-    }
     let (_, _, _, combined) = format_client_job_output(report);
     if combined.trim().is_empty() {
         return header;
@@ -205,10 +239,16 @@ pub(super) async fn report(
                 .await
         {
             if svc {
-                if crate::security::unattended::verify(&scope, key, &h, &auth_epoch)
-                    .await
-                    .is_err()
-                {
+                let verified = if let Some(account_id) = h.strip_prefix("cloud:") {
+                    crate::security::unattended::verify_cloud(&scope, key, account_id, &auth_epoch)
+                        .await
+                        .is_ok()
+                } else {
+                    crate::security::unattended::verify(&scope, key, &h, &auth_epoch)
+                        .await
+                        .is_ok()
+                };
+                if !verified {
                     return Ok(out);
                 }
             } else if st.vault.epoch().await.as_ref() != Some(&auth_epoch) {
@@ -319,7 +359,18 @@ pub(super) async fn submit_cloud(
     args: Value,
     plan: &crate::api::workspaces::CloudCallPlan,
 ) -> AppResult<Value> {
-    st.vault.ensure_unlocked().await?;
+    let web_unlocked = st
+        .vault
+        .epoch()
+        .await
+        .is_some_and(|e| !e.is_empty() && !e.starts_with("svc-"));
+    let scoped = if web_unlocked {
+        st.clone()
+    } else if plan.delegated {
+        crate::security::unattended::cloud_scope(st, &k.id, &plan.account_id).await?
+    } else {
+        return Err(AppError::VaultLocked);
+    };
     let host = format!("cloud:{}", plan.account_id);
     let req = arg(&args, "request_id").to_string();
     let high_risk = plan.is_high_risk;
@@ -329,7 +380,7 @@ pub(super) async fn submit_cloud(
         if high_risk { "high_risk" } else { "normal" }
     );
     let id = Uuid::new_v4().to_string();
-    let payload = st
+    let payload = scoped
         .vault
         .encrypt_background(format!("client:{id}").as_bytes(), &args.to_string())
         .await?;
@@ -337,8 +388,8 @@ pub(super) async fn submit_cloud(
     let initial_turbo = k.turbo_until;
     let kid = k.id.clone();
     let r = req.clone();
-    let state = st.clone();
-    let epoch = st.vault.epoch().await.ok_or(AppError::VaultLocked)?;
+    let state = scoped.clone();
+    let epoch = scoped.vault.epoch().await.ok_or(AppError::VaultLocked)?;
     let initial_epoch = epoch.clone();
     let generation = k.generation;
     let serial = k.serial;
@@ -438,7 +489,53 @@ pub(super) async fn submit_cloud(
     .await
     .map_err(|_| stale())??;
     if executed_immediately {
-        wait(st, k, &req).await
+        let out = wait(st, k, &req).await?;
+        if out["status"] == "failed" {
+            let res = &out["result"];
+            let mapped_status = res["http_status"]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|s| *s >= 400)
+                .and_then(|s| StatusCode::from_u16(s).ok())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let error_code = res["error_code"]
+                .as_str()
+                .or_else(|| res["error"].as_str())
+                .unwrap_or("UPSTREAM_ERROR")
+                .to_owned();
+            let message = res["message"]
+                .as_str()
+                .unwrap_or("Cloud operation failed")
+                .to_owned();
+            let mut details = json!({
+                "http_status": mapped_status.as_u16(),
+                "error_code": error_code,
+                "execution_status": "failed",
+                "request_id": req,
+                "id": out["id"],
+                "workspace_id": plan.workspace_id,
+                "account_id": plan.account_id,
+                "provider": plan.provider,
+            });
+            for field in [
+                "upstream_status",
+                "upstream_error",
+                "body",
+                "truncated",
+                "original_bytes",
+            ] {
+                if let Some(v) = res.get(field).filter(|v| !v.is_null()) {
+                    details[field] = v.clone();
+                }
+            }
+            return Err(AppError::Structured {
+                status: mapped_status,
+                code: error_code,
+                message,
+                details,
+            });
+        }
+        Ok(out)
     } else {
         status(st, k, &req).await
     }
@@ -465,6 +562,8 @@ pub(super) async fn decide(
         let original = st.db.with_conn(move |c| find(c, &request_id)).await?;
         let st = if catalog::uses_ssh(&original.tool) {
             crate::security::unattended::scope(&st, &original.kid, &original.host).await?
+        } else if original.svc && let Some(aid) = original.host.strip_prefix("cloud:") {
+            crate::security::unattended::cloud_scope(&st, &original.kid, aid).await?
         } else {
             st
         };
@@ -641,10 +740,40 @@ fn worker(st: AppState, req: Request, epoch: String) {
                 "unknown",
                 json!({"message":"Connection closed or operation timed out. Verify manually before retrying."}),
             ),
-            Ok(Err(e)) => (
-                "failed",
-                json!({"error":e.code(),"message":"Check permissions, vault, terminal and host fingerprint."}),
-            ),
+            Ok(Err(e)) => {
+                let http_status = e.status_code().as_u16();
+                let mut rep = json!({
+                    "error": e.code(),
+                    "error_code": e.code(),
+                    "http_status": http_status,
+                    "execution_status": "failed",
+                    "outcome": "failed",
+                    "request_id": req.rid,
+                    "message": match &e {
+                        AppError::Structured { message, .. }
+                        | AppError::BadRequest(message)
+                        | AppError::NotFound(message)
+                        | AppError::Conflict(message)
+                        | AppError::Upstream(message) => redact_sensitive(message),
+                        AppError::VaultLocked => "Vault locked. Enable unattended delegation or unlock the vault.".into(),
+                        _ => "Check permissions, vault, terminal and host fingerprint.".into(),
+                    },
+                });
+                if let Some(details) = e.details() {
+                    for field in [
+                        "upstream_status",
+                        "upstream_error",
+                        "body",
+                        "truncated",
+                        "original_bytes",
+                    ] {
+                        if let Some(v) = details.get(field).filter(|v| !v.is_null()) {
+                            rep[field] = v.clone();
+                        }
+                    }
+                }
+                ("failed", rep)
+            }
         };
         let aad = format!("client-result:{}", req.id);
         let plaintext = zeroize::Zeroizing::new(report.to_string());
@@ -734,7 +863,9 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
         {
             return Err(denied());
         }
-        if st.vault.epoch().await.as_deref() != Some(epoch) {
+        if r.svc {
+            crate::security::unattended::verify_cloud(st, &r.kid, &plan.account_id, epoch).await?;
+        } else if st.vault.epoch().await.as_deref() != Some(epoch) {
             return Err(AppError::VaultLocked);
         }
         let result = crate::api::workspaces::execute_cloud_call(
@@ -746,6 +877,7 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
         )
         .await;
         let mut details = plan.audit_details;
+        details["request_id"] = json!(r.rid);
         let audit_status = match &result {
             Ok(v) => {
                 details["http_status"] = v["http_status"].clone();
@@ -753,8 +885,24 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
                 if v["ok"] == true { "executed" } else { "upstream_error" }
             }
             Err(e) => {
+                details["http_status"] = json!(e.status_code().as_u16());
                 details["error_code"] = json!(e.code());
-                "error"
+                if let Some(d) = e.details() {
+                    if let Some(us) = d.get("upstream_status") {
+                        details["upstream_status"] = us.clone();
+                    }
+                    if let Some(ue) = d.get("upstream_error") {
+                        details["upstream_error"] = ue.clone();
+                    }
+                }
+                if e.details()
+                    .and_then(|d| d.get("upstream_status").and_then(Value::as_u64))
+                    .is_some()
+                {
+                    "upstream_error"
+                } else {
+                    "error"
+                }
             }
         };
         let (kid, owner, host_copy) = (k.id.clone(), k.owner.clone(), r.host.clone());

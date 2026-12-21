@@ -665,7 +665,7 @@ export function App() {
     ops: zh ? '运维中心' : 'Operations',
     users: zh ? '账号与安全' : 'Identity',
     compose: 'Docker Compose',
-    projects: zh ? '项目与密钥' : 'Projects & secrets',
+    projects: zh ? '项目与部署' : 'Projects',
     hosts: zh ? '主机库' : 'Hosts',
     terminal: t('nav.terminal'),
     sftp: 'SFTP',

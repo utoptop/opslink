@@ -13,7 +13,7 @@ COPY --from=runtime --exclude=**/*.py --exclude=**/*.pyc / /
 WORKDIR /home/nonroot
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ARG VCS_REF=unversioned
-LABEL org.opencontainers.image.title="OpsLink Agent" org.opencontainers.image.version="3.0.5" org.opencontainers.image.source="https://github.com/utoptop/opslink" org.opencontainers.image.revision="${VCS_REF}"
+LABEL org.opencontainers.image.title="OpsLink Agent" org.opencontainers.image.version="3.0.6" org.opencontainers.image.source="https://github.com/utoptop/opslink" org.opencontainers.image.revision="${VCS_REF}"
 COPY --from=build /agent/target/release/opslink-agent /opslink-agent
 COPY --from=build --chown=65532:65532 /state /var/lib/opslink-agent
 USER 65532:65532

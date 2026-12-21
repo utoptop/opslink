@@ -65,7 +65,7 @@ WORKDIR /home/nonroot
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ARG VCS_REF=unversioned
 ARG SOURCE_URL
-ARG VERSION=3.0.5
+ARG VERSION=3.0.6
 LABEL org.opencontainers.image.title="OpsLink" org.opencontainers.image.version="${VERSION}" org.opencontainers.image.source="${SOURCE_URL}" org.opencontainers.image.revision="${VCS_REF}"
 ENV MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 TOKIO_WORKER_THREADS=3
 

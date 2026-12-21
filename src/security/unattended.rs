@@ -46,7 +46,23 @@ fn denied() -> AppError {
 fn stale() -> AppError {
     AppError::Conflict("SSH authorization changed. Refresh and verify the host.".into())
 }
+#[cfg(test)]
+static TEST_KEY_FILE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_key_file(path: Option<PathBuf>) {
+    *TEST_KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
 pub(crate) fn configured() -> bool {
+    #[cfg(test)]
+    if TEST_KEY_FILE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return true;
+    }
     config::file_loaded() && config::value("OPSLINK_UNATTENDED_ENABLED").as_deref() == Ok("true")
 }
 
@@ -90,6 +106,17 @@ pub(crate) async fn root(st: &AppState) -> AppResult<Secret> {
     if !configured() {
         return Err(locked());
     }
+    #[cfg(test)]
+    let test_file = TEST_KEY_FILE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    #[cfg(test)]
+    let file = match test_file {
+        Some(p) => p,
+        None => PathBuf::from(config::value("OPSLINK_UNATTENDED_KEY_FILE").map_err(|_| locked())?),
+    };
+    #[cfg(not(test))]
     let file = PathBuf::from(config::value("OPSLINK_UNATTENDED_KEY_FILE").map_err(|_| locked())?);
     let data = st.config.data_dir.clone();
     tokio::task::spawn_blocking(move || read_secret(&file, &data))
@@ -419,6 +446,76 @@ pub(crate) async fn verify(st: &AppState, kid: &str, h: &str, epoch: &str) -> Ap
         }
     }
     Ok(())
+}
+
+/// Isolated vault scope for unattended cloud write request/result envelopes.
+/// Requires both an active API key with cloud scope and an explicitly delegated live cloud account
+/// owned by or shared into `personal`. Cannot open Web vault or SSH host credentials.
+pub(crate) async fn cloud_scope(
+    st: &AppState,
+    kid: &str,
+    account_id: &str,
+) -> AppResult<AppState> {
+    let epoch = format!("svc-cloud:{account_id}");
+    verify_cloud_db(st, kid, account_id).await?;
+    let secret = derive(&root(st).await?, &format!("cloud-request:{kid}:{account_id}"))?;
+    let mut scoped = st.clone();
+    scoped.vault = Arc::new(VaultManager::service_with_epoch(secret, epoch));
+    Ok(scoped)
+}
+
+pub(crate) async fn verify_cloud(
+    st: &AppState,
+    kid: &str,
+    account_id: &str,
+    epoch: &str,
+) -> AppResult<()> {
+    let expected = format!("svc-cloud:{account_id}");
+    if epoch != expected {
+        return Err(locked());
+    }
+    if st.vault.epoch().await.as_deref() != Some(epoch) {
+        return Err(locked());
+    }
+    verify_cloud_db(st, kid, account_id).await?;
+    let _ = root(st).await?;
+    Ok(())
+}
+
+async fn verify_cloud_db(st: &AppState, kid: &str, account_id: &str) -> AppResult<()> {
+    let key_id = kid.to_owned();
+    let aid = account_id.to_owned();
+    let ok: bool = st
+        .db
+        .with_conn(move |c| {
+            let key_ok: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM client_keys k JOIN users u ON u.username=k.owner \
+                 WHERE k.id=?1 AND u.role='admin' AND u.disabled=0 AND k.revoked IS NULL AND k.expires>unixepoch() \
+                 AND NOT EXISTS(SELECT 1 FROM client_access a WHERE a.key_id=k.id AND a.disabled=1) \
+                 AND EXISTS(SELECT 1 FROM json_each(k.scopes) WHERE value IN ('cloud.read','cloud.write')))",
+                [&key_id],
+                |r| r.get(0),
+            )?;
+            if !key_ok {
+                return Ok(false);
+            }
+            let acct_ok: bool = c.query_row(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM ws_cloud_accounts a \
+                    WHERE a.id=?1 AND a.enabled=1 AND (a.expires IS NULL OR a.expires>unixepoch()) \
+                    AND a.delegated IS NOT NULL AND ( \
+                        a.ws='personal' OR EXISTS( \
+                            SELECT 1 FROM ws_cloud_shares s WHERE s.owner_ws=a.ws AND s.account_id=a.id AND s.target_ws='personal' \
+                        ) \
+                    ) \
+                )",
+                [&aid],
+                |r| r.get(0),
+            )?;
+            Ok(acct_ok)
+        })
+        .await?;
+    if ok { Ok(()) } else { Err(locked()) }
 }
 
 pub(crate) async fn collection_session(

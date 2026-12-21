@@ -208,11 +208,38 @@ fn request<'a>(
                 return Err(invalid(id, "Invalid tool name"));
             };
             if !catalog.iter().any(|tool| tool["name"] == name) {
-                let (status,code,message) = if super::catalog::known_tool(name)=="unknown" {
-                    (404,"NOT_FOUND","Unknown tool")
-                } else { (403,"CLIENT_SCOPE","Tool is outside this key's permissions") };
-                return Err((StatusCode::BAD_REQUEST,Json(json!({"jsonrpc":"2.0","id":id,
-                    "error":{"code":-32602,"message":message,"data":{"status":status,"code":code}}}))).into_response());
+                let (status, code, message, missing_scope) =
+                    if super::catalog::known_tool(name) == "unknown" {
+                        (404, "NOT_FOUND", "Unknown tool".to_owned(), None)
+                    } else {
+                        let req = super::catalog::required_scope_for_tool(name);
+                        let msg = if req.is_empty() {
+                            format!("Tool '{name}' is outside this key's permissions")
+                        } else {
+                            format!("Tool '{name}' requires permission '{req}' or tool allowlist access")
+                        };
+                        (403, "CLIENT_SCOPE", msg, (!req.is_empty()).then_some(req))
+                    };
+                let mut data = json!({
+                    "status": status,
+                    "http_status": status,
+                    "code": code,
+                    "error_code": code,
+                    "execution_status": "failed",
+                    "denied_tool": name,
+                });
+                if let Some(scope) = missing_scope {
+                    data["missing_scope"] = json!(scope);
+                }
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32602, "message": message, "data": data}
+                    })),
+                )
+                    .into_response());
             }
             let args = params
                 .get("arguments")
@@ -263,10 +290,36 @@ fn tool_result(result: AppResult<Value>) -> Value {
             let message:String=crate::ai::redactor::redact_sensitive(raw).chars()
                 .filter(|c| !c.is_control()).take(512).collect();
             let status = e.status_code().as_u16();
-            let mut error = json!({"status":status,"code":e.code(),"message":message});
-            if let AppError::Structured{details,..}=&e
-                && let Some(upstream)=details["upstream_status"].as_u64().filter(|s| (400..=599).contains(s)) {
-                error["upstream_status"]=json!(upstream);
+            let mut error = json!({
+                "status": status,
+                "http_status": status,
+                "code": e.code(),
+                "error_code": e.code(),
+                "execution_status": "failed",
+                "message": message,
+            });
+            if let AppError::Structured { details, .. } = &e {
+                if let Some(upstream) = details["upstream_status"]
+                    .as_u64()
+                    .filter(|s| (400..=599).contains(s))
+                {
+                    error["upstream_status"] = json!(upstream);
+                }
+                if let Some(ue) = details.get("upstream_error").filter(|v| !v.is_null()) {
+                    error["upstream_error"] = ue.clone();
+                }
+                if let Some(rid) = details["request_id"].as_str().filter(|s| !s.is_empty()) {
+                    error["request_id"] = json!(rid);
+                }
+                if let Some(ms) = details["missing_scope"].as_str().filter(|s| !s.is_empty()) {
+                    error["missing_scope"] = json!(ms);
+                }
+                if let Some(dt) = details["denied_tool"].as_str().filter(|s| !s.is_empty()) {
+                    error["denied_tool"] = json!(dt);
+                }
+                if let Some(dh) = details["denied_host"].as_str().filter(|s| !s.is_empty()) {
+                    error["denied_host"] = json!(dh);
+                }
             }
             json!({"content":[{"type":"text","text":error.to_string()}],
                 "structuredContent":{"error":error},"isError":true})
@@ -293,6 +346,11 @@ pub(super) async fn mcp(
     };
     let result = super::dispatch(st, key, "mcp", call.name, call.args).await;
     Ok(success(&input["id"], call.modern, tool_result(result)))
+}
+
+#[cfg(test)]
+pub(super) fn tool_result_for_test(result: AppResult<Value>) -> Value {
+    tool_result(result)
 }
 
 #[cfg(test)]

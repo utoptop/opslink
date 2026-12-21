@@ -903,4 +903,163 @@ mod tests {
         assert!(ok_svc["stdout"].as_str().unwrap().contains("sshd started"));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn v306_structured_compose_logs_pagination_batch_and_mcp_errors() -> AppResult<()> {
+        // 1. Structured compose_list parser (JSON array and NDJSON)
+        let arr_projects = catalog::parse_compose_list(
+            r#"[{"Name":"opslink","Status":"running(2)","ConfigFiles":"/srv/opslink/docker-compose.yml"},{"Name":"blog","Status":"exited(1)","ConfigFiles":"/srv/blog/compose.yml, /srv/blog/override.yml"}]"#,
+        );
+        assert_eq!(arr_projects.len(), 2);
+        assert_eq!(arr_projects[0]["name"], "opslink");
+        assert_eq!(arr_projects[0]["state"], "running");
+        assert_eq!(arr_projects[0]["service_count"], 2);
+        assert_eq!(arr_projects[1]["state"], "exited");
+        assert_eq!(arr_projects[1]["config_files"].as_array().unwrap().len(), 2);
+
+        let ndjson_projects = catalog::parse_compose_list(
+            "{\"Name\":\"alpha\",\"Status\":\"running(1), exited(1)\",\"ConfigFiles\":\"/opt/a.yml\"}\n{\"Name\":\"beta\",\"Status\":\"paused(1)\",\"ConfigFiles\":\"/opt/b.yml\"}\n",
+        );
+        assert_eq!(ndjson_projects.len(), 2);
+        assert_eq!(ndjson_projects[0]["state"], "mixed");
+        assert_eq!(ndjson_projects[1]["state"], "paused");
+
+        // 2. file_read & file_list produce non-empty redacted job reports
+        let fr_report = actions::format_persisted_job_report(
+            "req-fr-1",
+            "file_read",
+            &json!({"content":"server_name example.org\npassword=supersecret123","size":46,"offset":0,"bytes_read":46,"eof":true}),
+        );
+        assert!(fr_report.contains("file_read:"));
+        assert!(fr_report.contains("server_name example.org"));
+        assert!(!fr_report.contains("supersecret123"));
+
+        let fl_report = actions::format_persisted_job_report(
+            "req-fl-1",
+            "file_list",
+            &json!({"cwd":"/etc/nginx","entries":[{"name":"nginx.conf","kind":"file","permissions_rwx":"-rw-r--r--","size":1234}]}),
+        );
+        assert!(fl_report.contains("file_list: /etc/nginx (1 entries)"));
+        assert!(fl_report.contains("nginx.conf"));
+
+        // 3. service_logs with since, filter & pagination
+        let svc_cmd = catalog::build_service_logs_command_with_since("nginx.service", 100, Some("15m"));
+        assert!(svc_cmd.contains("--since='-15m'"));
+        let paged_svc = catalog::interpret_service_logs_paged(
+            "nginx.service",
+            crate::ssh::ExecOutput {
+                exit_code: Some(0),
+                stdout: "INFO boot\nERROR one\nINFO mid\nERROR two\nERROR three\n".into(),
+                stderr: String::new(),
+                truncated: false,
+                stdout_bytes: 50,
+                stderr_bytes: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+            "error",
+            1,
+            Some(1),
+        )?;
+        assert_eq!(paged_svc["total_lines"], 3);
+        assert_eq!(paged_svc["returned_lines"], 1);
+        assert_eq!(paged_svc["stdout"], "ERROR two");
+        assert_eq!(paged_svc["next_offset"], 2);
+        assert_eq!(paged_svc["has_more"], true);
+
+        // 4. job_logs batch query (job_ids) + file_read/file_list non-empty + pagination
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config {
+            bind_addr: "127.0.0.1:0".into(),
+            data_dir: dir.path().to_path_buf(),
+            vault_idle_timeout_secs: 600,
+            session_ttl_secs: 3600,
+            secure_cookie: false,
+            monitor_bg_interval_secs: 60,
+            monitor_ws_interval_secs: 5,
+            monitor_retention_hours: 1,
+        };
+        let db = crate::db::Database::open_in_memory()?;
+        let st = AppState::new(cfg, db);
+        st.vault
+            .setup(&st.db, zeroize::Zeroizing::new("test-master-306".into()))
+            .await?;
+        let fr_rep_clone = fr_report.clone();
+        let fl_rep_clone = fl_report.clone();
+        st.db
+            .with_conn(move |c| {
+                c.execute("INSERT INTO users(username,role,password) VALUES('owner','admin','h')", [])?;
+                c.execute("INSERT INTO hosts(id,name,hostname,port,username,auth_type,created_at,updated_at) VALUES('h-1','Host 1','127.0.0.1',22,'root','password','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", [])?;
+                c.execute(
+                    "INSERT INTO client_keys(id,owner,name,digest,hint,scopes,direct,expires) \
+                     VALUES('k-306','owner','Key306','dig-306','olk_306','[\"logs\",\"monitor\"]',0,unixepoch()+3600)",
+                    [],
+                )?;
+                c.execute("INSERT INTO client_targets(key_id,host_id) VALUES('k-306','h-1')", [])?;
+                c.execute(
+                    "INSERT INTO jobs(id,kind,target,actor,started,finished,status,report) VALUES(301,'client.file_read','h-1','owner',1000,1001,'success',?)",
+                    [fr_rep_clone],
+                )?;
+                c.execute(
+                    "INSERT INTO jobs(id,kind,target,actor,started,finished,status,report) VALUES(302,'client.file_list','h-1','owner',1002,1003,'success',?)",
+                    [fl_rep_clone],
+                )?;
+                Ok(())
+            })
+            .await?;
+
+        let logs_key = Key {
+            id: "k-306".into(),
+            owner: "owner".into(),
+            scopes: vec!["logs".into(), "monitor".into()],
+            hosts: vec!["h-1".into()],
+            visible_hosts: vec!["h-1".into()],
+            ..Key::default()
+        };
+        let batch = catalog::dispatch(&st, &logs_key, "job_logs", json!({"job_ids": [301, 302]})).await?;
+        assert_eq!(batch["count"], 2);
+        assert_eq!(batch["items"][0]["job_id"], 301);
+        assert!(batch["items"][0]["log"].as_str().unwrap().contains("server_name example.org"));
+        assert_eq!(batch["items"][1]["job_id"], 302);
+        assert!(batch["items"][1]["log"].as_str().unwrap().contains("nginx.conf"));
+
+        // 5. Explicit denial reason includes missing_scope and denied_tool / denied_host
+        let err_scope = catalog::dispatch(&st, &logs_key, "cloud_accounts_list", json!({}))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err_scope.status_code(), StatusCode::FORBIDDEN);
+        assert_eq!(err_scope.details().unwrap()["missing_scope"], "cloud.read");
+        assert_eq!(err_scope.details().unwrap()["denied_tool"], "cloud_accounts_list");
+
+        // 6. Instant permission refresh & MCP tool_result structured error compatibility (isError: true)
+        let mut updated = logs_key.clone();
+        assert!(!catalog::effective_tools(&updated).contains(&"cloud_accounts_list"));
+        updated.scopes.push("cloud.read".into());
+        assert!(catalog::effective_tools(&updated).contains(&"cloud_accounts_list"));
+        assert!(catalog::effective_tools(&updated).contains(&"cloud_api_call"));
+        let oa = protocol::openapi_filtered("https://opslink.example", &catalog::tools(&updated), true);
+        assert!(oa["paths"].get("/api/v1/client/tools/cloud_accounts_list").is_some());
+
+        // MCP protocol error carries isError: true + unified fields
+        let mcp_err = protocol::tool_result_for_test(Err(AppError::Structured {
+            status: StatusCode::FORBIDDEN,
+            code: "UPSTREAM_FORBIDDEN".into(),
+            message: "Upstream cloudflare API returned HTTP 403".into(),
+            details: json!({
+                "upstream_status": 403,
+                "upstream_error": "[10000] Authentication error",
+                "request_id": "req-mcp-403",
+            }),
+        }));
+        assert_eq!(mcp_err["isError"], true);
+        let se = &mcp_err["structuredContent"]["error"];
+        assert_eq!(se["http_status"], 403);
+        assert_eq!(se["error_code"], "UPSTREAM_FORBIDDEN");
+        assert_eq!(se["execution_status"], "failed");
+        assert_eq!(se["upstream_status"], 403);
+        assert_eq!(se["upstream_error"], "[10000] Authentication error");
+        assert_eq!(se["request_id"], "req-mcp-403");
+        Ok(())
+    }
 }

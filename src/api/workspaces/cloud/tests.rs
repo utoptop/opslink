@@ -52,6 +52,10 @@ fn account(provider: &str, extra: &[&str]) -> Account {
         scheduled_at: None,
         count: 0,
         summary: json!({}),
+        shared: false,
+        source_ws: None,
+        shared_allow_write: None,
+        shares: Vec::new(),
     }
 }
 #[tokio::test]
@@ -200,6 +204,7 @@ fn signature_fixtures_and_no_endpoint_override() -> AppResult<()> {
         provider: "aliyun".into(),
         region: "https://example.org".into(),
         account_id: String::new(),
+        token_type: String::new(),
         credential: secret,
         expires: None,
         extra: vec![],
@@ -860,5 +865,561 @@ async fn cloudflare_dual_token_verify_and_sync_error_detail() -> AppResult<()> {
         Ok(())
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_migration_repeat_no_merge_and_reversible_rollback() -> AppResult<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::Config {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: dir.path().to_path_buf(),
+        vault_idle_timeout_secs: 600,
+        session_ttl_secs: 3600,
+        secure_cookie: false,
+        monitor_bg_interval_secs: 60,
+        monitor_ws_interval_secs: 5,
+        monitor_retention_hours: 1,
+    };
+    let db = crate::db::Database::open_in_memory()?;
+    let st = AppState::new(cfg, db);
+    st.vault
+        .setup(&st.db, Zeroizing::new("test-master-pass-306".into()))
+        .await?;
+    let tok_a = "cf_token_alpha_distinct_111111111111";
+    let tok_b = "cf_token_beta_distinct_222222222222";
+    let enc_a = st.vault.encrypt(b"project-key:cloudflare:cf-leg-a", tok_a).await?;
+    let enc_b = st.vault.encrypt(b"project-key:cloudflare:cf-leg-b", tok_b).await?;
+    st.db
+        .with_conn(move |c| {
+            c.execute(
+                "INSERT INTO project_keys(id,kind,label,ciphertext,verified) VALUES('cf-leg-a','cloudflare','CF ReadOnly',?,1700000001)",
+                [enc_a],
+            )?;
+            c.execute(
+                "INSERT INTO project_keys(id,kind,label,ciphertext,verified) VALUES('cf-leg-b','cloudflare','CF AdminWrite',?,1700000002)",
+                [enc_b],
+            )?;
+            Ok(())
+        })
+        .await?;
+
+    // 1. First migration moves both tokens separately without merging.
+    assert_eq!(migrate_legacy_cloudflare_keys(&st, "owner").await?, 2);
+    // 2. Repeated migration is strictly idempotent.
+    assert_eq!(migrate_legacy_cloudflare_keys(&st, "owner").await?, 0);
+
+    let (pk_left, ws_count) = st
+        .db
+        .with_conn(|c| {
+            let pk: i64 = c.query_row(
+                "SELECT COUNT(*) FROM project_keys WHERE kind='cloudflare'",
+                [],
+                |r| r.get(0),
+            )?;
+            let ws: i64 = c.query_row(
+                "SELECT COUNT(*) FROM ws_cloud_accounts WHERE ws='personal' AND provider='cloudflare'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((pk, ws))
+        })
+        .await?;
+    assert_eq!(pk_left, 0);
+    assert_eq!(ws_count, 2);
+
+    // 3. Rollback restores both original project_keys rows and removes migrated ws_cloud_accounts.
+    assert_eq!(rollback_legacy_cloudflare_migration(&st, "owner", None).await?, 2);
+    // Repeated rollback is idempotent.
+    assert_eq!(rollback_legacy_cloudflare_migration(&st, "owner", None).await?, 0);
+
+    let (pk_restored, ws_after_rb) = st
+        .db
+        .with_conn(|c| {
+            let pk: i64 = c.query_row(
+                "SELECT COUNT(*) FROM project_keys WHERE kind='cloudflare'",
+                [],
+                |r| r.get(0),
+            )?;
+            let ws: i64 = c.query_row(
+                "SELECT COUNT(*) FROM ws_cloud_accounts WHERE ws='personal' AND provider='cloudflare'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((pk, ws))
+        })
+        .await?;
+    assert_eq!(pk_restored, 2);
+    assert_eq!(ws_after_rb, 0);
+
+    // 4. Re-migrating after rollback works cleanly again.
+    assert_eq!(migrate_legacy_cloudflare_keys(&st, "owner").await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloudflare_three_id_separation_and_two_part_verify() -> AppResult<()> {
+    struct MockDetailed {
+        calls: Vec<String>,
+        responses: VecDeque<(u16, Value)>,
+    }
+    impl transport::CfVerifyRpc for MockDetailed {
+        async fn get_verify(&mut self, path: &str, _token: &str) -> AppResult<(u16, Value)> {
+            self.calls.push(path.to_owned());
+            Ok(self.responses.pop_front().unwrap_or((500, json!({}))))
+        }
+    }
+
+    let valid_aid = "a".repeat(32);
+    let token_id = "b".repeat(32);
+
+    // 1. Reject pasting verify-returned Token ID into Cloudflare Account ID field.
+    let mut m_same = MockDetailed {
+        calls: vec![],
+        responses: vec![(
+            200,
+            json!({"success": true, "result": {"id": token_id, "status": "active"}}),
+        )]
+        .into(),
+    };
+    let err = transport::verify_cloudflare_token_typed("usr_token_12345678", &token_id, "user", &mut m_same)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("Token ID") && err.to_string().contains("Account ID"),
+        "unexpected err: {err}"
+    );
+
+    // 2. Explicit account token_type requires 32-hex Account ID.
+    let mut m_missing = MockDetailed {
+        calls: vec![],
+        responses: VecDeque::new(),
+    };
+    let err_missing = transport::verify_cloudflare_token_typed("cfat_token_12345678", "", "account", &mut m_missing)
+        .await
+        .err()
+        .unwrap();
+    assert!(err_missing.to_string().contains("Account ID"));
+    assert!(m_missing.calls.is_empty());
+
+    // 3. Two-part verify distinguishes valid token from missing DNS permission.
+    let mut m_split = MockDetailed {
+        calls: vec![],
+        responses: vec![
+            (
+                200,
+                json!({"success": true, "result": {"id": token_id, "status": "active"}}),
+            ),
+            (
+                200,
+                json!({"success": true, "result": [{"id": "c".repeat(32), "name": "example.org"}]}),
+            ),
+            (
+                403,
+                json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]}),
+            ),
+        ]
+        .into(),
+    };
+    let detailed = transport::verify_cloudflare_detailed(
+        "cfat_account_token_valid_12345",
+        &valid_aid,
+        "account",
+        false,
+        &mut m_split,
+    )
+    .await?;
+    assert!(detailed.ok);
+    assert_eq!(detailed.token["valid"], true);
+    assert_eq!(detailed.token["token_type"], "account");
+    assert_eq!(detailed.token["token_id"].as_str(), Some(token_id.as_str()));
+    assert_eq!(
+        detailed.token["endpoint"],
+        format!("/accounts/{valid_aid}/tokens/verify")
+    );
+    assert_eq!(detailed.permissions["zones"]["readable"], true);
+    assert_eq!(detailed.permissions["dns"]["readable"], false);
+    assert!(
+        detailed.permissions["dns"]["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Zone:DNS:Read")
+    );
+    assert!(!detailed.sync_ready);
+    assert!(detailed.summary.contains("Token 有效") && detailed.summary.contains("权限不足"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_workspace_reference_sharing_and_isolation() -> AppResult<()> {
+    let db = crate::db::Database::open_in_memory()?;
+    let proof_team = crate::security::auth::hash_session_token("ows_team_share_test_key_00000000000000000000000");
+    let proof_copy = proof_team.clone();
+    db.with_conn(move |c| {
+        c.execute(
+            "INSERT INTO users(username,role,password) VALUES('owner','admin','hash')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO sessions(token_hash,created_at,expires_at,last_seen_at) VALUES('sess','2026-01-01T00:00:00Z','2099-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO identities(token,username) VALUES('sess','owner')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO ws_spaces(id,name,kind,organization) VALUES('team-x','Team X','team','Org')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO ws_groups(ws,id,name,environment,project) VALUES('team-x','grp-x','Default','prod','core')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO ws_members(ws,username,role,group_ids,disabled) VALUES('team-x','owner','owner','[]',0)",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO ws_services(ws,id,name,permissions,group_ids,disabled) VALUES('team-x','svc-x','Bot','[\"cloud.read\",\"cloud.write\"]','[\"grp-x\"]',0)",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO ws_keys(ws,id,service_id,name,digest,hint,permissions,group_ids,host_ids,expires,disabled) \
+             VALUES('team-x','key-x','svc-x','BotKey',?,'ows_team','[\"cloud.read\",\"cloud.write\"]','[\"grp-x\"]','[]',unixepoch()+3600,0)",
+            [&proof_copy],
+        )?;
+        c.execute(
+            "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,account_id,encrypted,delegated) \
+             VALUES('personal','cf-owned-1','default','Primary CF','cloudflare','','','enc-1','del-1')",
+            [],
+        )?;
+
+        // 1. Before sharing: team-x cannot access personal's cloud account -> 403 WORKSPACE_SCOPE.
+        let unshared_err = client::prepare_cloud_call(
+            c,
+            &proof_copy,
+            true,
+            &json!({"account_id": "cf-owned-1", "method": "GET", "path": "/zones"}),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(unshared_err.status_code(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(unshared_err.code(), "WORKSPACE_SCOPE");
+
+        // 2. Explicitly share by reference (read-only) -> zero duplicate rows in ws_cloud_accounts.
+        let owner_actor = Actor {
+            name: "owner".into(),
+            session: Some(crate::security::auth::AuthSession {
+                token_hash: "sess".into(),
+                identity: crate::security::identity::Identity {
+                    username: "owner".into(),
+                    role: "admin".into(),
+                    grant: None,
+                },
+            }),
+            proof: None,
+        };
+        let acc = store::load(c, "personal", "cf-owned-1")?;
+        store::modify(
+            c,
+            &owner_actor,
+            &acc,
+            Change {
+                action: "share".into(),
+                version: acc.version,
+                name: None,
+                account_id: None,
+                credential: None,
+                service_id: None,
+                interval_secs: None,
+                expires: None,
+                target_ws: Some("team-x".into()),
+                target_group_id: Some("grp-x".into()),
+                allow_write: Some(false),
+            },
+            None,
+        )?;
+        let total_rows: i64 = c.query_row(
+            "SELECT COUNT(*) FROM ws_cloud_accounts WHERE id='cf-owned-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(total_rows, 1, "credentials must not be duplicated");
+
+        // team-x lists shared account as read-only
+        let listed = client::client_cloud_accounts(c, &proof_copy, true, true, &json!({}))?;
+        let row = &listed["accounts"][0];
+        assert_eq!(row["account_id"], "cf-owned-1");
+        assert_eq!(row["shared"], true);
+        assert_eq!(row["source_ws"], "personal");
+        assert_eq!(row["allowed_levels"], json!(["read"]));
+
+        // team-x read succeeds, write is blocked with 403 CLIENT_SCOPE
+        let read_plan = client::prepare_cloud_call(
+            c,
+            &proof_copy,
+            true,
+            &json!({"account_id": "cf-owned-1", "method": "GET", "path": "/zones"}),
+        )?;
+        assert!(!read_plan.is_write);
+        assert!(read_plan.delegated);
+        let write_err = client::prepare_cloud_call(
+            c,
+            &proof_copy,
+            true,
+            &json!({"account_id": "cf-owned-1", "method": "POST", "path": "/zones/abc/dns_records", "body": {"type": "A"}}),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(write_err.status_code(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(write_err.code(), "CLIENT_SCOPE");
+
+        // 3. Unshare immediately revokes team-x access.
+        let acc2 = store::load(c, "personal", "cf-owned-1")?;
+        store::modify(
+            c,
+            &owner_actor,
+            &acc2,
+            Change {
+                action: "unshare".into(),
+                version: acc2.version,
+                name: None,
+                account_id: None,
+                credential: None,
+                service_id: None,
+                interval_secs: None,
+                expires: None,
+                target_ws: Some("team-x".into()),
+                target_group_id: None,
+                allow_write: None,
+            },
+            None,
+        )?;
+        let revoked_err = client::prepare_cloud_call(
+            c,
+            &proof_copy,
+            true,
+            &json!({"account_id": "cf-owned-1", "method": "GET", "path": "/zones"}),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(revoked_err.status_code(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(revoked_err.code(), "WORKSPACE_SCOPE");
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_403_and_500_map_to_real_http_status_with_unified_error_body() -> AppResult<()> {
+    use axum::response::IntoResponse;
+    use http_body_util::BodyExt;
+
+    let a = account("cloudflare", &[]);
+    let plan = client::plan_call(
+        &a,
+        &json!({"account_id": "a", "method": "POST", "path": "/zones/z1/dns_records", "request_id": "req-403-test"}),
+        "stamp-1".into(),
+    )?;
+
+    // Upstream 403 -> outer REST HTTP 403 with unified structured fields
+    let err_403 = client::map_cloud_http_result(
+        &plan,
+        Some("req-403-test"),
+        transport::BoundedResponse {
+            http_status: 403,
+            body: json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]}),
+            truncated: false,
+            original_bytes: 72,
+            returned_bytes: None,
+            truncation_notice: None,
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err_403.status_code(), axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(err_403.code(), "UPSTREAM_FORBIDDEN");
+    let resp = err_403.into_response();
+    assert_eq!(resp.status(), axum::http::StatusCode::FORBIDDEN);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(payload["http_status"], 403);
+    assert_eq!(payload["error_code"], "UPSTREAM_FORBIDDEN");
+    assert_eq!(payload["execution_status"], "failed");
+    assert_eq!(payload["upstream_status"], 403);
+    assert!(
+        payload["upstream_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("10000")
+    );
+    assert_eq!(payload["request_id"], "req-403-test");
+
+    // Upstream 500 -> outer REST HTTP 502 with upstream_status 500
+    let err_500 = client::map_cloud_http_result(
+        &plan,
+        Some("req-500-test"),
+        transport::BoundedResponse {
+            http_status: 500,
+            body: json!({"message": "Internal provider error"}),
+            truncated: false,
+            original_bytes: 36,
+            returned_bytes: None,
+            truncation_notice: None,
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err_500.status_code(), axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(err_500.code(), "UPSTREAM_SERVER_ERROR");
+    let resp5 = err_500.into_response();
+    assert_eq!(resp5.status(), axum::http::StatusCode::BAD_GATEWAY);
+    let body5: Value = serde_json::from_slice(&resp5.into_body().collect().await.unwrap().to_bytes())?;
+    assert_eq!(body5["http_status"], 502);
+    assert_eq!(body5["upstream_status"], 500);
+    assert_eq!(body5["execution_status"], "failed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn independent_cloud_execution_survives_vault_lock_and_service_restart() -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    struct KeyGuard;
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            crate::security::unattended::set_test_key_file(None);
+        }
+    }
+
+    let root_dir = tempfile::tempdir().unwrap();
+    let data_dir = root_dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let key_file = root_dir.path().join("unattended.key");
+    let raw_key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+    std::fs::write(&key_file, raw_key).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    crate::security::unattended::set_test_key_file(Some(key_file));
+    let _guard = KeyGuard;
+
+    let make_cfg = || crate::config::Config {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: data_dir.clone(),
+        vault_idle_timeout_secs: 600,
+        session_ttl_secs: 3600,
+        secure_cookie: false,
+        monitor_bg_interval_secs: 60,
+        monitor_ws_interval_secs: 5,
+        monitor_retention_hours: 1,
+    };
+
+    // Phase 1: Admin unlocks web vault, stores a delegated cloud account + an undelegated cloud account + API key.
+    let db_path = data_dir.join("aegis.db");
+    let delegated_token = "cfat_independent_restart_token_9876543210";
+    let aid = "d".repeat(32);
+    {
+        let db1 = crate::db::Database::open(&db_path)?;
+        let st1 = AppState::new(make_cfg(), db1);
+        st1.vault
+            .setup(&st1.db, Zeroizing::new("master-password-306".into()))
+            .await?;
+
+        let mut acc_del = account("cloudflare", &[]);
+        acc_del.id = "cf-del-1".into();
+        acc_del.account_id = aid.clone();
+        acc_del.delegated = true;
+        let mut cred = Credential::default();
+        cred.token = delegated_token.into();
+        let plain_json = Zeroizing::new(serde_json::to_string(&cred)?);
+        let web_enc = st1.vault.encrypt(acc_del.aad().as_bytes(), &plain_json).await?;
+        let svc_enc = acc_del
+            .service(&st1)
+            .await?
+            .encrypt(acc_del.aad().as_bytes(), &plain_json)
+            .await?;
+
+        let mut acc_locked = account("cloudflare", &[]);
+        acc_locked.id = "cf-webonly-1".into();
+        acc_locked.delegated = false;
+        let web_only_enc = st1
+            .vault
+            .encrypt(acc_locked.aad().as_bytes(), &plain_json)
+            .await?;
+
+        st1.db
+            .with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO users(username,role,password) VALUES('owner','admin','hash')",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO client_keys(id,owner,name,digest,hint,scopes,direct,expires) \
+                     VALUES('k-unattended','owner','Bot','dig-u','olk_u','[\"cloud.read\",\"cloud.write\"]',1,unixepoch()+3600)",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,account_id,encrypted,delegated) \
+                     VALUES('personal','cf-del-1','default','Delegated CF','cloudflare','',?,?,?)",
+                    params![aid, web_enc, svc_enc],
+                )?;
+                c.execute(
+                    "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,account_id,encrypted,delegated) \
+                     VALUES('personal','cf-webonly-1','default','WebOnly CF','cloudflare','','',?,NULL)",
+                    [web_only_enc],
+                )?;
+                Ok(())
+            })
+            .await?;
+        st1.vault.lock().await;
+    }
+
+    // Phase 2: Simulated container restart — brand-new Database handle + brand-new LOCKED VaultManager + zero web sessions.
+    let db2 = crate::db::Database::open(&db_path)?;
+    let st2 = AppState::new(make_cfg(), db2);
+    assert!(!st2.vault.is_unlocked().await, "vault must start locked after restart");
+
+    // 1. Delegated cloud account can be listed, scoped for unattended writes, and decrypted without web login or vault unlock.
+    let scoped = crate::security::unattended::cloud_scope(&st2, "k-unattended", "cf-del-1").await?;
+    let epoch = scoped.vault.epoch().await.unwrap();
+    assert_eq!(epoch, "svc-cloud:cf-del-1");
+    crate::security::unattended::verify_cloud(&scoped, "k-unattended", "cf-del-1", &epoch).await?;
+
+    let envelope = scoped
+        .vault
+        .encrypt_background(b"client:req-1", r#"{"action":"write"}"#)
+        .await?;
+    let roundtrip = scoped.vault.decrypt(b"client:req-1", &envelope).await?;
+    assert_eq!(roundtrip.as_str(), r#"{"action":"write"}"#);
+
+    // Verify delegated credential decrypts cleanly via Account::service(&st2) after restart
+    let (acc_loaded, del_cipher): (Account, String) = st2
+        .db
+        .with_conn(|c| {
+            let acc = store::load(c, "personal", "cf-del-1")?;
+            let del: String = c.query_row(
+                "SELECT delegated FROM ws_cloud_accounts WHERE ws='personal' AND id='cf-del-1'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((acc, del))
+        })
+        .await?;
+    let decrypted_cred = acc_loaded
+        .service(&st2)
+        .await?
+        .decrypt(acc_loaded.aad().as_bytes(), &del_cipher)
+        .await?;
+    let parsed: Credential = serde_json::from_str(&decrypted_cred)?;
+    assert_eq!(parsed.token, delegated_token);
+
+    // 2. Non-delegated cloud account MUST still fail with VAULT_LOCKED (no weakening of isolation).
+    let locked_err = crate::security::unattended::cloud_scope(&st2, "k-unattended", "cf-webonly-1")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(locked_err.code(), "VAULT_LOCKED");
     Ok(())
 }
