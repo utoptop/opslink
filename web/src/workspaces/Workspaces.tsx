@@ -37,6 +37,7 @@ import { Access } from './Access';
 import { Assets, Monitor } from './Assets';
 import { Clouds } from './Clouds';
 import { Ledger, Plans } from './Changes';
+import { ErrorBanner, PermissionBanner } from '../ui';
 import './workspaces.css';
 
 type Props = {
@@ -229,13 +230,22 @@ export default function Workspaces({ auth, logout, refresh, leave }: Props) {
             </button>
           </div>
           {signout && (
-            <p role="alert">
-              {t('退出失败，请检查连接并重试。', 'Sign-out failed. Check your connection and retry.')}
-            </p>
+            <ErrorBanner
+              message={t('退出失败，请检查连接并重试。', 'Sign-out failed. Check your connection and retry.')}
+              onRetry={() => void logout().catch(() => failed(true))}
+              onDismiss={() => failed(false)}
+            />
           )}
-          <Notice snapshot={root} />
+          <Notice snapshot={root} onRetry={reload} />
           {index && !match && (
-            <p role="alert">{t('登录身份已变更，请刷新。', 'Identity changed. Reload this page.')}</p>
+            <ErrorBanner
+              tone="warning"
+              message={t('登录身份已变更，请刷新。', 'Identity changed. Reload this page.')}
+              onRetry={() => {
+                reload();
+                void refresh();
+              }}
+            />
           )}
           {match && !current && !blocked && (
             <Empty>
@@ -248,14 +258,19 @@ export default function Workspaces({ auth, logout, refresh, leave }: Props) {
             </Empty>
           )}
           {blocked ? (
-            <p role="alert">
-              {t(
+            <PermissionBanner
+              message={t(
                 '授权状态已变化，已清空当前数据。请刷新或切换工作空间。',
                 'Access changed and this view was cleared. Refresh or switch workspaces.',
               )}
-            </p>
+              onRetry={() => {
+                block(false);
+                reload();
+                void refresh();
+              }}
+            />
           ) : (
-            current && <Notice snapshot={snapshot} />
+            current && <Notice snapshot={snapshot} onRetry={reload} />
           )}
           {context && space && (
             <Context.Provider value={context}>

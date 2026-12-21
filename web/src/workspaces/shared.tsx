@@ -8,10 +8,22 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react';
-import { X, Copy, Check, Inbox, LoaderCircle } from 'lucide-react';
+import { X, Copy, Check, Inbox } from 'lucide-react';
 import { ApiError, request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { AuthStatus } from '../types';
+import {
+  Button,
+  ConfirmModal,
+  DirtyBadge,
+  EmptyState,
+  ErrorBanner,
+  PermissionBanner,
+  Skeleton,
+  StatusBadge,
+  useDirtyGuard,
+  useToast,
+} from '../ui';
 
 export type Space = {
   id: string;
@@ -141,23 +153,26 @@ export function useRead<T>(suffix: string | null) {
   const { url, revision } = useWorkspace();
   return useGet<T>(suffix === null ? null : url + suffix, revision);
 }
-export function Notice({ snapshot }: { snapshot?: { error?: unknown; data?: unknown } }) {
+export function Notice({
+  snapshot,
+  onRetry,
+}: {
+  snapshot?: { error?: unknown; data?: unknown };
+  onRetry?: () => void;
+}) {
   const t = useText();
-  if (snapshot?.error) return <p role="alert">{failure(snapshot.error, t)}</p>;
-  return snapshot?.data ? null : (
-    <p role="status" className="ws-row">
-      <LoaderCircle size={15} className="ws-spin" />
-      {t('正在同步…', 'Syncing…')}
-    </p>
-  );
+  const ctx = useContext(Context);
+  const retry = onRetry ?? ctx?.reload;
+  if (snapshot?.error) {
+    if (snapshot.error instanceof ApiError && snapshot.error.status === 403) {
+      return <PermissionBanner message={failure(snapshot.error, t)} onRetry={retry} />;
+    }
+    return <ErrorBanner message={failure(snapshot.error, t)} onRetry={retry} />;
+  }
+  return snapshot?.data ? null : <Skeleton rows={3} label={t('正在同步…', 'Syncing…')} />;
 }
 export function Empty({ children }: { children: ReactNode }) {
-  return (
-    <div className="ws-empty">
-      <Inbox size={25} />
-      {children}
-    </div>
-  );
+  return <EmptyState icon={<Inbox size={22} />} title={children} />;
 }
 export function Status({ value }: { value?: string | null }) {
   const t = useText();
@@ -165,6 +180,7 @@ export function Status({ value }: { value?: string | null }) {
   const names: Record<string, string> = {
     verified: '验证通过',
     unverified: '未验证',
+    synced: '已同步',
     open: '未恢复',
     resolved: '已恢复',
     missing: '暂无数据',
@@ -194,19 +210,17 @@ export function Status({ value }: { value?: string | null }) {
     collection_failed: '采集异常',
     timeout: '超时',
   };
-  return (
-    <span className="ws-status" data-value={k}>
-      {t(names[k] || k, k.replaceAll('_', ' '))}
-    </span>
-  );
+  return <StatusBadge status={k} label={t(names[k] || k, k.replaceAll('_', ' '))} />;
 }
 export function Sheet({
   title,
+  badge,
   children,
   close,
   busy = false,
 }: {
   title: string;
+  badge?: ReactNode;
   children: ReactNode;
   close: () => void;
   busy?: boolean;
@@ -229,7 +243,10 @@ export function Sheet({
       }}
     >
       <div className="ws-head">
-        <h2>{title}</h2>
+        <h2>
+          {title}
+          {badge}
+        </h2>
         <button type="button" disabled={busy} onClick={close} aria-label={t('关闭', 'Close')}>
           <X size={17} />
         </button>
@@ -294,6 +311,7 @@ export function Form({
   done,
   button,
   danger = false,
+  impacts,
 }: {
   title: string;
   children: ReactNode;
@@ -302,22 +320,35 @@ export function Form({
   done?: (result?: Result) => void;
   button?: string;
   danger?: boolean;
+  impacts?: string[];
 }) {
   const t = useText();
   const ctx = useContext(Context);
+  const toast = useToast();
   const [busy, set] = useState(false),
     [error, fail] = useState(''),
-    [token, reveal] = useState('');
+    [token, reveal] = useState(''),
+    [dirty, setDirty] = useState(false),
+    [confirmDiscard, setConfirmDiscard] = useState(false);
   const alive = useRef(false);
   const latestClose = useRef(close);
   latestClose.current = close;
   const [stableClose] = useState(() => () => latestClose.current());
+  useDirtyGuard(dirty && !token);
   useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
     };
   }, []);
+  const requestClose = () => {
+    if (busy) return;
+    if (dirty && !token) {
+      setConfirmDiscard(true);
+      return;
+    }
+    close();
+  };
   async function handle(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
@@ -339,8 +370,12 @@ export function Form({
     try {
       const result = await submit(body);
       if (!alive.current) return;
+      setDirty(false);
       if (result?.token) reveal(result.token);
-      else close();
+      else {
+        toast.push(t('操作已完成', 'Saved successfully'), 'success');
+        close();
+      }
       if (done) done(result || undefined);
       else ctx?.reload();
     } catch (e) {
@@ -351,27 +386,57 @@ export function Form({
     }
   }
   return (
-    <Sheet title={title} close={close} busy={busy}>
-      {token ? (
-        <Reveal token={token} close={stableClose} />
-      ) : (
-        <form onSubmit={(e) => void handle(e)} autoComplete="off" className="ws-stack">
-          <fieldset className="ws-stack" disabled={busy}>
-            {children}
-          </fieldset>
-          {error && <p role="alert">{error}</p>}
-          <div className="ws-actions">
-            <button type="button" onClick={close} disabled={busy}>
-              {t('取消', 'Cancel')}
-            </button>
-            <button type="submit" disabled={busy} className={danger ? 'ws-danger' : 'ws-primary'}>
-              {busy && <LoaderCircle size={15} className="ws-spin" />}
-              {button || t('确认', 'Confirm')}
-            </button>
-          </div>
-        </form>
-      )}
-    </Sheet>
+    <>
+      <Sheet title={title} badge={<DirtyBadge dirty={dirty && !token} />} close={requestClose} busy={busy}>
+        {token ? (
+          <Reveal token={token} close={stableClose} />
+        ) : (
+          <form
+            onSubmit={(e) => void handle(e)}
+            onInput={() => setDirty(true)}
+            onChange={() => setDirty(true)}
+            autoComplete="off"
+            className="ws-stack"
+          >
+            <fieldset className="ws-stack" disabled={busy}>
+              {children}
+            </fieldset>
+            {danger && impacts && impacts.length > 0 && (
+              <div className="ui-impact-box">
+                <strong>{t('影响范围', 'Impact scope')}</strong>
+                <ul>
+                  {impacts.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {error && <ErrorBanner message={error} onDismiss={() => fail('')} />}
+            <div className="ws-actions">
+              <Button variant="secondary" onClick={requestClose} disabled={busy}>
+                {t('取消', 'Cancel')}
+              </Button>
+              <Button type="submit" loading={busy} variant={danger ? 'danger-solid' : 'primary'}>
+                {button || t('确认', 'Confirm')}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Sheet>
+      <ConfirmModal
+        open={confirmDiscard}
+        title={t('放弃未保存的更改？', 'Discard unsaved changes?')}
+        description={t('关闭表单将丢失当前尚未提交的修改。', 'Closing will discard your unsaved edits.')}
+        impacts={[t('当前输入的内容不会被保存', 'Entered fields will not be saved')]}
+        confirmLabel={t('放弃并关闭', 'Discard & close')}
+        onCancel={() => setConfirmDiscard(false)}
+        onConfirm={() => {
+          setConfirmDiscard(false);
+          setDirty(false);
+          close();
+        }}
+      />
+    </>
   );
 }
 export function Groups({

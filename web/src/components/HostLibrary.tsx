@@ -27,6 +27,7 @@ import {
 import { useLive } from './useLive';
 import { useI18n } from '../lib/i18n';
 import type { HostDto } from '../types';
+import { Button, EmptyState, ErrorBanner, Pagination, Select, Skeleton, StatusBadge } from '../ui';
 
 function matches(h: HostDto, query: string) {
   return [h.name, h.hostname, h.username, h.port, ...h.tags]
@@ -37,6 +38,9 @@ function matches(h: HostDto, query: string) {
 
 interface HostsProps {
   hosts: HostDto[];
+  loading?: boolean;
+  loadError?: string | null;
+  onRetry?: () => void;
   onFocusHostTerminal: (h: HostDto) => void;
   onAddHost: () => void;
   onProjects: (hostId: string) => void;
@@ -48,6 +52,7 @@ interface HostsProps {
   onOpenAi: (h: HostDto) => void;
   onEditHost: (h: HostDto) => void;
   onDeleteHost: (h: HostDto) => void;
+  onBatchDeleteHosts?: (hosts: HostDto[]) => void;
   onTestHost: (h: HostDto) => void;
   onDisconnectHost: (h: HostDto) => void;
 }
@@ -57,11 +62,15 @@ export function HostLibrary(p: HostsProps) {
   const zh = locale === 'zh';
   const [view, setView] = useState(localStorage.getItem('opslink-view') || 'grid');
   const { data, error } = useLive(p.hosts.length > 0);
-  const metrics = useMemo(() => new Map(data?.hosts.map((h) => [h.id, h])), [data]);
+  const metrics = useMemo(() => new Map((data?.hosts ?? []).map((h) => [h.id, h])), [data]);
   const [scope, setScope] = useState<'all' | 'live' | 'alerts' | 'stars'>('all');
   const [tag, setTag] = useState('');
   const [query, setQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'pinned' | 'name' | 'cpu' | 'status'>('pinned');
+  const [page, setPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [menu, setMenu] = useState('');
+  const pageSize = 12;
   const [stars, setStars] = useState<string[]>(() => {
     try {
       const ids = JSON.parse(localStorage.getItem('opslink-stars') || '[]');
@@ -134,15 +143,52 @@ export function HostLibrary(p: HostsProps) {
         (scope === 'stars' && pinned.has(h.id));
       return included && (!tag || h.tags.includes(tag)) && matches(h, query);
     })
-    .sort((a, b) => Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || a.name.localeCompare(b.name));
+    .sort((a, b) => {
+      if (sortBy === 'name') return a.name.localeCompare(b.name);
+      if (sortBy === 'cpu') {
+        const ca = metrics.get(a.id)?.cpu ?? -1;
+        const cb = metrics.get(b.id)?.cpu ?? -1;
+        return cb - ca || a.name.localeCompare(b.name);
+      }
+      if (sortBy === 'status') {
+        const sa = (metrics.get(a.id)?.alerts ? 2 : metrics.get(a.id)?.live ? 1 : 0);
+        const sb = (metrics.get(b.id)?.alerts ? 2 : metrics.get(b.id)?.live ? 1 : 0);
+        return sb - sa || a.name.localeCompare(b.name);
+      }
+      return Number(pinned.has(b.id)) - Number(pinned.has(a.id)) || a.name.localeCompare(b.name);
+    });
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const visibleHosts = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const selectedSet = useMemo(() => new Set(selectedIds.filter((id) => byId.has(id))), [selectedIds, byId]);
+  const selectedHosts = useMemo(
+    () => [...selectedSet].map((id) => byId.get(id)!).filter(Boolean),
+    [selectedSet, byId],
+  );
+  const toggleSelect = (id: string) =>
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const allVisibleSelected = visibleHosts.length > 0 && visibleHosts.every((h) => selectedSet.has(h.id));
   return (
     <main className="library">
+      {p.loadError && (
+        <div style={{ marginBottom: 14 }}>
+          <ErrorBanner
+            title={zh ? '主机列表加载失败' : 'Failed to load hosts'}
+            message={p.loadError}
+            onRetry={p.onRetry}
+          />
+        </div>
+      )}
+      {p.loading && !p.hosts.length && <Skeleton rows={4} label={zh ? '正在加载主机库…' : 'Loading hosts…'} />}
       {!!p.hosts.length && (
         <div className="inventory-filters">
           {groups.map(([k, Icon, label, count]) => (
             <button
               key={k}
-              onClick={() => setScope(k)}
+              onClick={() => {
+                setScope(k);
+                setPage(1);
+              }}
               disabled={!data && (k === 'alerts' || k === 'live')}
               aria-pressed={scope === k}
               data-warning={k === 'alerts' && !!data && !!count}
@@ -159,9 +205,13 @@ export function HostLibrary(p: HostsProps) {
         </div>
       )}
       {error && (
-        <small className="inventory-warning">
-          {zh ? '监控状态暂不可用，连接操作仍可用。' : 'Monitoring data unavailable. You can still connect.'}
-        </small>
+        <div style={{ marginBottom: 12 }}>
+          <ErrorBanner
+            tone="warning"
+            message={zh ? '监控状态暂不可用，连接操作仍可用。' : 'Monitoring data unavailable. You can still connect.'}
+            onRetry={p.onRetry}
+          />
+        </div>
       )}
       {!!p.hosts.length && (
         <div className="library-toolbar">
@@ -172,13 +222,17 @@ export function HostLibrary(p: HostsProps) {
               aria-label={zh ? '搜索主机' : 'Search hosts'}
               placeholder={zh ? '搜索主机、地址、用户或标签' : 'Search hosts, addresses, users or tags'}
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPage(1);
+              }}
             />
             {query ? (
               <button
                 aria-label={zh ? '清除搜索' : 'Clear search'}
                 onClick={() => {
                   setQuery('');
+                  setPage(1);
                   search.current?.focus();
                 }}
               >
@@ -194,7 +248,10 @@ export function HostLibrary(p: HostsProps) {
               <select
                 aria-label={zh ? '主机分组' : 'Host group'}
                 value={tag}
-                onChange={(e) => setTag(e.target.value)}
+                onChange={(e) => {
+                  setTag(e.target.value);
+                  setPage(1);
+                }}
               >
                 <option value="">{zh ? '所有分组' : 'All groups'}</option>
                 {tags.map(([v, n]) => (
@@ -206,6 +263,17 @@ export function HostLibrary(p: HostsProps) {
               <ChevronDown size={14} />
             </label>
           )}
+          <Select
+            aria-label={zh ? '排序方式' : 'Sort hosts'}
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as 'pinned' | 'name' | 'cpu' | 'status')}
+            style={{ width: 'auto' }}
+          >
+            <option value="pinned">{zh ? '置顶优先' : 'Pinned first'}</option>
+            <option value="name">{zh ? '按名称排序' : 'Sort by name'}</option>
+            <option value="cpu">{zh ? '按 CPU 负载' : 'Sort by CPU'}</option>
+            <option value="status">{zh ? '按告警/状态' : 'Sort by status'}</option>
+          </Select>
           <div className="view-switch">
             {(
               [
@@ -215,7 +283,7 @@ export function HostLibrary(p: HostsProps) {
             ).map(([id, Icon]) => (
               <button
                 key={id}
-                aria-label={id}
+                aria-label={id === 'grid' ? (zh ? '网格视图' : 'Grid view') : zh ? '列表视图' : 'List view'}
                 data-active={view === id}
                 onClick={() => {
                   setView(id);
@@ -226,15 +294,55 @@ export function HostLibrary(p: HostsProps) {
               </button>
             ))}
           </div>
-          <button className="btn-accent" onClick={p.onAddHost}>
-            <Plus size={16} />
+          <Button variant="primary" icon={<Plus size={15} />} onClick={p.onAddHost}>
             {t('sidebar.addHost')}
-          </button>
+          </Button>
+        </div>
+      )}
+      {selectedHosts.length > 0 && (
+        <div className="ui-batch-bar" role="region" aria-label={zh ? '批量操作' : 'Batch actions'}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={allVisibleSelected}
+              onChange={(e) =>
+                setSelectedIds(e.target.checked ? visibleHosts.map((h) => h.id) : [])
+              }
+            />
+            <strong>{zh ? `已选择 ${selectedHosts.length} 台主机` : `${selectedHosts.length} host(s) selected`}</strong>
+          </label>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <Button
+              size="sm"
+              icon={<PlugZap size={13} />}
+              onClick={() => {
+                selectedHosts.forEach((h) => p.onTestHost(h));
+              }}
+            >
+              {zh ? '批量测试连接' : 'Test selected'}
+            </Button>
+            {p.onBatchDeleteHosts && (
+              <Button
+                size="sm"
+                variant="danger"
+                icon={<Trash2 size={13} />}
+                onClick={() => {
+                  p.onBatchDeleteHosts!(selectedHosts);
+                  setSelectedIds([]);
+                }}
+              >
+                {zh ? '批量删除' : 'Delete selected'}
+              </Button>
+            )}
+            <Button size="sm" variant="ghost" onClick={() => setSelectedIds([])}>
+              {zh ? '取消选择' : 'Clear'}
+            </Button>
+          </div>
         </div>
       )}
       <section>
         <div className={'host-tiles ' + view}>
-          {filtered.map((h) => {
+          {visibleHosts.map((h) => {
             const metric = metrics.get(h.id);
             const star = pinned.has(h.id);
             const test = p.testResults[h.id];
@@ -247,6 +355,13 @@ export function HostLibrary(p: HostsProps) {
                 style={{ zIndex: menu === h.id ? 3 : undefined }}
               >
                 <div className="host-heading">
+                  <input
+                    type="checkbox"
+                    aria-label={(zh ? '选择主机 ' : 'Select host ') + h.name}
+                    checked={selectedSet.has(h.id)}
+                    onChange={() => toggleSelect(h.id)}
+                    style={{ flexShrink: 0, cursor: 'pointer' }}
+                  />
                   <button
                     className="host-connect"
                     title={
@@ -392,60 +507,51 @@ export function HostLibrary(p: HostsProps) {
                   </button>
                 </footer>
                 {p.testingHostId === h.id ? (
-                  <p>{t('common.testing')}</p>
+                  <StatusBadge status="running" label={t('common.testing')} />
                 ) : (
-                  test && <p className={test.ok ? 'text-accent' : 'text-rose-400'}>{test.text}</p>
+                  test && (
+                    <StatusBadge
+                      status={test.ok ? 'success' : 'failed'}
+                      label={test.text}
+                    />
+                  )
                 )}
               </article>
             );
           })}
         </div>
-        {!filtered.length && (
-          <div className="library-empty">
-            <div className="server-stack">
-              {[0, 1, 2].map((n) => (
-                <div key={n}>
-                  <i />
-                  <i />
-                  <span />
-                </div>
-              ))}
-            </div>
-            <h3>{p.hosts.length ? t('sidebar.noMatch') : zh ? '添加第一台主机' : 'Add your first host'}</h3>
-            <p>
-              {p.hosts.length
+        <Pagination page={safePage} pageSize={pageSize} total={filtered.length} onPageChange={setPage} />
+        {!p.loading && !filtered.length && (
+          <EmptyState
+            icon={<Server size={22} />}
+            title={p.hosts.length ? t('sidebar.noMatch') : zh ? '添加第一台主机' : 'Add your first host'}
+            description={
+              p.hosts.length
                 ? zh
-                  ? '试试其他关键词或分组。'
-                  : 'Try another search or group.'
+                  ? '试试其他关键词或分组筛选条件。'
+                  : 'Try another search query or group filter.'
                 : zh
-                  ? '保存 SSH 连接后，即可打开终端、管理文件或查看监控。'
-                  : 'Save an SSH connection to open a terminal, manage files and monitor resources.'}
-            </p>
-            <button
-              className="btn-accent"
-              onClick={() => {
-                if (!p.hosts.length) p.onAddHost();
-                else {
-                  setQuery('');
-                  setScope('all');
-                  setTag('');
-                }
-              }}
-            >
-              {p.hosts.length ? (
-                zh ? (
-                  '清除筛选'
-                ) : (
-                  'Reset'
-                )
-              ) : (
-                <>
-                  <Plus size={16} />
-                  {t('sidebar.addHost')}
-                </>
-              )}
-            </button>
-          </div>
+                  ? '保存 SSH 连接后，即可打开终端、管理文件、部署项目或查看实时监控。'
+                  : 'Save an SSH connection to open terminals, manage files, deploy projects, and monitor resources.'
+            }
+            actions={
+              <Button
+                variant="primary"
+                icon={p.hosts.length ? undefined : <Plus size={15} />}
+                onClick={() => {
+                  if (!p.hosts.length) p.onAddHost();
+                  else {
+                    setQuery('');
+                    setScope('all');
+                    setTag('');
+                    setPage(1);
+                  }
+                }}
+              >
+                {p.hosts.length ? (zh ? '清除筛选' : 'Reset filters') : t('sidebar.addHost')}
+              </Button>
+            }
+          />
         )}
       </section>
     </main>

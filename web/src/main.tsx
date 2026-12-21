@@ -5,13 +5,16 @@ import './layout.css';
 import './studio.css';
 import { ThemeProvider } from './lib/themes';
 import { I18nProvider } from './lib/i18n';
+import { ToastProvider } from './ui';
 import App from './App';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ThemeProvider>
       <I18nProvider>
-        <App />
+        <ToastProvider>
+          <App />
+        </ToastProvider>
       </I18nProvider>
     </ThemeProvider>
   </StrictMode>,

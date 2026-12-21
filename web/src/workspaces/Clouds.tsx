@@ -18,6 +18,7 @@ import {
   type Space,
 } from './shared';
 import { request } from '../lib/api';
+import { Button, EmptyState, Pagination, SearchInput, Select } from '../ui';
 
 type Provider = {
   provider: string;
@@ -266,6 +267,12 @@ export function Clouds() {
   const [otherSpaces, setOtherSpaces] = useState<Space[]>([]);
   const [shareWs, setShareWs] = useState('');
   const [shareGroups, setShareGroups] = useState<{ id: string; name: string }[]>([]);
+  const [query, setQuery] = useState('');
+  const [providerFilter, setProviderFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [sortBy, setSortBy] = useState<'name' | 'provider' | 'resources'>('name');
+  const [page, setPage] = useState(1);
+  const pageSize = 8;
   const account = dialog?.account;
   const action = dialog?.action || '';
   const provider =
@@ -516,8 +523,121 @@ export function Clouds() {
               ))}
             </div>
           </section>
-          {!data.accounts.length && <Empty>{t('还没有接入云账户。', 'No cloud accounts connected.')}</Empty>}
-          {data.accounts.map((a) => {
+          {!data.accounts.length && (
+            <EmptyState
+              icon={<Cloud size={22} />}
+              title={t('还没有接入云账户', 'No cloud accounts connected')}
+              description={t(
+                '添加 Cloudflare、阿里云、腾讯云或 Netcup 账户，即可同步云资源并通过 MCP cloud_api_call 统一调用。',
+                'Connect Cloudflare, Aliyun, Tencent, or Netcup accounts to sync inventory and call cloud APIs via MCP.',
+              )}
+              actions={
+                manage ? (
+                  <Button
+                    variant="primary"
+                    icon={<Plus size={15} />}
+                    disabled={!space.groups.length || !auth.vault_unlocked}
+                    onClick={() => show({ action: 'create' })}
+                  >
+                    {labels.create}
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
+          {data.accounts.length > 0 && (() => {
+            const filteredAccounts = data.accounts
+              .filter((a) => {
+                const q = query.trim().toLowerCase();
+                if (q && ![a.name, a.provider, a.account_id, a.region, a.id].join(' ').toLowerCase().includes(q)) {
+                  return false;
+                }
+                if (providerFilter && a.provider !== providerFilter) return false;
+                if (statusFilter === 'enabled' && !a.enabled) return false;
+                if (statusFilter === 'disabled' && a.enabled) return false;
+                if (statusFilter === 'shared' && !a.shared) return false;
+                if (statusFilter === 'unattended' && !a.delegated) return false;
+                return true;
+              })
+              .sort((a, b) => {
+                if (sortBy === 'provider') return a.provider.localeCompare(b.provider) || a.name.localeCompare(b.name);
+                if (sortBy === 'resources') return b.count - a.count || a.name.localeCompare(b.name);
+                return a.name.localeCompare(b.name);
+              });
+            const safePage = Math.min(page, Math.max(1, Math.ceil(filteredAccounts.length / pageSize)));
+            const visibleAccounts = filteredAccounts.slice((safePage - 1) * pageSize, safePage * pageSize);
+            return (
+              <>
+                <div className="ui-toolbar">
+                  <SearchInput
+                    value={query}
+                    onChange={(v) => {
+                      setQuery(v);
+                      setPage(1);
+                    }}
+                    placeholder={t('搜索账户名、云厂商、Account ID 或区域', 'Search account name, provider, ID, or region')}
+                  />
+                  <Select
+                    aria-label={t('按云厂商筛选', 'Filter by provider')}
+                    value={providerFilter}
+                    onChange={(e) => {
+                      setProviderFilter(e.target.value);
+                      setPage(1);
+                    }}
+                    style={{ width: 'auto' }}
+                  >
+                    <option value="">{t('全部厂商', 'All providers')}</option>
+                    {data.providers.map((p) => (
+                      <option key={p.provider} value={p.provider}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label={t('按状态筛选', 'Filter by status')}
+                    value={statusFilter}
+                    onChange={(e) => {
+                      setStatusFilter(e.target.value);
+                      setPage(1);
+                    }}
+                    style={{ width: 'auto' }}
+                  >
+                    <option value="">{t('全部状态', 'All states')}</option>
+                    <option value="enabled">{t('已启用', 'Enabled')}</option>
+                    <option value="disabled">{t('已停用', 'Disabled')}</option>
+                    <option value="unattended">{t('独立调用已开启', 'Unattended enabled')}</option>
+                    <option value="shared">{t('跨空间共享', 'Shared references')}</option>
+                  </Select>
+                  <Select
+                    aria-label={t('排序方式', 'Sort accounts')}
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as 'name' | 'provider' | 'resources')}
+                    style={{ width: 'auto' }}
+                  >
+                    <option value="name">{t('按名称排序', 'Sort by name')}</option>
+                    <option value="provider">{t('按厂商排序', 'Sort by provider')}</option>
+                    <option value="resources">{t('按资源数排序', 'Sort by resources')}</option>
+                  </Select>
+                </div>
+                {!filteredAccounts.length && (
+                  <EmptyState
+                    title={t('无匹配的云账户', 'No matching cloud accounts')}
+                    description={t('请调整搜索关键字或筛选条件。', 'Try adjusting your search or filters.')}
+                    actions={
+                      <Button
+                        onClick={() => {
+                          setQuery('');
+                          setProviderFilter('');
+                          setStatusFilter('');
+                          setPage(1);
+                        }}
+                      >
+                        {t('重置筛选', 'Reset filters')}
+                      </Button>
+                    }
+                  />
+                )}
+                {visibleAccounts.map((a) => {
             const expired = a.expires && a.expires * 1000 <= Date.now();
             const isShared = Boolean(a.shared);
             const actions = isShared
@@ -640,6 +760,15 @@ export function Clouds() {
               </section>
             );
           })}
+                <Pagination
+                  page={safePage}
+                  pageSize={pageSize}
+                  total={filteredAccounts.length}
+                  onPageChange={setPage}
+                />
+              </>
+            );
+          })()}
         </>
       )}
       {account && action === 'items' && <Items account={account} close={close} />}
@@ -662,7 +791,29 @@ export function Clouds() {
             reload();
           }}
           title={labels[action] + (account ? ' · ' + account.name : '')}
-          danger={['remove', 'grant', 'disable', 'unshare'].includes(action)}
+          danger={['remove', 'grant', 'disable', 'unshare', 'revoke'].includes(action)}
+          impacts={
+            action === 'remove' && account
+              ? [
+                  t(`移除云账户：${account.name} (${account.provider})`, `Remove cloud account: ${account.name} (${account.provider})`),
+                  t(`清除关联的 ${account.count} 条本地资源缓存与 ${account.shares?.length ?? 0} 条跨空间引用`, `Delete ${account.count} cached resources and ${account.shares?.length ?? 0} workspace shares`),
+                  t('不会删除云端真实资源，但所有依赖该账户的 API 调用将失效', 'Remote cloud resources remain intact, but API calls using this account will fail'),
+                ]
+              : action === 'disable' && account
+                ? [
+                    t(`立即停用 ${account.name}，阻止同步与 MCP / REST API 调用`, `Disable ${account.name}, blocking sync and MCP / REST calls`),
+                    t('将撤销当前账户的后台独立调用授权', 'Revokes existing unattended delegation'),
+                  ]
+                : action === 'unshare' && dialog.targetWs
+                  ? [
+                      t(`工作空间 ${dialog.targetWs} 将立即失去对此云账户的访问权`, `Workspace ${dialog.targetWs} immediately loses access`),
+                    ]
+                  : action === 'revoke' && account
+                    ? [
+                        t(`关闭 ${account.name} 的锁库独立调用；保险库锁定后 API 密钥将无法使用此账户`, `Disables unattended execution for ${account.name} while vault is locked`),
+                      ]
+                    : undefined
+          }
         >
           {messages[action] && <p>{messages[action]}</p>}
           {action === 'share' && account && (

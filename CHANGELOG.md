@@ -1,5 +1,11 @@
 # 变更记录
 
+## 3.0.7
+
+- 纯前端 UI 与交互规范统一升级（零后端业务逻辑、API 契约、权限模型及监控采集变动）。
+- 统一设计系统（`web/src/ui/tokens.css` 与 `web/src/ui/index.tsx`）：沉淀全局布局、字号层级、间距、语义色（primary / success / warning / danger / info / neutral）、深浅 5 主题 WCAG AA 对比度修正（`sunset` / `daylight` 次级文本提升至 >= 4.5:1）与 375px 移动端响应式规范；抽离并全站复用 `Button`、`Input`、`Select`、`FormField`、`Table`、`Modal`、`ConfirmModal`（含影响范围清单）、`Drawer`、`StatusBadge`、`EmptyState`、`ErrorBanner`、`PermissionBanner`、`Skeleton`、`TaskProgress`、`Toast`、`useDirtyGuard` / `DirtyBadge`、`SearchInput`、`Pagination`、`PageHeader`。
+- 统一全站 8 大核心页面（主机库、云服务中心、项目与部署、Compose、工作空间、API 与客户端、运维中心、终端 / SFTP）交互规范：列表补齐搜索 / 筛选 / 排序 / 分页 / 批量操作 / 骨架屏 / 空状态 / 错误重试；表单统一前端校验、未保存离开提醒（dirty guard）与防重复提交；全面替换残留原生 `window.confirm` 为带影响范围说明的 `ConfirmModal`；补齐 Tab 焦点环、Esc 关闭弹窗 / 抽屉、Enter 提交及关键控件 `aria-*` 属性。
+
 ## 3.0.6
 
 - 导航与云凭据彻底收口：左侧导航与页面标题将「项目与密钥 / Projects & secrets」更名为「项目与部署 / Projects」；新增 schema v25（`ws_cloud_shares` 跨工作空间引用共享表 + `cloud_key_migrations` 可回滚迁移账本），支持经明确授权的跨空间引用共享（不重复存储密钥、严控 workspace 隔离）及旧版 Cloudflare 凭据的幂等/可重复/可回滚迁移（不合并不同 Token）。

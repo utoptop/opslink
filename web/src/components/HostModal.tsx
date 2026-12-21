@@ -3,6 +3,7 @@ import { FileKey2, KeyRound, ShieldCheck, Trash2, Upload, X } from 'lucide-react
 import { api, ApiError } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { AuthType, HostDto } from '../types';
+import { Button, ConfirmModal, DirtyBadge, ErrorBanner, Modal, useDirtyGuard, useToast } from '../ui';
 
 interface HostModalProps {
   hosts: HostDto[];
@@ -12,7 +13,9 @@ interface HostModalProps {
 }
 
 export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const zh = locale === 'zh';
+  const toast = useToast();
   const [name, setName] = useState(editing?.name ?? '');
   const [hostname, setHostname] = useState(editing?.hostname ?? '');
   const [port, setPort] = useState(String(editing?.port ?? 22));
@@ -32,7 +35,35 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
   const [notes, setNotes] = useState(editing?.notes ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [knownHostCleared, setKnownHostCleared] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmResetKey, setConfirmResetKey] = useState(false);
+
+  const dirty =
+    name !== (editing?.name ?? '') ||
+    hostname !== (editing?.hostname ?? '') ||
+    port !== String(editing?.port ?? 22) ||
+    username !== (editing?.username ?? 'root') ||
+    authType !== (editing?.auth_type ?? 'private_key') ||
+    password !== '' ||
+    privateKey !== '' ||
+    passphrase !== '' ||
+    clearPassphrase ||
+    jumpHostId !== (editing?.jump_host_id ?? '') ||
+    tagsText !== (editing?.tags.join(', ') ?? '') ||
+    notes !== (editing?.notes ?? '');
+
+  useDirtyGuard(dirty);
+
+  const requestClose = () => {
+    if (busy) return;
+    if (dirty) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onClose();
+  };
 
   const jumpCandidates = hosts.filter((h) => h.id !== editing?.id);
 
@@ -70,11 +101,25 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setError(null);
-
+    const nextErrs: Record<string, string> = {};
+    if (!name.trim()) nextErrs.name = zh ? '请输入主机名称' : 'Host name is required';
+    if (!username.trim()) nextErrs.username = zh ? '请输入用户名' : 'Username is required';
+    if (!hostname.trim()) nextErrs.hostname = zh ? '请输入主机地址' : 'Hostname is required';
     const parsedPort = Number.parseInt(port, 10);
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      setError(t('hostModal.errPort'));
+      nextErrs.port = t('hostModal.errPort');
+    }
+    if (authType === 'password' && !editing?.has_password && !password) {
+      nextErrs.auth = zh ? '请输入 SSH 登录密码' : 'Password is required';
+    }
+    if (authType === 'private_key' && !editing?.has_private_key && !privateKey.trim()) {
+      nextErrs.auth = zh ? '请粘贴或上传 SSH 私钥' : 'SSH private key is required';
+    }
+    setFieldErrors(nextErrs);
+    if (Object.keys(nextErrs).length > 0) {
+      setError(Object.values(nextErrs)[0]);
       return;
     }
 
@@ -103,8 +148,10 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
     try {
       if (editing) {
         await api.updateHost(editing.id, payload);
+        toast.push(zh ? `已保存主机「${payload.name}」` : `Saved host "${payload.name}"`, 'success');
       } else {
         await api.createHost(payload);
+        toast.push(zh ? `已创建主机「${payload.name}」` : `Created host "${payload.name}"`, 'success');
       }
       onSaved();
     } catch (err) {
@@ -128,54 +175,67 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
-      <div className="surface-modal flex max-h-[90vh] w-full max-w-xl flex-col rounded-2xl">
-        <div className="flex items-center justify-between border-b border-subtle px-6 py-4">
-          <h2 className="text-base font-semibold text-primary">
-            {editing ? t('hostModal.editTitle', { name: editing.name }) : t('hostModal.addTitle')}
-          </h2>
-          <button
-            onClick={onClose}
-            className="hover-elevated rounded-lg p-1.5 text-muted hover:text-primary"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-4 overflow-y-auto px-6 py-5 text-xs">
-          <div className="grid grid-cols-2 gap-3">
+    <>
+      <Modal
+        open
+        busy={busy}
+        onClose={requestClose}
+        title={
+          <>
+            <span>{editing ? t('hostModal.editTitle', { name: editing.name }) : t('hostModal.addTitle')}</span>
+            <DirtyBadge dirty={dirty} />
+          </>
+        }
+      >
+        <form id="host-modal-form" onSubmit={handleSubmit} noValidate className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block font-medium text-secondary">{t('hostModal.name')} *</label>
               <input
                 required
+                aria-invalid={Boolean(fieldErrors.name) || undefined}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setFieldErrors((p) => ({ ...p, name: '' }));
+                }}
                 placeholder="prod-eu-1"
                 className="input-themed w-full rounded-xl px-3 py-2"
               />
+              {fieldErrors.name && <span className="ui-field-error">{fieldErrors.name}</span>}
             </div>
             <div>
               <label className="mb-1 block font-medium text-secondary">{t('hostModal.username')} *</label>
               <input
                 required
+                aria-invalid={Boolean(fieldErrors.username) || undefined}
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => {
+                  setUsername(e.target.value);
+                  setFieldErrors((p) => ({ ...p, username: '' }));
+                }}
                 placeholder="root"
                 className="input-themed font-mono-code w-full rounded-xl px-3 py-2"
               />
+              {fieldErrors.username && <span className="ui-field-error">{fieldErrors.username}</span>}
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="sm:col-span-2">
               <label className="mb-1 block font-medium text-secondary">{t('hostModal.hostname')} *</label>
               <input
                 required
+                aria-invalid={Boolean(fieldErrors.hostname) || undefined}
                 value={hostname}
-                onChange={(e) => setHostname(e.target.value)}
+                onChange={(e) => {
+                  setHostname(e.target.value);
+                  setFieldErrors((p) => ({ ...p, hostname: '' }));
+                }}
                 placeholder="10.0.0.12 / server.example.com"
                 className="input-themed font-mono-code w-full rounded-xl px-3 py-2"
               />
+              {fieldErrors.hostname && <span className="ui-field-error">{fieldErrors.hostname}</span>}
             </div>
             <div>
               <label className="mb-1 block font-medium text-secondary">{t('hostModal.port')} *</label>
@@ -184,10 +244,15 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
                 type="number"
                 min={1}
                 max={65535}
+                aria-invalid={Boolean(fieldErrors.port) || undefined}
                 value={port}
-                onChange={(e) => setPort(e.target.value)}
+                onChange={(e) => {
+                  setPort(e.target.value);
+                  setFieldErrors((p) => ({ ...p, port: '' }));
+                }}
                 className="input-themed font-mono-code w-full rounded-xl px-3 py-2"
               />
+              {fieldErrors.port && <span className="ui-field-error">{fieldErrors.port}</span>}
             </div>
           </div>
 
@@ -404,46 +469,62 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
                   {editing.known_host.fingerprint}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={handleClearKnownHost}
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() => setConfirmResetKey(true)}
                 disabled={busy}
-                className="flex shrink-0 items-center gap-1 rounded-lg border border-subtle px-2.5 py-1 text-[11px] text-secondary hover:border-rose-500/50 hover:text-rose-400"
+                icon={<Trash2 size={13} />}
               >
-                <Trash2 className="h-3 w-3" />
                 {t('hostModal.resetKey')}
-              </button>
+              </Button>
             </div>
           )}
 
-          {error && (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-400">
-              {error}
-            </div>
-          )}
+          {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
 
           <div className="flex items-center justify-end gap-2 border-t border-subtle pt-4">
-            <button
-              type="button"
-              onClick={onClose}
-              className="hover-elevated rounded-xl border border-subtle bg-panel px-4 py-2 font-medium text-secondary"
-            >
+            <Button variant="secondary" disabled={busy} onClick={requestClose}>
               {t('common.cancel')}
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="btn-accent rounded-xl px-4 py-2 font-semibold disabled:opacity-60"
-            >
+            </Button>
+            <Button type="submit" variant="primary" loading={busy}>
               {busy
                 ? t('hostModal.saving')
                 : editing
                   ? t('hostModal.saveChanges')
                   : t('hostModal.createHost')}
-            </button>
+            </Button>
           </div>
         </form>
-      </div>
-    </div>
+      </Modal>
+      <ConfirmModal
+        open={confirmDiscard}
+        title={zh ? '放弃未保存的更改？' : 'Discard unsaved changes?'}
+        description={zh ? '当前主机表单存在尚未保存的修改。' : 'You have unsaved changes in this host form.'}
+        impacts={[zh ? '关闭后未提交的表单字段将丢失' : 'Unsaved form fields will be lost']}
+        confirmLabel={zh ? '放弃并关闭' : 'Discard & close'}
+        onCancel={() => setConfirmDiscard(false)}
+        onConfirm={() => {
+          setConfirmDiscard(false);
+          onClose();
+        }}
+      />
+      <ConfirmModal
+        open={confirmResetKey}
+        title={zh ? '重置受信任 SSH 主机指纹？' : 'Reset trusted SSH host fingerprint?'}
+        description={editing ? `${editing.name} (${editing.hostname}:${editing.port})` : undefined}
+        impacts={[
+          zh ? '清除已记录的 TOFU 主机公钥指纹' : 'Clears stored TOFU host key fingerprint',
+          zh ? '下次连接将重新校验并锁定新指纹，无人值守 SSH 授权需重新确认' : 'Next connection re-pins the host key; unattended SSH grants must be re-verified',
+        ]}
+        confirmLabel={zh ? '确认重置' : 'Reset fingerprint'}
+        busy={busy}
+        onCancel={() => setConfirmResetKey(false)}
+        onConfirm={async () => {
+          await handleClearKnownHost();
+          setConfirmResetKey(false);
+        }}
+      />
+    </>
   );
 }

@@ -16,6 +16,7 @@ import {
   type Service,
   type Key,
 } from './shared';
+import { Button, EmptyState, Pagination, SearchInput, Select } from '../ui';
 
 const delegatable = [
   'inventory.read',
@@ -77,6 +78,12 @@ export function Access({ keys }: { keys: boolean }) {
   const [dialog, show] = useState<Action>();
   const [service, select] = useState('');
   const [inviting, invite] = useState(true);
+  const [keyQuery, setKeyQuery] = useState('');
+  const [keyStatus, setKeyStatus] = useState('');
+  const [keySort, setKeySort] = useState<'name' | 'expires' | 'last_used'>('name');
+  const [keyPage, setKeyPage] = useState(1);
+  const [pickedKeys, setPickedKeys] = useState<string[]>([]);
+  const keyPageSize = 8;
   const services = space.services.filter((s) => !s.disabled);
   const expired = (k: Key) => k.expired ?? k.expires * 1000 <= Date.now();
   const inactive = space.keys.filter((k) => k.revoked || expired(k)).slice(0, 100);
@@ -313,67 +320,208 @@ export function Access({ keys }: { keys: boolean }) {
               )}{' '}
               <code>/api/v1{url}</code>
             </p>
-            {space.keys.map((k) => {
-              const svc = space.services.find((s) => s.id === k.service_id);
-              const status = k.revoked
-                ? 'revoked'
-                : expired(k)
-                  ? 'expired'
-                  : k.disabled || !svc || svc.disabled
-                    ? 'disabled'
-                    : 'active';
+            {(() => {
+              const filteredKeys = space.keys
+                .filter((k) => {
+                  const svc = space.services.find((s) => s.id === k.service_id);
+                  const st = k.revoked
+                    ? 'revoked'
+                    : expired(k)
+                      ? 'expired'
+                      : k.disabled || !svc || svc.disabled
+                        ? 'disabled'
+                        : 'active';
+                  if (keyStatus && st !== keyStatus) return false;
+                  const q = keyQuery.trim().toLowerCase();
+                  if (q && ![k.name, k.hint, svc?.name || '', ...k.permissions].join(' ').toLowerCase().includes(q)) {
+                    return false;
+                  }
+                  return true;
+                })
+                .sort((a, b) => {
+                  if (keySort === 'expires') return a.expires - b.expires;
+                  if (keySort === 'last_used') return (b.last_used || 0) - (a.last_used || 0);
+                  return a.name.localeCompare(b.name);
+                });
+              const safePage = Math.min(keyPage, Math.max(1, Math.ceil(filteredKeys.length / keyPageSize)));
+              const visibleKeys = filteredKeys.slice((safePage - 1) * keyPageSize, safePage * keyPageSize);
+              const pickedInactive = inactive.filter((k) => pickedKeys.includes(k.id));
               return (
-                <div className="ws-line" key={k.id}>
-                  <div className="ws-grow">
-                    <h3>
-                      {k.name}
-                      <code>{k.hint}…</code>
-                      <Status value={status} />
-                    </h3>
-                    <p>
-                      {svc?.name} · {groupNames(k.group_ids)} ·{' '}
-                      {k.host_ids.join(', ') || t('动态范围', 'Dynamic scope')}
-                    </p>
-                    <p>{k.permissions.join(' · ')}</p>
-                    {(k.permissions.includes('cloud.read') || k.permissions.includes('cloud.write')) && (
-                      <small style={{ display: 'block', marginBottom: '0.2rem' }}>
-                        {t('生效云 MCP 工具', 'Effective cloud MCP tools')}:{' '}
-                        <code>
-                          {[
-                            ...(k.permissions.includes('cloud.read') ? ['cloud_accounts_list'] : []),
-                            'cloud_api_call',
-                          ].join(' · ')}
-                        </code>
-                      </small>
-                    )}
-                    <small>
-                      {t('到期', 'Expires')} {date(k.expires)} · {t('上次调用', 'Last used')}{' '}
-                      {date(k.last_used)}
-                      {(k.overlap_until || 0) > Date.now() / 1000 &&
-                        ' · ' + t('旧密钥失效', 'Old token expires') + ' ' + date(k.overlap_until)}
-                    </small>
-                  </div>
-                  {k.revoked || expired(k) ? (
-                    <button onClick={() => show({ kind: 'token', key: k, action: 'delete' })}>
-                      <Trash2 size={15} />
-                      {names.delete}
-                    </button>
-                  ) : (
-                    <div className="ws-row">
-                      {[
-                        ...(status === 'active' ? ['edit', 'rotate'] : []),
-                        ...(svc && !svc.disabled ? [k.disabled ? 'enable' : 'disable'] : []),
-                        'revoke',
-                      ].map((a) => (
-                        <button key={a} onClick={() => show({ kind: 'token', key: k, action: a })}>
-                          {names[a]}
-                        </button>
-                      ))}
+                <>
+                  {space.keys.length > 0 && (
+                    <div className="ui-toolbar">
+                      <SearchInput
+                        value={keyQuery}
+                        onChange={(v) => {
+                          setKeyQuery(v);
+                          setKeyPage(1);
+                        }}
+                        placeholder={t('搜索密钥名称、前缀或权限', 'Search key name, prefix, or scope')}
+                      />
+                      <Select
+                        aria-label={t('按状态筛选密钥', 'Filter keys by status')}
+                        value={keyStatus}
+                        onChange={(e) => {
+                          setKeyStatus(e.target.value);
+                          setKeyPage(1);
+                        }}
+                        style={{ width: 'auto' }}
+                      >
+                        <option value="">{t('全部状态', 'All states')}</option>
+                        <option value="active">{t('有效', 'Active')}</option>
+                        <option value="disabled">{t('已停用', 'Disabled')}</option>
+                        <option value="revoked">{t('已撤销', 'Revoked')}</option>
+                        <option value="expired">{t('已过期', 'Expired')}</option>
+                      </Select>
+                      <Select
+                        aria-label={t('排序方式', 'Sort keys')}
+                        value={keySort}
+                        onChange={(e) => setKeySort(e.target.value as 'name' | 'expires' | 'last_used')}
+                        style={{ width: 'auto' }}
+                      >
+                        <option value="name">{t('按名称排序', 'Sort by name')}</option>
+                        <option value="expires">{t('按到期时间', 'Sort by expiry')}</option>
+                        <option value="last_used">{t('按最近调用', 'Sort by last used')}</option>
+                      </Select>
                     </div>
                   )}
-                </div>
+                  {pickedInactive.length > 0 && (
+                    <div className="ui-batch-bar">
+                      <strong>
+                        {t(
+                          `已选 ${pickedInactive.length} 把可清理密钥`,
+                          `${pickedInactive.length} inactive key(s) selected`,
+                        )}
+                      </strong>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          icon={<Trash2 size={13} />}
+                          onClick={() => {
+                            show({ kind: 'cleanup', keys: pickedInactive });
+                            setPickedKeys([]);
+                          }}
+                        >
+                          {t('批量删除', 'Delete selected')}
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => setPickedKeys([])}>
+                          {t('取消选择', 'Clear')}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                  {!space.keys.length ? (
+                    <EmptyState
+                      icon={<KeyRound size={22} />}
+                      title={t('暂无工作空间 API 密钥', 'No workspace API keys yet')}
+                      description={t(
+                        '先创建服务账户，再为自动化脚本或 AI 客户端签发受限作用域的 ows_ 密钥。',
+                        'Create a service account first, then issue scoped ows_ keys for scripts or AI clients.',
+                      )}
+                    />
+                  ) : !filteredKeys.length ? (
+                    <EmptyState
+                      title={t('无匹配的 API 密钥', 'No matching API keys')}
+                      actions={
+                        <Button
+                          onClick={() => {
+                            setKeyQuery('');
+                            setKeyStatus('');
+                            setKeyPage(1);
+                          }}
+                        >
+                          {t('重置筛选', 'Reset filters')}
+                        </Button>
+                      }
+                    />
+                  ) : (
+                    <>
+                      {visibleKeys.map((k) => {
+                        const svc = space.services.find((s) => s.id === k.service_id);
+                        const status = k.revoked
+                          ? 'revoked'
+                          : expired(k)
+                            ? 'expired'
+                            : k.disabled || !svc || svc.disabled
+                              ? 'disabled'
+                              : 'active';
+                        const isInactive = Boolean(k.revoked || expired(k));
+                        return (
+                          <div className="ws-line" key={k.id}>
+                            {isInactive && (
+                              <input
+                                type="checkbox"
+                                aria-label={t(`选择密钥 ${k.name}`, `Select key ${k.name}`)}
+                                checked={pickedKeys.includes(k.id)}
+                                onChange={() =>
+                                  setPickedKeys((prev) =>
+                                    prev.includes(k.id) ? prev.filter((x) => x !== k.id) : [...prev, k.id],
+                                  )
+                                }
+                              />
+                            )}
+                            <div className="ws-grow">
+                              <h3>
+                                {k.name}
+                                <code>{k.hint}…</code>
+                                <Status value={status} />
+                              </h3>
+                              <p>
+                                {svc?.name} · {groupNames(k.group_ids)} ·{' '}
+                                {k.host_ids.join(', ') || t('动态范围', 'Dynamic scope')}
+                              </p>
+                              <p>{k.permissions.join(' · ')}</p>
+                              {(k.permissions.includes('cloud.read') || k.permissions.includes('cloud.write')) && (
+                                <small style={{ display: 'block', marginBottom: '0.2rem' }}>
+                                  {t('生效云 MCP 工具', 'Effective cloud MCP tools')}:{' '}
+                                  <code>
+                                    {[
+                                      ...(k.permissions.includes('cloud.read') ? ['cloud_accounts_list'] : []),
+                                      'cloud_api_call',
+                                    ].join(' · ')}
+                                  </code>
+                                </small>
+                              )}
+                              <small>
+                                {t('到期', 'Expires')} {date(k.expires)} · {t('上次调用', 'Last used')}{' '}
+                                {date(k.last_used)}
+                                {(k.overlap_until || 0) > Date.now() / 1000 &&
+                                  ' · ' + t('旧密钥失效', 'Old token expires') + ' ' + date(k.overlap_until)}
+                              </small>
+                            </div>
+                            {isInactive ? (
+                              <button onClick={() => show({ kind: 'token', key: k, action: 'delete' })}>
+                                <Trash2 size={15} />
+                                {names.delete}
+                              </button>
+                            ) : (
+                              <div className="ws-row">
+                                {[
+                                  ...(status === 'active' ? ['edit', 'rotate'] : []),
+                                  ...(svc && !svc.disabled ? [k.disabled ? 'enable' : 'disable'] : []),
+                                  'revoke',
+                                ].map((a) => (
+                                  <button key={a} onClick={() => show({ kind: 'token', key: k, action: a })}>
+                                    {names[a]}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                      <Pagination
+                        page={safePage}
+                        pageSize={keyPageSize}
+                        total={filteredKeys.length}
+                        onPageChange={setKeyPage}
+                      />
+                    </>
+                  )}
+                </>
               );
-            })}
+            })()}
           </section>
         </>
       )}
@@ -383,6 +531,19 @@ export function Access({ keys }: { keys: boolean }) {
           close={() => show(undefined)}
           submit={submit}
           danger={dialog.kind === 'cleanup' || ['disable', 'remove', 'revoke', 'delete'].includes(action)}
+          impacts={
+            dialog.kind === 'cleanup'
+              ? [
+                  t(`永久删除 ${dialog.keys.length} 把已撤销/过期密钥`, `Permanently delete ${dialog.keys.length} inactive key(s)`),
+                  t('历史审计日志与计划记录将继续保留', 'Audit logs and plan records are preserved'),
+                ]
+              : ['revoke', 'disable', 'delete', 'remove'].includes(action)
+                ? [
+                    t('目标凭据或成员将立即失去当前工作空间的后续访问权', 'Target credential or member immediately loses workspace access'),
+                    t('已下发执行中的任务不受影响，历史审计记录保留', 'In-flight tasks continue; audit logs are retained'),
+                  ]
+                : undefined
+          }
         >
           {(dialog.kind === 'cleanup' || action === 'delete') && (
             <p>

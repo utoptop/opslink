@@ -29,6 +29,21 @@ import { Brand } from './Sidebar';
 import { SparkChart } from './SparkChart';
 import { AgentPanel, RecoveryCodes, Replay, DockerCenter } from './AccessAndFleet';
 import { Liquid } from './Liquid';
+import {
+  Button,
+  ConfirmModal,
+  DirtyBadge,
+  EmptyState,
+  ErrorBanner,
+  Pagination,
+  SearchInput,
+  Select,
+  Skeleton,
+  StatusBadge,
+  TaskProgress,
+  useDirtyGuard,
+  useToast,
+} from '../ui';
 const ClientAccess = lazy(() => import('./ClientAccess'));
 const Rich = lazy(() => import('./RichMessage'));
 type Metric = Pick<Host, 'cpu' | 'ram' | 'disk'> & { time: number };
@@ -126,10 +141,15 @@ export function Duty({
 }
 function ReviewPanel() {
   const [items, set] = useState<Review[]>([]),
-    [error, fail] = useState('');
+    [error, fail] = useState(''),
+    [pending, setPending] = useState<{ item: Review; decision: 'accept' | 'reject' } | null>(null),
+    [busy, setBusy] = useState(false);
   const reload = () =>
     request<Review[]>('/ops/reviews')
-      .then(set)
+      .then((rows) => {
+        set(rows);
+        fail('');
+      })
       .catch((e) => fail(msg(e)));
   useEffect(() => {
     void reload();
@@ -138,13 +158,11 @@ function ReviewPanel() {
     <section className="ops-panel">
       <h3>
         独立审批 · AI 提案{' '}
-        <button onClick={reload}>
-          <RefreshCw size={13} />
-        </button>
+        <Button size="sm" variant="ghost" onClick={reload} aria-label="刷新审批列表" icon={<RefreshCw size={13} />} />
       </h3>
       <p>审批后仍需管理员在 AI 助手确认执行。拒绝后该提案不能执行。</p>
-      {error && <p role="alert">{error}</p>}
-      {!items.length && <p>暂无待审批提案</p>}
+      {error && <ErrorBanner message={error} onRetry={reload} />}
+      {!error && !items.length && <EmptyState title="暂无待审批提案" description="新的高危 AI 操作提案会在此展示。" />}
       {items.map((v) => (
         <div className="ops-row" key={v.id}>
           <details>
@@ -153,31 +171,54 @@ function ReviewPanel() {
             </summary>
             <pre>{v.details}</pre>
           </details>
-          <span>
-            {v.kind} · {v.risk}
-          </span>
+          <StatusBadge status={v.risk} label={`${v.kind} · ${v.risk}`} />
           <span className="spacer" />
           {v.decision ? (
-            <span>
-              {v.by} · {v.decision}
-            </span>
+            <StatusBadge status={v.decision === 'accept' ? 'approved' : 'rejected'} label={`${v.by} · ${v.decision}`} />
           ) : (
-            ['accept', 'reject'].map((d) => (
-              <button
+            (['accept', 'reject'] as const).map((d) => (
+              <Button
                 key={d}
-                onClick={() => {
-                  if (confirm(v.title + ' · ' + d + '?'))
-                    void post('/ops/reviews', { id: v.id, decision: d })
-                      .then(reload)
-                      .catch((e) => fail(msg(e)));
-                }}
+                size="sm"
+                variant={d === 'reject' ? 'danger' : 'primary'}
+                onClick={() => setPending({ item: v, decision: d })}
               >
                 {d === 'accept' ? '通过' : '拒绝'}
-              </button>
+              </Button>
             ))
           )}
         </div>
       ))}
+      <ConfirmModal
+        open={Boolean(pending)}
+        title={pending ? `${pending.decision === 'accept' ? '通过提案' : '拒绝提案'} · ${pending.item.title}` : ''}
+        impacts={
+          pending
+            ? [
+                `目标主机：${pending.item.host}（风险等级：${pending.item.risk}）`,
+                pending.decision === 'accept'
+                  ? '通过后允许管理员在 AI 助手确认执行该提案'
+                  : '拒绝后该提案将永久终止且不可执行',
+              ]
+            : []
+        }
+        danger={pending?.decision === 'reject'}
+        busy={busy}
+        onCancel={() => setPending(null)}
+        onConfirm={async () => {
+          if (!pending) return;
+          setBusy(true);
+          try {
+            await post('/ops/reviews', { id: pending.item.id, decision: pending.decision });
+            setPending(null);
+            await reload();
+          } catch (e) {
+            fail(msg(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
     </section>
   );
 }
@@ -188,8 +229,9 @@ function Overview({ locked = false }: { locked?: boolean }) {
     [chart, plot] = useState<Metric[]>([]);
   const [line, key] = useState(''),
     [feedback, tell] = useState(''),
-    [busy, setBusy] = useState(false);
-  const current = data?.hosts.find((h) => h.id === host) || data?.hosts[0];
+    [busy, setBusy] = useState(false),
+    [confirmRevokeKey, setConfirmRevokeKey] = useState(false);
+  const current = data?.hosts?.find((h) => h.id === host) || data?.hosts?.[0];
   const id = current?.id;
   useEffect(() => {
     plot([]);
@@ -206,9 +248,11 @@ function Overview({ locked = false }: { locked?: boolean }) {
       ok = false;
     };
   }, [id, days, current?.time]);
-  async function enroll(action: string) {
-    if (action === 'revoke' && !confirm('清除本地采集私钥？请同时从远端 authorized_keys 移除对应公钥。'))
+  async function enroll(action: string, confirmed = false) {
+    if (action === 'revoke' && !confirmed) {
+      setConfirmRevokeKey(true);
       return;
+    }
     setBusy(true);
     tell('');
     try {
@@ -364,6 +408,23 @@ function Overview({ locked = false }: { locked?: boolean }) {
           )}
         </div>
       )}
+      <ConfirmModal
+        open={confirmRevokeKey}
+        title="清除本地采集私钥"
+        description={current ? `目标主机：${current.name}` : undefined}
+        impacts={[
+          '将清除本主机在 OpsLink 中保存的专用 SSH 采集私钥',
+          '请同时从远端 ~/.ssh/authorized_keys 中移除对应公钥',
+          '重新采集需再次生成并部署采集公钥',
+        ]}
+        confirmLabel="确认撤销"
+        busy={busy}
+        onCancel={() => setConfirmRevokeKey(false)}
+        onConfirm={async () => {
+          setConfirmRevokeKey(false);
+          await enroll('revoke', true);
+        }}
+      />
     </>
   );
 }
@@ -414,21 +475,92 @@ export function Operations(props: Props) {
 }
 const taskDelay = (jobs?: Job[]) => (jobs?.some((i) => i.status === 'running') ? 1500 : 10000);
 function Tasks() {
-  const { data: items = [], error } = useLivePoll<Job[]>('/ops/history', taskDelay);
+  const zh = useI18n().locale === 'zh';
+  const { data: items, error } = useLivePoll<Job[]>('/ops/history', taskDelay);
   const [filter, find] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [sortBy, setSortBy] = useState<'newest' | 'oldest' | 'kind'>('newest');
+  const [page, setPage] = useState(1);
+  const [retrySeq, setRetrySeq] = useState(0);
+  const pageSize = 10;
+  const rows = (items ?? [])
+    .filter((i) => {
+      if (statusFilter && i.status !== statusFilter) return false;
+      const q = filter.trim().toLowerCase();
+      if (q && ![i.kind, i.actor, i.target, i.status, String(i.id)].join(' ').toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (sortBy === 'oldest') return a.started - b.started;
+      if (sortBy === 'kind') return a.kind.localeCompare(b.kind) || b.started - a.started;
+      return b.started - a.started;
+    });
+  const safePage = Math.min(page, Math.max(1, Math.ceil(rows.length / pageSize)));
+  const visible = rows.slice((safePage - 1) * pageSize, safePage * pageSize);
+  const runningJobs = (items ?? []).filter((i) => i.status === 'running');
   return (
-    <>
+    <div key={retrySeq}>
       <div className="ops-heading">
-        <h2>任务历史</h2>
-        <input value={filter} onChange={(e) => find(e.target.value)} placeholder="搜索任务、主机或执行人" />
+        <h2>{zh ? '任务历史' : 'Job history'}</h2>
       </div>
-      {error && <p role="alert">{error}</p>}
-      <section className="ops-panel">
-        {items
-          .filter((i) =>
-            [i.kind, i.actor, i.target, i.status].join(' ').toLowerCase().includes(filter.toLowerCase()),
-          )
-          .map((i) => (
+      <div className="ui-toolbar">
+        <SearchInput
+          value={filter}
+          onChange={(v) => {
+            find(v);
+            setPage(1);
+          }}
+          placeholder={zh ? '搜索任务、主机、ID 或执行人' : 'Search job, host, ID, or actor'}
+        />
+        <Select
+          aria-label={zh ? '按状态筛选任务' : 'Filter jobs by status'}
+          value={statusFilter}
+          onChange={(e) => {
+            setStatusFilter(e.target.value);
+            setPage(1);
+          }}
+          style={{ width: 'auto' }}
+        >
+          <option value="">{zh ? '全部状态' : 'All statuses'}</option>
+          <option value="running">{zh ? '运行中' : 'Running'}</option>
+          <option value="success">{zh ? '成功' : 'Success'}</option>
+          <option value="failed">{zh ? '失败' : 'Failed'}</option>
+        </Select>
+        <Select
+          aria-label={zh ? '排序方式' : 'Sort jobs'}
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value as 'newest' | 'oldest' | 'kind')}
+          style={{ width: 'auto' }}
+        >
+          <option value="newest">{zh ? '最新优先' : 'Newest first'}</option>
+          <option value="oldest">{zh ? '最早优先' : 'Oldest first'}</option>
+          <option value="kind">{zh ? '按类型排序' : 'Sort by type'}</option>
+        </Select>
+      </div>
+      {error && (
+        <div style={{ marginBottom: 12 }}>
+          <ErrorBanner message={error} onRetry={() => setRetrySeq((n) => n + 1)} />
+        </div>
+      )}
+      {runningJobs.length > 0 && (
+        <div style={{ marginBottom: 12, display: 'grid', gap: 8 }}>
+          {runningJobs.slice(0, 3).map((j) => (
+            <TaskProgress
+              key={j.id}
+              label={`${j.kind} · ${j.target}`}
+              status="running"
+              detail={`#${j.id} · ${j.actor} · ${date(j.started)}`}
+            />
+          ))}
+        </div>
+      )}
+      {!items && !error ? (
+        <Skeleton rows={4} label={zh ? '正在加载任务历史…' : 'Loading jobs…'} />
+      ) : (
+        <section className="ops-panel">
+          {visible.map((i) => (
             <details key={i.id}>
               <summary>
                 <b>{i.kind}</b>
@@ -436,10 +568,10 @@ function Tasks() {
                 <small>
                   {i.actor} · {date(i.started)}
                 </small>
-                <em data-status={i.status}>{i.status}</em>
+                <StatusBadge status={i.status} />
               </summary>
               <p>
-                #{i.id} · {i.finished != null ? i.finished - i.started + 's' : '执行中'}
+                #{i.id} · {i.finished != null ? i.finished - i.started + 's' : zh ? '执行中' : 'Running'}
               </p>
               {i.kind === 'inspection' ? (
                 <Suspense>
@@ -450,20 +582,53 @@ function Tasks() {
               )}
             </details>
           ))}
-        {!items.length && <p>尚无执行记录</p>}
-      </section>
-    </>
+          {!visible.length && (
+            <EmptyState
+              title={items?.length ? (zh ? '无匹配任务记录' : 'No matching jobs') : zh ? '尚无执行记录' : 'No job history yet'}
+              actions={
+                items?.length ? (
+                  <Button
+                    onClick={() => {
+                      find('');
+                      setStatusFilter('');
+                      setPage(1);
+                    }}
+                  >
+                    {zh ? '清除筛选' : 'Reset filters'}
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
+          <Pagination page={safePage} pageSize={pageSize} total={rows.length} onPageChange={setPage} />
+        </section>
+      )}
+    </div>
   );
 }
 function Settings({ done }: { done: () => void }) {
+  const toast = useToast();
   const [cfg, set] = useState<Config>(),
+    [savedPolicy, setSavedPolicy] = useState(''),
+    [loadError, setLoadError] = useState(''),
+    [saving, setSaving] = useState(false),
     [feedback, tell] = useState('');
-  useEffect(() => {
+  const load = () => {
+    setLoadError('');
     void request<Config>('/ops/settings')
-      .then(set)
-      .catch((e) => tell(msg(e)));
+      .then((c) => {
+        set(c);
+        setSavedPolicy(JSON.stringify(c.policy));
+      })
+      .catch((e) => setLoadError(msg(e)));
+  };
+  useEffect(() => {
+    load();
   }, []);
-  if (!cfg) return <p>{feedback || '…'}</p>;
+  const dirty = Boolean(cfg && savedPolicy && JSON.stringify(cfg.policy) !== savedPolicy);
+  useDirtyGuard(dirty);
+  if (loadError) return <ErrorBanner message={loadError} onRetry={load} />;
+  if (!cfg) return <Skeleton rows={3} label="正在加载自动化策略…" />;
   const p = cfg.policy;
   const update = (data: Partial<Policy>) => set({ ...cfg, policy: { ...p, ...data } });
   const num = (k: Exclude<keyof Policy, 'dual'>, label: string) => (
@@ -479,19 +644,48 @@ function Settings({ done }: { done: () => void }) {
   return (
     <>
       <header className="ops-heading">
-        <h2>自动化策略</h2>
-        <button
-          className="primary"
-          onClick={() =>
-            void post('/ops/settings', p, 'PUT')
-              .then(() => tell('设置已保存'))
-              .catch((e) => tell(msg(e)))
-          }
+        <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          自动化策略
+          <DirtyBadge dirty={dirty} />
+        </h2>
+        <Button
+          variant="primary"
+          loading={saving}
+          onClick={async () => {
+            if (p.inspection > 0 && p.inspection < 5) {
+              tell('定时巡检周期须为 0（关闭）或 ≥ 5 分钟');
+              return;
+            }
+            if (p.backup > 0 && p.backup < 60) {
+              tell('定时备份周期须为 0（关闭）或 ≥ 60 分钟');
+              return;
+            }
+            setSaving(true);
+            tell('');
+            try {
+              await post('/ops/settings', p, 'PUT');
+              setSavedPolicy(JSON.stringify(p));
+              toast.push('自动化策略已保存', 'success');
+              tell('设置已保存');
+            } catch (e) {
+              tell(msg(e));
+            } finally {
+              setSaving(false);
+            }
+          }}
         >
           保存策略
-        </button>
+        </Button>
       </header>
-      {feedback && <p className="ops-panel">{feedback}</p>}
+      {feedback && (
+        <div style={{ marginBottom: 12 }}>
+          <ErrorBanner
+            tone={feedback === '设置已保存' ? 'success' : 'danger'}
+            message={feedback}
+            onDismiss={() => tell('')}
+          />
+        </div>
+      )}
       <div className="ops-split">
         <section className="ops-panel">
           <h3>
@@ -571,6 +765,12 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
   const [permBusy, setPermBusy] = useState(false);
   const [permMsg, setPermMsg] = useState('');
   const [permVersion, loadPerms] = useState(0);
+  const [userConfirm, setUserConfirm] = useState<{
+    title: string;
+    impacts: string[];
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
   useEffect(() => {
     if (section !== 'policy' || !permUser || !hosts.length) return;
     const controller = new AbortController();
@@ -589,15 +789,23 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
       });
     return () => controller.abort();
   }, [section, permUser, hosts, permVersion]);
-  async function updateHostPerm(hostId: string, mode: string) {
+  async function updateHostPerm(hostId: string, mode: string, confirmed = false) {
     if (!permUser) return;
-    if (
-      mode === 'turbo' &&
-      !window.confirm(
-        zh ? '允许 AI 在此主机上免审批执行变更？' : 'Allow AI changes without approval on this host?',
-      )
-    )
+    if (mode === 'turbo' && !confirmed) {
+      const hostLabel = hosts.find((h) => h.id === hostId)?.name || hostId;
+      setUserConfirm({
+        title: zh ? `授予 Turbo 免审批权限（${hostLabel}）` : `Grant Turbo mode (${hostLabel})`,
+        impacts: [
+          zh ? `账号 ${permUser} 的 AI 会话将可在此主机上免审批执行写操作与变更` : `${permUser} AI sessions may run changes without approval on this host`,
+          zh ? '请仅对可信主机与可信成员开启此级别' : 'Enable only for trusted hosts and operators',
+        ],
+        confirmLabel: zh ? '确认开启 Turbo' : 'Enable Turbo',
+        onConfirm: async () => {
+          await updateHostPerm(hostId, mode, true);
+        },
+      });
       return;
+    }
     setPermBusy(true);
     setPermMsg('');
     try {
@@ -648,13 +856,25 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
     fail('');
     roleSet(auth.managed ? 'workspace' : 'admin');
   }
-  async function mutate(action: string, target = username) {
+  async function mutate(action: string, target = username, confirmed = false) {
     if (self && repeat !== password) {
       fail('两次新密码不一致');
       return;
     }
-    if (!['create', 'reset', 'mfa', 'profile'].includes(action) && !confirm(action + ' · ' + target + '?'))
+    if (!['create', 'reset', 'mfa', 'profile'].includes(action) && !confirmed) {
+      setUserConfirm({
+        title: zh ? `确认对账号「${target}」执行 ${action}` : `Confirm ${action} for ${target}`,
+        impacts: [
+          zh ? `操作类型：${action} · 目标账号：${target}` : `Action: ${action} · Account: ${target}`,
+          zh ? '该操作将立即影响该账号的登录会话与访问权限' : 'Immediately affects sign-in sessions and permissions for this account',
+        ],
+        confirmLabel: zh ? '确认执行' : 'Confirm',
+        onConfirm: async () => {
+          await mutate(action, target, true);
+        },
+      });
       return;
+    }
     pending(true);
     fail('');
     try {
@@ -991,26 +1211,50 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
           </div>
         </section>
       )}
+      {userConfirm && (
+        <ConfirmModal
+          open
+          title={userConfirm.title}
+          impacts={userConfirm.impacts}
+          confirmLabel={userConfirm.confirmLabel}
+          busy={busy || permBusy}
+          onCancel={() => setUserConfirm(null)}
+          onConfirm={async () => {
+            const fn = userConfirm.onConfirm;
+            setUserConfirm(null);
+            await fn();
+          }}
+        />
+      )}
     </>
   );
 }
 function Compose({ hosts, selected, onProjects }: Props) {
   const zh = useI18n().locale === 'zh';
+  const toast = useToast();
   const [host, pick] = useState(selected || hosts[0]?.id || ''),
     [projects, list] = useState<Project[]>([]),
     [project, choose] = useState(''),
+    [projectQuery, setProjectQuery] = useState(''),
+    [stateFilter, setStateFilter] = useState(''),
     [output, log] = useState(''),
     [error, fail] = useState(''),
-    [busy, wait] = useState(false);
+    [busy, wait] = useState(false),
+    [busyAction, setBusyAction] = useState('');
   useEffect(() => {
     if (!host && hosts.length) pick(selected || hosts[0].id);
   }, [host, hosts, selected]);
   const [content, edit] = useState(''),
+    [initialYaml, setInitialYaml] = useState(''),
     [revision, rev] = useState(''),
     [action, ask] = useState(''),
-    [confirm, type] = useState('');
+    [confirm, type] = useState(''),
+    [confirmDiscardYaml, setConfirmDiscardYaml] = useState(false);
+  const yamlDirty = Boolean(revision && content !== initialYaml);
+  useDirtyGuard(yamlDirty);
   async function exec(a: string) {
     wait(true);
+    setBusyAction(a);
     fail('');
     log('');
     try {
@@ -1020,7 +1264,8 @@ function Compose({ hosts, selected, onProjects }: Props) {
         list(v);
         choose(v[0]?.Name || '');
         rev('');
-        if (!v.length) log('未发现 Compose 项目');
+        setInitialYaml('');
+        if (!v.length) log(zh ? '未发现 Compose 项目' : 'No Compose projects found');
         return;
       }
       const r = await post<{ output?: string; content?: string; revision?: string }>(path, {
@@ -1031,16 +1276,23 @@ function Compose({ hosts, selected, onProjects }: Props) {
         confirm,
       });
       if (a === 'read') {
-        edit(r.content || '');
+        const loaded = r.content || '';
+        edit(loaded);
+        setInitialYaml(loaded);
         rev(r.revision || '');
       } else {
         log(r.output || '✓ 执行成功');
-        if (a === 'save' || a === 'rollback') rev('');
+        toast.push(`${project} · ${a} ${zh ? '已完成' : 'completed'}`, 'success');
+        if (a === 'save' || a === 'rollback') {
+          rev('');
+          setInitialYaml('');
+        }
       }
     } catch (e) {
       fail(msg(e));
     } finally {
       wait(false);
+      setBusyAction('');
       ask('');
       type('');
     }
@@ -1112,27 +1364,60 @@ function Compose({ hosts, selected, onProjects }: Props) {
           {zh ? '从 GitHub 部署' : 'Deploy from GitHub'}
         </button>
       </header>
-      {error && <p role="alert">{error}</p>}
-      {!projects.length ? (
-        <div className="ops-panel compose-empty">
-          <Layers3 size={29} />
-          <h3>
-            {!hosts.length
-              ? zh
-                ? '尚未添加主机'
-                : 'No hosts yet'
-              : output || (zh ? '查找远端 Compose 项目' : 'Find remote Compose projects')}
-          </h3>
-          <p>
-            {hosts.length
-              ? zh
-                ? '选择目标主机，点击「发现项目」读取服务列表。'
-                : 'Select a host and find its projects over SSH.'
-              : zh
-                ? '先在主机库添加 SSH 连接。'
-                : 'Add an SSH connection in Hosts first.'}
-          </p>
+      {error && (
+        <div style={{ marginBottom: 12 }}>
+          <ErrorBanner
+            message={error}
+            onRetry={target ? () => void exec('list') : undefined}
+            onDismiss={() => fail('')}
+          />
         </div>
+      )}
+      {busy && (
+        <div style={{ marginBottom: 12 }}>
+          <TaskProgress
+            label={
+              busyAction === 'list'
+                ? zh
+                  ? '正在扫描远端 Docker Compose 项目…'
+                  : 'Scanning remote Compose projects…'
+                : `${project} · ${busyAction}`
+            }
+            status="running"
+          />
+        </div>
+      )}
+      {!projects.length ? (
+        busy ? (
+          <Skeleton rows={3} label={zh ? '正在发现 Compose 项目…' : 'Discovering Compose projects…'} />
+        ) : (
+          <EmptyState
+            icon={<Layers3 size={22} />}
+            title={
+              !hosts.length
+                ? zh
+                  ? '尚未添加主机'
+                  : 'No hosts yet'
+                : output || (zh ? '查找远端 Compose 项目' : 'Find remote Compose projects')
+            }
+            description={
+              hosts.length
+                ? zh
+                  ? '选择目标主机，点击「发现项目」通过 SSH 读取 Docker Compose 应用列表。'
+                  : 'Select a host and click Find projects to list remote Docker Compose apps.'
+                : zh
+                  ? '请先在主机库添加 SSH 主机连接。'
+                  : 'Add an SSH connection in Hosts first.'
+            }
+            actions={
+              target ? (
+                <Button variant="primary" icon={<RefreshCw size={14} />} onClick={() => void exec('list')}>
+                  {zh ? '发现项目' : 'Find projects'}
+                </Button>
+              ) : undefined
+            }
+          />
+        )
       ) : (
         <div className="ops-split compose-layout">
           <section className="ops-panel">
@@ -1140,25 +1425,57 @@ function Compose({ hosts, selected, onProjects }: Props) {
               <Layers3 size={16} />
               {zh ? '项目' : 'Projects'} · {projects.length}
             </h3>
-            {projects.map((p) => (
-              <button
-                className="project"
-                key={p.Name}
-                data-on={project === p.Name}
-                disabled={locked}
-                onClick={() => {
-                  choose(p.Name);
-                  rev('');
-                  log('');
-                  ask('');
-                  type('');
-                  fail('');
-                }}
+            <div className="ui-toolbar" style={{ marginTop: 8 }}>
+              <SearchInput
+                value={projectQuery}
+                onChange={setProjectQuery}
+                placeholder={zh ? '筛选项目名…' : 'Filter projects…'}
+              />
+              <Select
+                aria-label={zh ? '按状态筛选项目' : 'Filter by Compose state'}
+                value={stateFilter}
+                onChange={(e) => setStateFilter(e.target.value)}
+                style={{ width: 'auto' }}
               >
-                {p.Name}
-                <small>{p.Status}</small>
-              </button>
-            ))}
+                <option value="">{zh ? '全部' : 'All'}</option>
+                <option value="running">{zh ? '运行中' : 'Running'}</option>
+                <option value="exited">{zh ? '已停止' : 'Exited'}</option>
+              </Select>
+            </div>
+            {projects
+              .filter((p) => {
+                const q = projectQuery.trim().toLowerCase();
+                if (q && !(p.Name + ' ' + p.ConfigFiles).toLowerCase().includes(q)) return false;
+                if (stateFilter && !p.Status.toLowerCase().includes(stateFilter)) return false;
+                return true;
+              })
+              .map((p) => {
+                const st = p.Status.toLowerCase().includes('running')
+                  ? 'running'
+                  : p.Status.toLowerCase().includes('exited')
+                    ? 'disabled'
+                    : 'unknown';
+                return (
+                  <button
+                    className="project"
+                    key={p.Name}
+                    data-on={project === p.Name}
+                    disabled={locked}
+                    onClick={() => {
+                      choose(p.Name);
+                      rev('');
+                      setInitialYaml('');
+                      log('');
+                      ask('');
+                      type('');
+                      fail('');
+                    }}
+                  >
+                    <span>{p.Name}</span>
+                    <StatusBadge status={st} label={p.Status} />
+                  </button>
+                );
+              })}
           </section>
           <section className="ops-panel">
             {current && (
@@ -1191,6 +1508,10 @@ function Compose({ hosts, selected, onProjects }: Props) {
                 )}
                 {revision && (
                   <>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                      <strong>docker-compose.yml</strong>
+                      <DirtyBadge dirty={yamlDirty} />
+                    </div>
                     <textarea
                       className="yaml"
                       readOnly={busy || !!action}
@@ -1201,35 +1522,75 @@ function Compose({ hosts, selected, onProjects }: Props) {
                     <p>保存前校验并备份旧 YAML。回退只恢复配置，不部署或回退镜像。</p>
                     {!action && (
                       <div className="ops-flex">
-                        <button disabled={busy || !target} onClick={() => ask('save')}>
+                        <Button variant="primary" disabled={busy || !target} onClick={() => ask('save')}>
                           校验并保存
-                        </button>
-                        <button disabled={busy || !target} onClick={() => ask('rollback')}>
+                        </Button>
+                        <Button variant="danger" disabled={busy || !target} onClick={() => ask('rollback')}>
                           恢复上一版配置
-                        </button>
-                        <button
+                        </Button>
+                        <Button
+                          variant="secondary"
                           disabled={busy}
                           onClick={() => {
+                            if (yamlDirty) {
+                              setConfirmDiscardYaml(true);
+                              return;
+                            }
                             rev('');
                             edit('');
+                            setInitialYaml('');
                           }}
                         >
                           关闭
-                        </button>
+                        </Button>
                       </div>
                     )}
                   </>
                 )}
+                <ConfirmModal
+                  open={confirmDiscardYaml}
+                  title={zh ? '放弃未保存的 YAML 修改？' : 'Discard unsaved YAML edits?'}
+                  impacts={[zh ? `将丢弃对 ${project} 配置文件的本地未保存更改` : `Unsaved YAML changes for ${project} will be lost`]}
+                  confirmLabel={zh ? '放弃并关闭' : 'Discard'}
+                  onCancel={() => setConfirmDiscardYaml(false)}
+                  onConfirm={() => {
+                    setConfirmDiscardYaml(false);
+                    rev('');
+                    edit('');
+                    setInitialYaml('');
+                  }}
+                />
                 {action && (
                   <div className="ops-confirm">
                     <strong>
                       {label} · {target?.name || host} / {project}
                     </strong>
+                    <div className="ui-impact-box" style={{ margin: '8px 0' }}>
+                      <strong>{zh ? '影响范围' : 'Impact scope'}</strong>
+                      <ul>
+                        <li>
+                          {zh ? `目标主机与项目：${target?.name || host} / ${project}` : `Target: ${target?.name || host} / ${project}`}
+                        </li>
+                        <li>
+                          {action === 'stop'
+                            ? zh
+                              ? '将停止该项目下全部运行中容器，可能导致对外服务中断'
+                              : 'Stops all running containers in this project and may cause downtime'
+                            : action === 'save'
+                              ? zh
+                                ? '将覆盖远端 Compose 配置文件（自动备份旧版）'
+                                : 'Overwrites remote Compose YAML (previous version is backed up)'
+                              : zh
+                                ? '将变更远端容器或配置状态，期间服务可能短暂中断'
+                                : 'Mutates remote containers or configuration; brief interruption possible'}
+                        </li>
+                      </ul>
+                    </div>
                     <p>
                       {zh
-                        ? '操作可能中断服务。请输入项目名 '
-                        : 'This may interrupt service. Type the project name '}
-                      {project}
+                        ? '请输入项目名以确认执行：'
+                        : 'Type the project name to confirm: '}
+                      <code>{project}</code>
                     </p>
                     {['up', 'update', 'restore-images'].includes(action) && (
                       <p>
@@ -1246,14 +1607,16 @@ function Compose({ hosts, selected, onProjects }: Props) {
                         value={confirm}
                         onChange={(e) => type(e.target.value)}
                       />
-                      <button
-                        className="primary"
-                        disabled={busy || !target || confirm !== project}
+                      <Button
+                        variant="danger-solid"
+                        loading={busy}
+                        disabled={!target || confirm !== project}
                         onClick={() => void exec(action)}
                       >
                         确认执行
-                      </button>
-                      <button
+                      </Button>
+                      <Button
+                        variant="secondary"
                         disabled={busy}
                         onClick={() => {
                           ask('');
@@ -1261,7 +1624,7 @@ function Compose({ hosts, selected, onProjects }: Props) {
                         }}
                       >
                         取消
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 )}
@@ -1276,49 +1639,72 @@ function Compose({ hosts, selected, onProjects }: Props) {
   );
 }
 function Books() {
+  const toast = useToast();
   const [items, set] = useState<Book[]>([]),
     [title, name] = useState(''),
     [body, content] = useState(''),
     [error, fail] = useState(''),
+    [saving, setSaving] = useState(false),
+    [pendingDelete, setPendingDelete] = useState<Book | null>(null),
     [query, find] = useState('');
+  const dirty = Boolean(title.trim() || body.trim());
+  useDirtyGuard(dirty);
   const load = () =>
     request<Book[]>('/ops/runbooks')
-      .then(set)
+      .then((rows) => {
+        set(rows);
+        fail('');
+      })
       .catch((e) => fail(msg(e)));
   useEffect(() => {
     void load();
   }, []);
   async function save(id = '') {
-    if (id && !confirm('删除该文档？')) return;
+    if (saving) return;
+    setSaving(true);
     try {
       await post('/ops/runbooks', { id, title, body });
       content('');
       name('');
       fail('');
+      toast.push(id ? '知识库文档已删除' : '知识库文档已保存', 'success');
       await load();
     } catch (e) {
       fail(msg(e));
+    } finally {
+      setSaving(false);
     }
   }
+  const filtered = items.filter((v) => (v.title + v.body).toLowerCase().includes(query.toLowerCase()));
   return (
     <>
       <header className="ops-heading">
         <h2>运维知识库</h2>
-        <input placeholder="搜索故障或操作手册" value={query} onChange={(e) => find(e.target.value)} />
+        <SearchInput value={query} onChange={find} placeholder="搜索故障或操作手册" />
       </header>
+      {error && (
+        <div style={{ marginBottom: 12 }}>
+          <ErrorBanner message={error} onRetry={load} onDismiss={() => fail('')} />
+        </div>
+      )}
       <div className="ops-split">
         <section className="ops-panel">
           <h3>操作手册与复盘</h3>
-          {!items.length && <p>保存常用排查步骤后，可在 AI 助手中检索并引用。</p>}
-          {items
-            .filter((v) => (v.title + v.body).toLowerCase().includes(query.toLowerCase()))
-            .map((v) => (
-              <details key={v.id}>
-                <summary>{v.title}</summary>
-                <pre>{v.body}</pre>
-                <button onClick={() => void save(v.id)}>删除</button>
-              </details>
-            ))}
+          {!filtered.length && (
+            <EmptyState
+              title={items.length ? '无匹配文档' : '暂无操作手册'}
+              description="保存常用排查步骤后，可在 AI 助手中检索并引用。"
+            />
+          )}
+          {filtered.map((v) => (
+            <details key={v.id}>
+              <summary>{v.title}</summary>
+              <pre>{v.body}</pre>
+              <Button size="sm" variant="danger" onClick={() => setPendingDelete(v)}>
+                删除
+              </Button>
+            </details>
+          ))}
         </section>
         <form
           className="ops-panel"
@@ -1327,7 +1713,10 @@ function Books() {
             void save();
           }}
         >
-          <h3>添加文档</h3>
+          <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            添加文档
+            <DirtyBadge dirty={dirty} />
+          </h3>
           <label>
             标题
             <input required value={title} onChange={(e) => name(e.target.value)} />
@@ -1339,10 +1728,25 @@ function Books() {
             value={body}
             onChange={(e) => content(e.target.value)}
           />
-          <button className="primary">保存</button>
-          {error && <p role="alert">{error}</p>}
+          <Button type="submit" variant="primary" loading={saving}>
+            保存
+          </Button>
         </form>
       </div>
+      <ConfirmModal
+        open={Boolean(pendingDelete)}
+        title={pendingDelete ? `删除文档「${pendingDelete.title}」` : ''}
+        impacts={['该操作手册将被永久移除且无法恢复', 'AI 助手将不再能检索此文档内容']}
+        confirmLabel="确认删除"
+        busy={saving}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={async () => {
+          if (!pendingDelete) return;
+          const id = pendingDelete.id;
+          setPendingDelete(null);
+          await save(id);
+        }}
+      />
     </>
   );
 }

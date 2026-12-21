@@ -3,6 +3,7 @@ import { ClipboardPaste, Pencil, Play, Plus, Search, Trash2, X } from 'lucide-re
 import { api, ApiError } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { SnippetRecord } from '../types';
+import { ConfirmModal, DirtyBadge, useDirtyGuard } from '../ui';
 
 interface SnippetsDrawerProps {
   snippets: SnippetRecord[];
@@ -17,7 +18,8 @@ export function SnippetsDrawer({
   onRefresh,
   onSendCommand,
 }: SnippetsDrawerProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const zh = locale === 'zh';
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<SnippetRecord | null>(null);
@@ -27,6 +29,14 @@ export function SnippetsDrawer({
   const [tagsText, setTagsText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<SnippetRecord | null>(null);
+  const formDirty =
+    showForm &&
+    (name !== (editing?.name ?? '') ||
+      command !== (editing?.command ?? '') ||
+      description !== (editing?.description ?? '') ||
+      tagsText !== (editing?.tags.join(', ') ?? ''));
+  useDirtyGuard(formDirty);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -88,16 +98,40 @@ export function SnippetsDrawer({
     }
   }
 
-  async function handleDelete(s: SnippetRecord) {
-    if (!window.confirm(t('snip.confirmDelete', { name: s.name }))) return;
-    await api.deleteSnippet(s.id);
-    onRefresh();
+  function handleDelete(s: SnippetRecord) {
+    setPendingDelete(s);
   }
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-subtle bg-panel">
+    <aside
+      aria-label={t('snip.title')}
+      className="flex h-full w-full max-w-80 shrink-0 flex-col border-l border-subtle bg-panel"
+    >
       <div className="flex h-12 items-center justify-between border-b border-subtle px-4">
-        <div className="text-xs font-semibold text-primary">{t('snip.title')}</div>
+        <div className="flex items-center gap-2 text-xs font-semibold text-primary">
+          <span>{t('snip.title')}</span>
+          <DirtyBadge dirty={formDirty} />
+        </div>
+        <ConfirmModal
+          open={Boolean(pendingDelete)}
+          title={pendingDelete ? (zh ? `删除命令片段「${pendingDelete.name}」` : `Delete snippet "${pendingDelete.name}"`) : ''}
+          description={pendingDelete ? t('snip.confirmDelete', { name: pendingDelete.name }) : undefined}
+          impacts={[zh ? '该常用命令片段将被永久移除' : 'This command snippet will be permanently deleted']}
+          confirmLabel={t('common.delete')}
+          busy={busy}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={async () => {
+            if (!pendingDelete) return;
+            setBusy(true);
+            try {
+              await api.deleteSnippet(pendingDelete.id);
+              setPendingDelete(null);
+              onRefresh();
+            } finally {
+              setBusy(false);
+            }
+          }}
+        />
         <div className="flex items-center gap-1">
           <button
             onClick={openNew}

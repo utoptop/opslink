@@ -1,6 +1,6 @@
-# OpsLink 3.0.6 · AI Copilot
+# OpsLink 3.0.7 · AI Copilot
 
-**[3.0.6 变更](CHANGELOG.md) · [3.0.1 基线与回退](docs/3.0.1/RELEASE.md)** · SQLite / PostgreSQL 19 · schema v25 · Linux AMD64 / ARM64
+**[3.0.7 变更](CHANGELOG.md) · [3.0.1 基线与回退](docs/3.0.1/RELEASE.md)** · SQLite / PostgreSQL 19 · schema v25 · Linux AMD64 / ARM64
 
 [客户端 API](docs/3.0.2/openapi.json) · [工作空间 API](docs/3.0.2/workspaces.openapi.json) · [多云资源与审批](docs/3.0.1/CLOUD.md)
 

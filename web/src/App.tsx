@@ -42,6 +42,7 @@ const AiAdminCenter = lazy(() =>
 import { QuickSwitch } from './components/QuickSwitch';
 import type { FleetSession } from './components/useFleetData';
 import { ThemeLangSwitcher } from './components/ThemeLangSwitcher';
+import { ConfirmModal, useToast, type ToastTone } from './ui';
 
 interface PendingMismatch {
   details: HostKeyMismatchDetails;
@@ -65,6 +66,7 @@ export function App() {
   }, []);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [inventoryReady, setInventoryReady] = useState(false);
+  const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [hosts, setHosts] = useState<HostDto[]>([]);
   const [snippets, setSnippets] = useState<SnippetRecord[]>([]);
 
@@ -160,7 +162,15 @@ export function App() {
   const [testingHostId, setTestingHostId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [pendingMismatch, setPendingMismatch] = useState<PendingMismatch | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description?: string;
+    impacts: string[];
+    confirmLabel?: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const toastApi = useToast();
 
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
   const [activeTabByPane, setActiveTabByPane] = useState<[string | null, string | null]>([null, null]);
@@ -170,12 +180,12 @@ export function App() {
 
   const sendToActiveTerminalRef = useRef<(text: string) => boolean>(() => false);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.setTimeout(() => {
-      setToast((curr) => (curr === msg ? null : curr));
-    }, 3500);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, tone: ToastTone = 'info') => {
+      toastApi.push(msg, tone);
+    },
+    [toastApi],
+  );
 
   // A delayed status check must not overwrite a completed logout or lock.
   const authEpoch = useRef(0);
@@ -198,6 +208,7 @@ export function App() {
       const hostList = await api.listHosts();
       if (request !== inventoryVersion.current) return;
       setInventoryReady(true);
+      setInventoryError(null);
       // Unchanged inventories keep their reference and do not retrigger host effects.
       setHosts((prev) => (JSON.stringify(prev) === JSON.stringify(hostList) ? prev : hostList));
       setSelectedHostId((curr) =>
@@ -206,6 +217,9 @@ export function App() {
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 423)) {
         await refreshAuth();
+      } else if (request === inventoryVersion.current) {
+        setInventoryReady(true);
+        setInventoryError(err instanceof Error ? err.message : String(err));
       }
     }
   }, [refreshAuth]);
@@ -247,13 +261,24 @@ export function App() {
     if (!authStatus?.authenticated) setWorkspaces(false);
   }, [authStatus?.authenticated]);
   const enterWorkspaces = () => {
-    if (
-      tabs.length &&
-      !confirm(
-        zh ? '切换到工作空间会关闭当前终端标签。继续？' : 'Close open terminal tabs and enter Workspaces?',
-      )
-    )
+    if (tabs.length) {
+      setConfirmState({
+        title: zh ? '切换到工作空间' : 'Switch to Workspaces',
+        description: zh
+          ? '当前仍有打开的终端标签页，切换后将会关闭这些会话。'
+          : 'You have active terminal tabs that will be closed.',
+        impacts: [
+          zh ? `将关闭 ${tabs.length} 个活动终端标签页` : `${tabs.length} active terminal tab(s) will be closed`,
+          zh ? '未保存的终端前台任务可能中断' : 'Running foreground terminal jobs may be interrupted',
+        ],
+        confirmLabel: zh ? '关闭终端并进入' : 'Close tabs & switch',
+        onConfirm: () => {
+          setMobileSidebarOpen(false);
+          setWorkspaces(true);
+        },
+      });
       return;
+    }
     setMobileSidebarOpen(false);
     setWorkspaces(true);
   };
@@ -565,22 +590,59 @@ export function App() {
   );
 
   const handleDeleteHost = useCallback(
-    async (host: HostDto) => {
-      if (
-        !window.confirm(
-          t('sidebar.confirmDeleteHost', {
-            name: host.name,
-            addr: `${host.hostname}:${host.port}`,
-          }),
-        )
-      ) {
-        return;
-      }
-      await api.deleteHost(host.id);
-      setTabs((prev) => prev.filter((tb) => tb.hostId !== host.id));
-      await refreshData();
+    (host: HostDto) => {
+      setConfirmState({
+        title: zh ? `删除主机「${host.name}」` : `Delete host "${host.name}"`,
+        description: t('sidebar.confirmDeleteHost', {
+          name: host.name,
+          addr: `${host.hostname}:${host.port}`,
+        }),
+        impacts: [
+          zh
+            ? `移除主机记录：${host.name} (${host.username}@${host.hostname}:${host.port})`
+            : `Remove host record: ${host.name} (${host.username}@${host.hostname}:${host.port})`,
+          zh ? '删除关联的加密 SSH 凭据与已绑定终端标签' : 'Delete encrypted SSH credentials and close open terminal tabs',
+          zh ? '移除该主机对应的 API 密钥目标绑定（操作不可撤销）' : 'Remove host bindings from client API keys (cannot be undone)',
+        ],
+        confirmLabel: zh ? '确认删除' : 'Delete host',
+        onConfirm: async () => {
+          await api.deleteHost(host.id);
+          setTabs((prev) => prev.filter((tb) => tb.hostId !== host.id));
+          showToast(zh ? `已删除主机 ${host.name}` : `Deleted host ${host.name}`, 'success');
+          await refreshData();
+        },
+      });
     },
-    [refreshData, t],
+    [refreshData, showToast, t, zh],
+  );
+
+  const handleBatchDeleteHosts = useCallback(
+    (targets: HostDto[]) => {
+      if (!targets.length) return;
+      setConfirmState({
+        title: zh ? `批量删除 ${targets.length} 台主机` : `Delete ${targets.length} hosts`,
+        description: zh ? '确认永久移除所选主机？此操作无法撤销。' : 'Permanently delete the selected hosts? This cannot be undone.',
+        impacts: [
+          ...targets.slice(0, 6).map((h) => `${h.name} (${h.username}@${h.hostname}:${h.port})`),
+          ...(targets.length > 6 ? [zh ? `以及其他 ${targets.length - 6} 台主机` : `and ${targets.length - 6} more host(s)`] : []),
+          zh ? '将关闭相关终端会话并移除对应加密凭据与密钥绑定' : 'Open terminal tabs, encrypted credentials, and key bindings will be removed',
+        ],
+        confirmLabel: zh ? `确认删除 (${targets.length})` : `Delete (${targets.length})`,
+        onConfirm: async () => {
+          const ids = new Set(targets.map((h) => h.id));
+          for (const h of targets) {
+            await api.deleteHost(h.id);
+          }
+          setTabs((prev) => prev.filter((tb) => !ids.has(tb.hostId)));
+          showToast(
+            zh ? `已批量删除 ${targets.length} 台主机` : `Deleted ${targets.length} host(s)`,
+            'success',
+          );
+          await refreshData();
+        },
+      });
+    },
+    [refreshData, showToast, zh],
   );
 
   const handleLockVault = useCallback(async () => {
@@ -804,6 +866,9 @@ export function App() {
           <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
             <HostLibrary
               hosts={hosts}
+              loading={!inventoryReady}
+              loadError={inventoryError}
+              onRetry={() => void refreshData()}
               onProjects={openProjects}
               testingHostId={testingHostId}
               testResults={testResults}
@@ -818,6 +883,7 @@ export function App() {
                 setHostModalOpen(true);
               }}
               onDeleteHost={handleDeleteHost}
+              onBatchDeleteHosts={handleBatchDeleteHosts}
               onTestHost={handleTestHost}
               onDisconnectHost={handleDisconnectHost}
             />
@@ -1009,12 +1075,31 @@ export function App() {
             }}
           />
         )}
+        {confirmState && (
+          <ConfirmModal
+            open
+            title={confirmState.title}
+            description={confirmState.description}
+            impacts={confirmState.impacts}
+            confirmLabel={confirmState.confirmLabel}
+            busy={confirmBusy}
+            onCancel={() => {
+              if (!confirmBusy) setConfirmState(null);
+            }}
+            onConfirm={async () => {
+              setConfirmBusy(true);
+              try {
+                await confirmState.onConfirm();
+                setConfirmState(null);
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : String(err), 'danger');
+              } finally {
+                setConfirmBusy(false);
+              }
+            }}
+          />
+        )}
       </Suspense>
-      {toast && (
-        <div className="surface-modal fixed right-4 bottom-4 z-50 rounded-xl px-4 py-2.5 text-xs font-medium text-primary">
-          {toast}
-        </div>
-      )}
     </div>
   );
 }

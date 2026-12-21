@@ -9,7 +9,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
-  X,
   Zap,
 } from 'lucide-react';
 import { Approvals, Calls, type Change } from './ClientActivity';
@@ -19,6 +18,20 @@ import { clientMode } from './clientTemplates';
 import { ApiError, request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { HostDto } from '../types';
+import {
+  Button,
+  ConfirmModal,
+  DirtyBadge,
+  EmptyState,
+  ErrorBanner,
+  Pagination,
+  SearchInput,
+  Select,
+  Skeleton,
+  StatusBadge,
+  useDirtyGuard,
+  useToast,
+} from '../ui';
 import './client-access.css';
 
 import { PolicyFields, draft, policy, type ClientPolicy } from './ClientPolicy';
@@ -75,6 +88,7 @@ const withService = (scopes: string[]) =>
 export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
   const zh = useI18n().locale === 'zh';
   const t = (a: string, b: string) => (zh ? a : b);
+  const toast = useToast();
   const [board, setBoard] = useState<Board>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -83,7 +97,22 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
   const [changeMode, change] = useState<EditMode>('rotate');
   const [limits, configure] = useState(() => draft());
   const [form, setForm] = useState(false);
+  const [formDirty, setFormDirty] = useState(false);
+  const [keyQuery, setKeyQuery] = useState('');
+  const [keyStatus, setKeyStatus] = useState('');
+  const [keySort, setKeySort] = useState<'created' | 'name' | 'expires' | 'last_used'>('created');
+  const [keyPage, setKeyPage] = useState(1);
+  const [pickedInactive, setPickedInactive] = useState<string[]>([]);
+  const [confirmDlg, setConfirmDlg] = useState<{
+    title: string;
+    description?: string;
+    impacts: string[];
+    confirmLabel?: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
   const [token, setToken] = useState('');
+  const keyPageSize = 8;
+  useDirtyGuard(form && formDirty);
   const [tab, setTab] = useState<Tab>('keys');
   const [selected, select] = useState('');
   const [turbo, setTurbo] = useState('');
@@ -181,9 +210,28 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
       setTargets(key?.host_ids.filter((id) => hosts.some((h) => h.id === id)) || []);
       setDirect(key?.direct ?? false);
       setScopes(key?.scopes ?? ['monitor']);
+      setFormDirty(false);
       open('keys');
       setForm(true);
     });
+  const closeForm = () => {
+    if (busy) return;
+    if (formDirty) {
+      setConfirmDlg({
+        title: t('放弃未保存的密钥配置？', 'Discard unsaved key changes?'),
+        impacts: [t('当前表单中尚未提交的权限、主机或轮换设置将丢失', 'Unsaved scopes, host targets, or rotation changes will be lost')],
+        confirmLabel: t('放弃并关闭', 'Discard & close'),
+        onConfirm: () => {
+          setFormDirty(false);
+          setForm(false);
+          setError('');
+        },
+      });
+      return;
+    }
+    setForm(false);
+    setError('');
+  };
   const canDirect = mutable(scopes);
   const cloudOnly = scopes.length > 0 && scopes.every(isCloudScope);
   const { valid, host_tags, tools, actions } = policy(limits, scopes);
@@ -217,72 +265,76 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
               'The old token expires immediately. Pending work, Turbo and unattended grants will be cleared. Update client configuration.',
             );
   const narrow = (key: Credential, end: boolean) => {
-    if (
-      !confirm(
-        (end
-          ? t('立即使旧令牌失效？', 'Expire the previous token immediately?')
-          : t(
-              '停用并清除授权及待执行请求？已发出的命令无法撤回。',
-              'Disable access, cancel pending work and clear grants? Sent commands cannot be recalled.',
-            )) +
-          ' ' +
-          key.name,
-      )
-    )
-      return;
-    void perform(async () => {
-      setService('');
-      setTurbo('');
-      await request('/clients/' + key.id, {
-        method: 'PATCH',
-        body: JSON.stringify({ version: key.version, ...(end ? { end_overlap: true } : { disabled: true }) }),
-      });
+    setConfirmDlg({
+      title: end
+        ? t(`立即结束并行令牌 · ${key.name}`, `End token overlap · ${key.name}`)
+        : t(`停用密钥 · ${key.name}`, `Disable key · ${key.name}`),
+      description: end
+        ? t('旧令牌将立即失效，仅新令牌可继续访问。', 'The previous token expires immediately; only the new token remains valid.')
+        : t('停用后持有者将无法继续调用任何工具。', 'The holder will no longer be able to call any tools.'),
+      impacts: end
+        ? [t(`旧令牌前缀 ${key.previous_hint || '—'}… 立即失效`, `Previous token ${key.previous_hint || '—'}… stops working immediately`)]
+        : [
+            t(`停用密钥 ${key.name} (${key.hint}…)`, `Disables key ${key.name} (${key.hint}…)`),
+            t('取消该密钥的待执行请求，并清除无人值守及 Turbo 状态', 'Cancels pending requests and clears unattended / Turbo grants'),
+            t('已发出的命令无法撤回', 'Already-sent commands cannot be recalled'),
+          ],
+      confirmLabel: end ? t('结束并行', 'End overlap') : t('确认停用', 'Disable key'),
+      onConfirm: () =>
+        perform(async () => {
+          setService('');
+          setTurbo('');
+          await request('/clients/' + key.id, {
+            method: 'PATCH',
+            body: JSON.stringify({ version: key.version, ...(end ? { end_overlap: true } : { disabled: true }) }),
+          });
+          toast.push(end ? t('已结束旧令牌并行期', 'Token overlap ended') : t(`已停用密钥 ${key.name}`, `Disabled ${key.name}`), 'success');
+        }),
     });
   };
   const removeInactive = (keys: Credential[]) => {
-    const message = keys.length === 1
-      ? t('删除密钥', 'Delete key') + ' “' + keys[0].name + '”'
-      : t(`清理当前列表中 ${keys.length} 把已撤销或过期的密钥`,
-          `Delete all ${keys.length} revoked or expired keys shown`);
-    if (!confirm(message + t('？此操作无法撤销。调用与审计记录会保留。',
-      '? This cannot be undone. Call and audit records will be kept.'))) return;
-    void perform(async () => {
-      await request('/clients/cleanup', {
-        method: 'POST',
-        body: JSON.stringify({ ids: keys.map((k) => k.id) }),
-      });
+    setConfirmDlg({
+      title:
+        keys.length === 1
+          ? t(`删除密钥「${keys[0].name}」`, `Delete key "${keys[0].name}"`)
+          : t(`批量删除 ${keys.length} 把失效密钥`, `Delete ${keys.length} inactive keys`),
+      description: t('此操作无法撤销，调用日志与审计记录会保留。', 'This cannot be undone. Call logs and audit history are preserved.'),
+      impacts: [
+        ...keys.slice(0, 6).map((k) => `${k.name} (${k.hint}…)`),
+        ...(keys.length > 6 ? [t(`以及其他 ${keys.length - 6} 把密钥`, `and ${keys.length - 6} more key(s)`)] : []),
+      ],
+      confirmLabel: t(`确认删除 (${keys.length})`, `Delete (${keys.length})`),
+      onConfirm: () =>
+        perform(async () => {
+          await request('/clients/cleanup', {
+            method: 'POST',
+            body: JSON.stringify({ ids: keys.map((k) => k.id) }),
+          });
+          setPickedInactive([]);
+          toast.push(t(`已清理 ${keys.length} 把失效密钥`, `Deleted ${keys.length} inactive key(s)`), 'success');
+        }),
     });
   };
-  const issue = (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (editing && !confirm(editing.name + ' · ' + warning)) return;
-    if (
-      !minimal &&
-      canDirect &&
-      direct &&
-      !confirm(
-        t('允许该密钥在所选主机上直接执行已授权操作？', 'Allow direct execution on the selected hosts?') +
-          ' ' +
-          targets.map(host).join(' · '),
-      )
-    )
-      return;
-    const f = new FormData(e.currentTarget);
-    e.currentTarget
-      .querySelectorAll<HTMLInputElement>('input[name=pw],input[name=otp]')
-      .forEach((el) => (el.value = ''));
+  const executeIssue = (payload: {
+    name?: FormDataEntryValue | null;
+    days?: FormDataEntryValue | null;
+    priority?: FormDataEntryValue | null;
+    grace?: FormDataEntryValue | null;
+    pw: FormDataEntryValue | null;
+    otp: FormDataEntryValue | null;
+  }) => {
     void perform(async () => {
       const updates = minimal
         ? changeMode === 'grace'
-          ? { grace_seconds: Number(f.get('grace')) }
+          ? { grace_seconds: Number(payload.grace) }
           : { disabled: false }
         : {
-            name: !editing || patch ? f.get('name') : undefined,
+            name: !editing || patch ? payload.name : undefined,
             host_ids: cloudOnly ? [] : targets,
             scopes,
             direct: canDirect && direct,
-            days: f.get('days') ? Number(f.get('days')) : undefined,
-            priority: Number(f.get('priority')),
+            days: payload.days ? Number(payload.days) : undefined,
+            priority: Number(payload.priority),
             host_tags,
             tools,
             actions,
@@ -294,17 +346,53 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
           body: JSON.stringify({
             ...updates,
             version: editing?.version,
-            password: f.get('pw'),
-            otp: f.get('otp') || '',
+            password: payload.pw,
+            otp: payload.otp || '',
           }),
         },
       );
+      setFormDirty(false);
       setForm(false);
+      toast.push(editing ? t('密钥配置已更新并即时生效', 'Key policy updated') : t('新客户端密钥已签发', 'Client key issued'), 'success');
       if (res.token) {
         open('config', res.id);
         setToken(res.token);
       } else open('keys');
     });
+  };
+  const issue = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (busy) return;
+    const f = new FormData(e.currentTarget);
+    const payload = {
+      name: f.get('name'),
+      days: f.get('days'),
+      priority: f.get('priority'),
+      grace: f.get('grace'),
+      pw: f.get('pw'),
+      otp: f.get('otp'),
+    };
+    e.currentTarget
+      .querySelectorAll<HTMLInputElement>('input[name=pw],input[name=otp]')
+      .forEach((el) => (el.value = ''));
+    if (editing || (!minimal && canDirect && direct)) {
+      const impacts: string[] = [];
+      if (editing) impacts.push(`${editing.name} · ${warning}`);
+      if (!minimal && canDirect && direct) {
+        impacts.push(
+          t('已启用直控模式，授权操作将跳过逐次审批：', 'Direct execution skips per-action approval on: ') +
+            (targets.map(host).join(' · ') || t('个人云空间', 'personal cloud workspace')),
+        );
+      }
+      setConfirmDlg({
+        title: editing ? `${submitLabel} · ${editing.name}` : t('确认签发直控密钥', 'Confirm direct-execution key'),
+        impacts,
+        confirmLabel: submitLabel,
+        onConfirm: () => executeIssue(payload),
+      });
+      return;
+    }
+    executeIssue(payload);
   };
   const boost = (k: Credential, f?: FormData) =>
     perform(async () => {
@@ -415,28 +503,38 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
         {collectOpen && <Unattended clientId="" name={t('独立采集','Collector')} t={t} host={host} />}
       </div>}
       {syncError && (
-        <p role="alert">
-          {board
-            ? t('同步失败，显示上次数据。', 'Sync failed. Showing previous data.')
-            : t('同步失败。', 'Sync failed.')}{' '}
-          {syncError}
-        </p>
+        <div style={{ marginBottom: 12 }}>
+          <ErrorBanner
+            title={
+              board
+                ? t('同步失败（显示上次缓存数据）', 'Sync failed (showing cached data)')
+                : t('加载客户端密钥失败', 'Failed to load client keys')
+            }
+            message={syncError}
+            onRetry={() => void latest()}
+          />
+        </div>
       )}
       {error && (
-        <div className="ca-alert" role="alert">
-          {error}
-          <button onClick={() => setError('')} aria-label={t('关闭', 'Dismiss')}>
-            <X size={14} />
-          </button>
+        <div style={{ marginBottom: 12 }}>
+          <ErrorBanner message={error} onDismiss={() => setError('')} />
         </div>
       )}
       {form ? (
-        <form onSubmit={issue} className="ca-box ca-form">
-          <h3>
+        <form
+          onSubmit={issue}
+          onInput={() => setFormDirty(true)}
+          onChange={() => setFormDirty(true)}
+          className="ca-box ca-form"
+        >
+          <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <KeyRound size={17} />
             {editing
-              ? t('轮换密钥与权限', 'Rotate key and access')
+              ? changeMode === 'policy'
+                ? t('编辑密钥权限', 'Edit key policy')
+                : t('轮换密钥与权限', 'Rotate key and access')
               : t('创建客户端密钥', 'Create a client key')}
+            <DirtyBadge dirty={formDirty} />
           </h3>
           {editing && (
             <>
@@ -657,30 +755,21 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
             <Recheck t={t} mfa={mfa} />
           </div>
           <footer>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setForm(false);
-                setError('');
-              }}
-            >
+            <Button variant="secondary" disabled={busy} onClick={closeForm}>
               {t('取消', 'Cancel')}
-            </button>
-            <button
+            </Button>
+            <Button
               type="submit"
-              className="ca-primary"
+              variant="primary"
+              loading={busy}
               disabled={
-                busy ||
-                (!minimal &&
-                  (!valid ||
-                    (!targets.length && needsHost) ||
-                    !scopes.length))
+                !minimal &&
+                (!valid || (!targets.length && needsHost) || !scopes.length)
               }
             >
               {submitLabel}
               <ArrowRight size={15} />
-            </button>
+            </Button>
           </footer>
         </form>
       ) : (
@@ -702,7 +791,7 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
               </button>
             ))}
           </nav>
-          {!syncError && !board && <p role="status">{t('正在同步…', 'Syncing…')}</p>}
+          {!syncError && !board && <Skeleton rows={3} label={t('正在同步客户端密钥…', 'Syncing client keys…')} />}
           {board && tab === 'config' && (
             <>
               {validKeys.length > 0 && (
@@ -736,66 +825,201 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
           {board && tab === 'keys' && (
             <>
               {!board.keys.length && (
-                <section className="ca-box ca-empty">
-                  <Plug size={26} />
-                  <h3>
-                    {t('还没有客户端密钥', 'No client keys yet')}
-                  </h3>
-                  <p>
-                    {t(
-                      '默认仅读取监控数据，密钥可随时撤销。',
-                      'Read-only monitoring by default. Revoke access at any time.',
-                    )}
-                  </p>
-                  <button onClick={() => open('config')}>
-                    <Braces size={15} />
-                    {t('查看接入配置', 'View client setup')}
-                  </button>
-                </section>
-              )}
-              {board.keys.length > 0 && (
-                <p>
-                  {t(
-                    'Web 退出后密钥仍可用。缓存查询无需解锁。SSH 默认需要解锁，管理员可以为指定密钥和主机启用无人值守。',
-                    'Signing out does not revoke API keys. Cached data stays available. SSH requires an unlocked vault unless unattended access has been granted.',
+                <EmptyState
+                  icon={<Plug size={24} />}
+                  title={t('还没有客户端密钥', 'No client keys yet')}
+                  description={t(
+                    '默认仅授予只读监控权限，可按主机与云空间精确限制范围，密钥可随时轮换或撤销。',
+                    'Read-only monitoring by default. Scope per host or cloud workspace and rotate or revoke anytime.',
                   )}
-                </p>
+                  actions={
+                    <>
+                      <Button variant="primary" icon={<Plus size={15} />} onClick={() => void start()}>
+                        {t('创建密钥', 'New key')}
+                      </Button>
+                      <Button icon={<Braces size={15} />} onClick={() => open('config')}>
+                        {t('查看接入配置', 'View client setup')}
+                      </Button>
+                    </>
+                  }
+                />
               )}
-              {inactive.length > 1 && (
-                <div>
-                  <button disabled={busy || !!syncError} onClick={() => removeInactive(inactive)}>
-                    <Trash2 size={14} />
-                    {t('清理已撤销或过期密钥', 'Clear revoked or expired keys')} · {inactive.length}
-                  </button>
-                </div>
-              )}
-              {board.keys.map((k) => {
-                const unexpired = !k.revoked && k.expires > now;
-                const active = unexpired && !k.disabled;
-                const grace = active && !!k.previous_until && k.previous_until > now;
-                const canTurbo =
-                  active && !grace && !k.direct && mutable(k.scopes) && (k.host_ids.length > 0 || k.scopes.includes('cloud.write'));
-                const hot = canTurbo && !!k.turbo_until && k.turbo_until > now;
-                const label = k.revoked
-                  ? t('已撤销', 'Revoked')
-                  : !unexpired
-                    ? t('已过期', 'Expired')
-                    : k.disabled
-                      ? t('已停用', 'Disabled')
-                      : k.direct
-                        ? t('直控', 'Direct')
-                        : hot
-                          ? 'Turbo'
-                          : canTurbo
-                            ? t('需审批', 'Approval')
-                            : t('只读', 'Read only');
+              {board.keys.length > 0 && (() => {
+                const statusOf = (k: Credential) => {
+                  const unexpired = !k.revoked && k.expires > now;
+                  if (k.revoked) return 'revoked';
+                  if (!unexpired) return 'expired';
+                  if (k.disabled) return 'disabled';
+                  return 'active';
+                };
+                const filteredKeys = board.keys
+                  .filter((k) => {
+                    if (keyStatus && statusOf(k) !== keyStatus) return false;
+                    const q = keyQuery.trim().toLowerCase();
+                    if (
+                      q &&
+                      ![k.name, k.hint, ...k.scopes, ...(k.effective_tools || []), ...k.host_ids.map(host)]
+                        .join(' ')
+                        .toLowerCase()
+                        .includes(q)
+                    ) {
+                      return false;
+                    }
+                    return true;
+                  })
+                  .sort((a, b) => {
+                    if (keySort === 'name') return a.name.localeCompare(b.name);
+                    if (keySort === 'expires') return a.expires - b.expires;
+                    if (keySort === 'last_used') return (b.last_used || 0) - (a.last_used || 0);
+                    return 0;
+                  });
+                const safePage = Math.min(keyPage, Math.max(1, Math.ceil(filteredKeys.length / keyPageSize)));
+                const visibleKeys = filteredKeys.slice((safePage - 1) * keyPageSize, safePage * keyPageSize);
+                const selectedInactiveKeys = inactive.filter((k) => pickedInactive.includes(k.id));
                 return (
-                  <article key={k.id} className="ca-box ca-key" data-expired={!active}>
-                    <header>
-                      <h3>{k.name}</h3>
-                      <code>{k.hint}…</code>
-                      <span data-risk={Boolean(hot || k.direct)}>{label}</span>
-                    </header>
+                  <>
+                    <p>
+                      {t(
+                        'Web 退出后密钥仍可用。已授权的无人值守主机与独立云账户在锁库或重启后仍可执行。',
+                        'Signing out does not revoke API keys. Delegated hosts and unattended cloud accounts keep working after lock or restart.',
+                      )}
+                    </p>
+                    <div className="ui-toolbar">
+                      <SearchInput
+                        value={keyQuery}
+                        onChange={(v) => {
+                          setKeyQuery(v);
+                          setKeyPage(1);
+                        }}
+                        placeholder={t('搜索密钥名称、前缀、权限、工具或主机', 'Search key name, prefix, scope, tool, or host')}
+                      />
+                      <Select
+                        aria-label={t('按状态筛选密钥', 'Filter keys by status')}
+                        value={keyStatus}
+                        onChange={(e) => {
+                          setKeyStatus(e.target.value);
+                          setKeyPage(1);
+                        }}
+                        style={{ width: 'auto' }}
+                      >
+                        <option value="">{t('全部状态', 'All states')}</option>
+                        <option value="active">{t('有效', 'Active')}</option>
+                        <option value="disabled">{t('已停用', 'Disabled')}</option>
+                        <option value="revoked">{t('已撤销', 'Revoked')}</option>
+                        <option value="expired">{t('已过期', 'Expired')}</option>
+                      </Select>
+                      <Select
+                        aria-label={t('排序方式', 'Sort keys')}
+                        value={keySort}
+                        onChange={(e) =>
+                          setKeySort(e.target.value as 'created' | 'name' | 'expires' | 'last_used')
+                        }
+                        style={{ width: 'auto' }}
+                      >
+                        <option value="created">{t('默认排序', 'Default order')}</option>
+                        <option value="name">{t('按名称排序', 'Sort by name')}</option>
+                        <option value="expires">{t('按到期时间', 'Sort by expiry')}</option>
+                        <option value="last_used">{t('按最近调用', 'Sort by last used')}</option>
+                      </Select>
+                      {inactive.length > 1 && (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={busy || !!syncError}
+                          icon={<Trash2 size={14} />}
+                          onClick={() => removeInactive(inactive)}
+                        >
+                          {t('一键清理失效', 'Clear inactive')} · {inactive.length}
+                        </Button>
+                      )}
+                    </div>
+                    {selectedInactiveKeys.length > 0 && (
+                      <div className="ui-batch-bar">
+                        <strong>
+                          {t(
+                            `已选 ${selectedInactiveKeys.length} 把失效密钥`,
+                            `${selectedInactiveKeys.length} inactive key(s) selected`,
+                          )}
+                        </strong>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            icon={<Trash2 size={13} />}
+                            onClick={() => removeInactive(selectedInactiveKeys)}
+                          >
+                            {t('批量删除', 'Delete selected')}
+                          </Button>
+                          <Button size="sm" variant="ghost" onClick={() => setPickedInactive([])}>
+                            {t('取消选择', 'Clear')}
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                    {!filteredKeys.length && (
+                      <EmptyState
+                        title={t('无匹配的客户端密钥', 'No matching client keys')}
+                        actions={
+                          <Button
+                            onClick={() => {
+                              setKeyQuery('');
+                              setKeyStatus('');
+                              setKeyPage(1);
+                            }}
+                          >
+                            {t('清除筛选', 'Reset filters')}
+                          </Button>
+                        }
+                      />
+                    )}
+                    {visibleKeys.map((k) => {
+                      const unexpired = !k.revoked && k.expires > now;
+                      const active = unexpired && !k.disabled;
+                      const grace = active && !!k.previous_until && k.previous_until > now;
+                      const canTurbo =
+                        active && !grace && !k.direct && mutable(k.scopes) && (k.host_ids.length > 0 || k.scopes.includes('cloud.write'));
+                      const hot = canTurbo && !!k.turbo_until && k.turbo_until > now;
+                      const label = k.revoked
+                        ? t('已撤销', 'Revoked')
+                        : !unexpired
+                          ? t('已过期', 'Expired')
+                          : k.disabled
+                            ? t('已停用', 'Disabled')
+                            : k.direct
+                              ? t('直控', 'Direct')
+                              : hot
+                                ? 'Turbo'
+                                : canTurbo
+                                  ? t('需审批', 'Approval')
+                                  : t('只读', 'Read only');
+                      const badgeKey = k.revoked
+                        ? 'revoked'
+                        : !unexpired
+                          ? 'expired'
+                          : k.disabled
+                            ? 'disabled'
+                            : k.direct || hot
+                              ? 'warning'
+                              : 'active';
+                      return (
+                        <article key={k.id} className="ca-box ca-key" data-expired={!active}>
+                          <header>
+                            {!unexpired && (
+                              <input
+                                type="checkbox"
+                                aria-label={t(`选择失效密钥 ${k.name}`, `Select inactive key ${k.name}`)}
+                                checked={pickedInactive.includes(k.id)}
+                                onChange={() =>
+                                  setPickedInactive((prev) =>
+                                    prev.includes(k.id) ? prev.filter((x) => x !== k.id) : [...prev, k.id],
+                                  )
+                                }
+                              />
+                            )}
+                            <h3>{k.name}</h3>
+                            <code>{k.hint}…</code>
+                            <StatusBadge status={badgeKey} label={label} />
+                          </header>
                     <p>
                       <strong>
                         {[...k.host_ids.map(host), ...(k.host_tags || []).map((x) => '#' + x)].join(' · ') ||
@@ -942,22 +1166,26 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                       {unexpired && (
                         <button
                           disabled={busy}
-                          onClick={() => {
-                            if (
-                              confirm(
-                                t(
-                                  '撤销此密钥并取消待审批请求？',
-                                  'Revoke this key and cancel pending actions?',
-                                ) +
-                                  ' ' +
-                                  k.name,
-                              )
-                            )
-                              void perform(async () => {
-                                setTurbo('');
-                                await request('/clients/' + k.id, { method: 'DELETE' });
-                              });
-                          }}
+                          onClick={() =>
+                            setConfirmDlg({
+                              title: t(`撤销密钥「${k.name}」`, `Revoke key "${k.name}"`),
+                              description: t(
+                                '撤销后该令牌永久失效，无法重新启用。',
+                                'Revoking permanently invalidates this key and cannot be undone.',
+                              ),
+                              impacts: [
+                                t(`令牌 ${k.hint}… 立即停止所有 MCP / REST / OpenAI 调用`, `Token ${k.hint}… immediately loses MCP / REST / OpenAI access`),
+                                t('取消所有待审批任务并回收无人值守授权', 'Cancels pending requests and revokes unattended grants'),
+                              ],
+                              confirmLabel: t('确认撤销', 'Revoke key'),
+                              onConfirm: () =>
+                                perform(async () => {
+                                  setTurbo('');
+                                  await request('/clients/' + k.id, { method: 'DELETE' });
+                                  toast.push(t(`已撤销密钥 ${k.name}`, `Revoked ${k.name}`), 'success');
+                                }),
+                            })
+                          }
                         >
                           {t('撤销', 'Revoke')}
                         </button>
@@ -1007,6 +1235,15 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                   </article>
                 );
               })}
+                    <Pagination
+                      page={safePage}
+                      pageSize={keyPageSize}
+                      total={filteredKeys.length}
+                      onPageChange={setKeyPage}
+                    />
+                  </>
+                );
+              })()}
             </>
           )}
           {board && tab === 'activity' && (
@@ -1027,6 +1264,22 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
             <Calls credentials={board.keys} t={t} host={host} initial={selected} revision={revision} />
           )}
         </>
+      )}
+      {confirmDlg && (
+        <ConfirmModal
+          open
+          title={confirmDlg.title}
+          description={confirmDlg.description}
+          impacts={confirmDlg.impacts}
+          confirmLabel={confirmDlg.confirmLabel}
+          busy={busy}
+          onCancel={() => setConfirmDlg(null)}
+          onConfirm={async () => {
+            const fn = confirmDlg.onConfirm;
+            setConfirmDlg(null);
+            await fn();
+          }}
+        />
       )}
     </section>
   );

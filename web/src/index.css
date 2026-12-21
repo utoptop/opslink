@@ -4,6 +4,7 @@
 @import "./ops.css";
 @import "./upgrade.css";
 @import "./nine.css";
+@import "./ui/tokens.css";
 
 /* ==========================================================================
    AegisSSH 5-Theme Design Tokens
@@ -88,7 +89,7 @@
   --border-strong: rgba(245, 158, 11, 0.28);
   --text-primary: #faf5ef;
   --text-secondary: #dcd2e4;
-  --text-muted: #8b7b96;
+  --text-muted: #a494b0;
   --accent: #f59e0b;
   --accent-hover: #fbbf24;
   --accent-soft: rgba(245, 158, 11, 0.16);
@@ -110,7 +111,7 @@
   --border-strong: rgba(15, 23, 42, 0.19);
   --text-primary: #0f172a;
   --text-secondary: #334155;
-  --text-muted: #64748b;
+  --text-muted: #475569;
   --accent: #0284c7;
   --accent-hover: #0369a1;
   --accent-soft: rgba(2, 132, 199, 0.11);

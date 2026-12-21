@@ -48,6 +48,18 @@ import { api, ApiError, streamSsePost } from '../lib/api';
 import { useTheme } from '../lib/themes';
 import { useI18n } from '../lib/i18n';
 import type { HostDto, HostKeyMismatchDetails, SftpEntry } from '../types';
+import {
+  Button,
+  ConfirmModal,
+  DirtyBadge,
+  EmptyState,
+  ErrorBanner,
+  SearchInput,
+  Select,
+  Skeleton,
+  TaskProgress,
+  useDirtyGuard,
+} from '../ui';
 
 interface SftpWorkspaceProps {
   hosts: HostDto[];
@@ -271,7 +283,7 @@ function SftpPane({
   transferBusy,
   onTransferPaths,
 }: SftpPaneProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [cwd, setCwd] = useState<string>('.');
   const [pathInput, setPathInput] = useState<string>('.');
   const [entries, setEntries] = useState<SftpEntry[]>([]);
@@ -280,6 +292,18 @@ function SftpPane({
   const [uploading, setUploading] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [editor, setEditor] = useState<PaneEditorState | null>(null);
+  const [fileQuery, setFileQuery] = useState('');
+  const [fileSort, setFileSort] = useState<'name' | 'size' | 'kind'>('name');
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description?: string;
+    impacts: string[];
+    confirmLabel?: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const editorDirty = Boolean(editor && editor.content !== editor.original);
+  useDirtyGuard(editorDirty);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mismatchRef = useRef(onHostKeyMismatch);
@@ -345,16 +369,9 @@ function SftpPane({
     }
   }, [refreshSeq, hostId, loadDirectory]);
 
-  const openFile = useCallback(
+  const loadEditorFile = useCallback(
     async (entryPath: string) => {
       if (!hostId) return;
-      if (
-        editor &&
-        editor.content !== editor.original &&
-        !window.confirm(t('sftp.confirmDiscard'))
-      ) {
-        return;
-      }
       setEditor({
         path: entryPath,
         perms: '',
@@ -384,7 +401,26 @@ function SftpPane({
         onToast(msg);
       }
     },
-    [hostId, editor, onToast, t],
+    [hostId, onToast],
+  );
+
+  const openFile = useCallback(
+    async (entryPath: string) => {
+      if (!hostId) return;
+      if (editor && editor.content !== editor.original) {
+        setConfirmState({
+          title: t('sftp.confirmDiscard'),
+          impacts: [editor.path, entryPath],
+          confirmLabel: locale === 'zh' ? '放弃更改' : 'Discard changes',
+          onConfirm: async () => {
+            await loadEditorFile(entryPath);
+          },
+        });
+        return;
+      }
+      await loadEditorFile(entryPath);
+    },
+    [hostId, editor, loadEditorFile, t],
   );
 
   const saveEditor = useCallback(async () => {
@@ -404,7 +440,15 @@ function SftpPane({
   }, [hostId, editor, loadDirectory, onToast, t]);
 
   const closeEditor = useCallback(() => {
-    if (editor && editor.content !== editor.original && !window.confirm(t('sftp.confirmDiscard'))) {
+    if (editor && editor.content !== editor.original) {
+      setConfirmState({
+        title: t('sftp.confirmDiscard'),
+        impacts: [editor.path],
+        confirmLabel: locale === 'zh' ? '放弃更改' : 'Discard changes',
+        onConfirm: () => {
+          setEditor(null);
+        },
+      });
       return;
     }
     setEditor(null);
@@ -538,28 +582,98 @@ function SftpPane({
     }
   };
 
-  const handleDelete = async (entry: SftpEntry) => {
+  const handleDelete = (entry: SftpEntry) => {
     if (!hostId) return;
     const isDir = entry.kind === 'dir';
-    const confirmed = window.confirm(
-      isDir
+    setConfirmState({
+      title: isDir
+        ? locale === 'zh'
+          ? `删除远端目录「${entry.name}」`
+          : `Delete remote directory "${entry.name}"`
+        : locale === 'zh'
+          ? `删除远端文件「${entry.name}」`
+          : `Delete remote file "${entry.name}"`,
+      description: isDir
         ? t('sftp.confirmDeleteDir', { path: entry.path })
         : t('sftp.confirmDeleteFile', { path: entry.path }),
-    );
-    if (!confirmed) return;
-    try {
-      await api.sftpDelete(hostId, entry.path, isDir);
-      if (editor?.path === entry.path) {
-        setEditor(null);
-      }
-      onToast(t('sftp.deletedToast', { name: entry.name }));
-      void loadDirectory(hostId, cwd);
-    } catch (err) {
-      handleApiError(err, setDirError);
-    }
+      impacts: [
+        `${hostName || hostId}: ${entry.path}`,
+        isDir
+          ? locale === 'zh'
+            ? '将永久删除该目录（此操作无法撤销）'
+            : 'Permanently removes this directory (cannot be undone)'
+          : locale === 'zh'
+            ? '将永久删除该文件（此操作无法撤销）'
+            : 'Permanently deletes this file (cannot be undone)',
+      ],
+      confirmLabel: t('common.delete'),
+      onConfirm: async () => {
+        try {
+          await api.sftpDelete(hostId, entry.path, isDir);
+          if (editor?.path === entry.path) {
+            setEditor(null);
+          }
+          onToast(t('sftp.deletedToast', { name: entry.name }));
+          void loadDirectory(hostId, cwd);
+        } catch (err) {
+          handleApiError(err, setDirError);
+        }
+      },
+    });
   };
 
-  const allSelected = entries.length > 0 && selectedPaths.length === entries.length;
+  const handleBatchDelete = () => {
+    if (!hostId || !selectedPaths.length) return;
+    const targets = entries.filter((e) => selectedPaths.includes(e.path));
+    if (!targets.length) return;
+    setConfirmState({
+      title:
+        locale === 'zh'
+          ? `批量删除 ${targets.length} 个远端条目`
+          : `Delete ${targets.length} remote item(s)`,
+      description:
+        locale === 'zh'
+          ? '确认永久删除所选文件或目录？此操作无法撤销。'
+          : 'Permanently delete the selected files or directories? This cannot be undone.',
+      impacts: [
+        ...targets.slice(0, 6).map((e) => `${hostName || hostId}: ${e.path}`),
+        ...(targets.length > 6
+          ? [locale === 'zh' ? `以及其他 ${targets.length - 6} 项` : `and ${targets.length - 6} more item(s)`]
+          : []),
+      ],
+      confirmLabel: `${t('common.delete')} (${targets.length})`,
+      onConfirm: async () => {
+        try {
+          for (const item of targets) {
+            await api.sftpDelete(hostId, item.path, item.kind === 'dir');
+            if (editor?.path === item.path) setEditor(null);
+          }
+          setSelectedPaths([]);
+          onToast(
+            locale === 'zh'
+              ? `已批量删除 ${targets.length} 个远端条目`
+              : `Deleted ${targets.length} remote item(s)`,
+          );
+          void loadDirectory(hostId, cwd);
+        } catch (err) {
+          handleApiError(err, setDirError);
+        }
+      },
+    });
+  };
+
+  const visibleEntries = useMemo(() => {
+    const q = fileQuery.trim().toLowerCase();
+    return entries
+      .filter((e) => !q || e.name.toLowerCase().includes(q))
+      .sort((a, b) => {
+        if (fileSort === 'size') return b.size - a.size || a.name.localeCompare(b.name);
+        if (fileSort === 'kind') return a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name);
+        return (a.kind === 'dir' ? 0 : 1) - (b.kind === 'dir' ? 0 : 1) || a.name.localeCompare(b.name);
+      });
+  }, [entries, fileQuery, fileSort]);
+
+  const allSelected = visibleEntries.length > 0 && visibleEntries.every((e) => selectedPaths.includes(e.path));
 
   function toggleSelect(path: string) {
     setSelectedPaths((prev) =>
@@ -723,20 +837,59 @@ function SftpPane({
       )}
 
       {dirError && (
-        <div className="m-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
-          {dirError}
+        <div className="m-2">
+          <ErrorBanner
+            message={dirError}
+            onRetry={hostId ? () => void loadDirectory(hostId, cwd) : undefined}
+            onDismiss={() => setDirError(null)}
+          />
         </div>
       )}
+      {uploading && (
+        <div className="mx-2 my-1">
+          <TaskProgress label={t('sftp.uploading')} status="running" />
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-subtle px-2.5 py-1.5">
+        <SearchInput
+          value={fileQuery}
+          onChange={setFileQuery}
+          placeholder={locale === 'zh' ? '筛选当前目录文件…' : 'Filter files in directory…'}
+        />
+        <Select
+          selectSize="sm"
+          aria-label={locale === 'zh' ? '文件排序' : 'Sort files'}
+          value={fileSort}
+          onChange={(e) => setFileSort(e.target.value as 'name' | 'size' | 'kind')}
+          style={{ width: 'auto' }}
+        >
+          <option value="name">{locale === 'zh' ? '按名称' : 'By name'}</option>
+          <option value="size">{locale === 'zh' ? '按大小' : 'By size'}</option>
+          <option value="kind">{locale === 'zh' ? '按类型' : 'By type'}</option>
+        </Select>
+        {selectedPaths.length > 0 && (
+          <Button size="sm" variant="danger" icon={<Trash2 size={13} />} onClick={handleBatchDelete}>
+            {t('common.delete')} ({selectedPaths.length})
+          </Button>
+        )}
+        <DirtyBadge dirty={editorDirty} />
+      </div>
 
       {/* Split inside Pane: File Listing (top) + Independent Inline Editor (bottom in Dual Mode) */}
       <div className="flex min-h-0 flex-1 flex-col divide-y divide-[var(--border-subtle)] overflow-hidden">
         <div className={`${dockEditorInline && editor ? 'h-[48%]' : 'flex-1'} overflow-auto`}>
+          {loadingDir && entries.length === 0 ? (
+            <div className="p-3">
+              <Skeleton rows={4} label={locale === 'zh' ? '正在加载目录…' : 'Loading directory…'} />
+            </div>
+          ) : (
           <table className="w-full border-collapse text-left text-xs">
             <thead className="sticky top-0 z-10 border-b border-subtle bg-panel text-[11px] text-muted">
               <tr>
                 <th className="w-7 py-2 pl-2.5 pr-1">
                   <input
                     type="checkbox"
+                    aria-label={t('sftp.selectAll')}
                     checked={allSelected}
                     onChange={toggleSelectAll}
                     title={t('sftp.selectAll')}
@@ -749,7 +902,7 @@ function SftpPane({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
-              {entries.map((entry) => {
+              {visibleEntries.map((entry) => {
                 const isOpened = editor?.path === entry.path;
                 const isChecked = selectedPaths.includes(entry.path);
                 return (
@@ -857,16 +1010,49 @@ function SftpPane({
                   </tr>
                 );
               })}
-              {!loadingDir && entries.length === 0 && (
+              {!loadingDir && visibleEntries.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="px-4 py-10 text-center text-muted">
-                    {t('sftp.emptyDir')}
+                  <td colSpan={5} className="p-4">
+                    <EmptyState
+                      icon={<Folder size={20} />}
+                      title={fileQuery ? (locale === 'zh' ? '无匹配文件' : 'No matching files') : t('sftp.emptyDir')}
+                      actions={
+                        fileQuery ? (
+                          <Button size="sm" onClick={() => setFileQuery('')}>
+                            {locale === 'zh' ? '清除搜索' : 'Clear search'}
+                          </Button>
+                        ) : undefined
+                      }
+                    />
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
+          )}
         </div>
+        {confirmState && (
+          <ConfirmModal
+            open
+            title={confirmState.title}
+            description={confirmState.description}
+            impacts={confirmState.impacts}
+            confirmLabel={confirmState.confirmLabel}
+            busy={confirmBusy}
+            onCancel={() => {
+              if (!confirmBusy) setConfirmState(null);
+            }}
+            onConfirm={async () => {
+              setConfirmBusy(true);
+              try {
+                await confirmState.onConfirm();
+                setConfirmState(null);
+              } finally {
+                setConfirmBusy(false);
+              }
+            }}
+          />
+        )}
 
         {/* Docked per-pane CodeMirror editor in Dual-Pane mode: edit TWO files side-by-side! */}
         {dockEditorInline && editor && (

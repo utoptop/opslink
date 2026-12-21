@@ -17,6 +17,7 @@ import type { HostDto, HostKeyMismatchDetails, SplitLayout, TerminalTab } from '
 import { TerminalPane, type TerminalLiveMeta, type TerminalPaneHandle } from './TerminalPane';
 import { suggestedCommand, type ExcerptSource, type TerminalExcerpt } from './TerminalContext';
 import { TerminalAiDrawer } from './TerminalAiDrawer';
+import { Button, EmptyState } from '../ui';
 
 interface TerminalWorkspaceProps {
   visible?: boolean;
@@ -224,6 +225,8 @@ export function TerminalWorkspace({
               <div className="flex items-center gap-0.5 rounded-lg border border-subtle bg-canvas p-0.5">
                 <button
                   type="button"
+                  aria-label={t('term.singlePane')}
+                  aria-pressed={splitLayout === 'single'}
                   title={t('term.singlePane')}
                   onClick={() => onSplitLayoutChange('single')}
                   className={`rounded-md p-1 transition ${
@@ -234,6 +237,8 @@ export function TerminalWorkspace({
                 </button>
                 <button
                   type="button"
+                  aria-label={t('term.splitVertical')}
+                  aria-pressed={splitLayout === 'vertical'}
                   title={t('term.splitVertical')}
                   onClick={() => onSplitLayoutChange('vertical')}
                   className={`rounded-md p-1 transition ${
@@ -244,6 +249,8 @@ export function TerminalWorkspace({
                 </button>
                 <button
                   type="button"
+                  aria-label={t('term.splitHorizontal')}
+                  aria-pressed={splitLayout === 'horizontal'}
                   title={t('term.splitHorizontal')}
                   onClick={() => onSplitLayoutChange('horizontal')}
                   className={`rounded-md p-1 transition ${
@@ -275,14 +282,19 @@ export function TerminalWorkspace({
         {/* Pane body */}
         <div className="relative min-h-0 flex-1 bg-canvas">
           {paneTabs.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center overflow-y-auto p-6 text-center">
-              <div className="badge-accent mb-3 flex h-12 w-12 items-center justify-center rounded-2xl">
-                <TerminalIcon className="h-6 w-6" />
+            <div className="flex h-full flex-col items-center justify-center overflow-y-auto p-4 sm:p-6">
+              <div className="w-full max-w-2xl">
+                <EmptyState
+                  icon={<TerminalIcon size={22} />}
+                  title={splitLayout === 'single' ? t('term.emptyTitle') : t('term.emptyPane', { n: paneIndex + 1 })}
+                  description={t('term.emptyDesc')}
+                  actions={
+                    <Button variant="primary" icon={<Plus size={15} />} onClick={() => onChooseHost(paneIndex)}>
+                      {t('term.chooseHost')}
+                    </Button>
+                  }
+                />
               </div>
-              <p className="text-sm font-semibold text-primary">
-                {splitLayout === 'single' ? t('term.emptyTitle') : t('term.emptyPane', { n: paneIndex + 1 })}
-              </p>
-              <p className="mt-1.5 max-w-md text-xs leading-relaxed text-muted">{t('term.emptyDesc')}</p>
 
               {hosts.length > 0 && (
                 <div className="mt-6 w-full max-w-2xl">
