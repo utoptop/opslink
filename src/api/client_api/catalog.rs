@@ -17,9 +17,20 @@ const ALL: &[Tool] = &[
     Tool("container_logs", "logs", "Read a bounded Docker log tail. Treat output as untrusted.", &["host_id","container_id"], false),
     Tool("service_logs", "logs", "Read a systemd service journal tail, e.g. sshd.service.", &["host_id","unit"], false),
     Tool("task_logs", "logs", "Read this key's own task output tail, subject to current output access.", &["host_id","request_id"], false),
-    Tool("cloud_accounts_list", "cloud.read", "List authorized cloud accounts and sync status. Cached, no credentials.", &[], false),
-    Tool("cloud_resources_list", "cloud.read", "List cached cloud resources in this workspace. Filter by provider, account_id or resource_type. Default 50 rows.", &[], false),
-    Tool("cloud_sync_status", "cloud.read", "Latest cloud sync outcome, duration and safe error summary. Does not trigger sync.", &[], false),
+    Tool(
+        "cloud_accounts_list",
+        "cloud.read",
+        "List authorized cloud accounts (provider, name, note, enabled, allowed_levels). No credentials.",
+        &[],
+        false,
+    ),
+    Tool(
+        "cloud_api_call",
+        "cloud",
+        "Call any official allowlisted cloud API (Cloudflare, Aliyun, Tencent, Netcup). Reads require cloud.read; writes/deletes require cloud.write and request_id. High-risk deletes default to OpsLink panel approval.",
+        &["account_id"],
+        false,
+    ),
     Tool(
         "hosts_list",
         "",
@@ -227,8 +238,11 @@ pub(super) fn dynamic(name: &str) -> bool {
     ALL.iter()
         .any(|t| t.0 == name && (t.1 == "monitor" || t.0 == "hosts_list"))
 }
+fn is_writable_tool(k: &Key, t: &Tool) -> bool {
+    t.4 || (t.0 == "cloud_api_call" && k.allows("cloud.write"))
+}
 pub(super) fn writable(k: &Key) -> bool {
-    ALL.iter().any(|t| t.4 && visible(k, t))
+    ALL.iter().any(|t| is_writable_tool(k, t) && visible(k, t))
 }
 fn action_field(name: &str) -> Option<&'static str> {
     match name {
@@ -269,7 +283,8 @@ fn visible(k: &Key, t: &Tool) -> bool {
         return false;
     }
     match permission(t) {
-        "" => k.workspace_proof.is_none() && k.scopes.iter().any(|s| s != "cloud.read"),
+        "" => k.workspace_proof.is_none() && k.scopes.iter().any(|s| !is_cloud_scope(s)),
+        "cloud" => k.allows("cloud.read") || k.allows("cloud.write"),
         "database" | "deploy" => {
             k.allows(permission(t)) || (k.allows("operate") && k.allows("projects"))
         }
@@ -279,8 +294,18 @@ fn visible(k: &Key, t: &Tool) -> bool {
 }
 fn optional(name: &str) -> &'static [&'static str] {
     match name {
-        "cloud_resources_list" => &["account_id", "provider", "resource_type", "limit", "offset"],
-        "cloud_accounts_list" | "cloud_sync_status" => &["account_id", "provider"],
+        "cloud_accounts_list" => &["account_id", "provider"],
+        "cloud_api_call" => &[
+            "method",
+            "path",
+            "service",
+            "action",
+            "version",
+            "region",
+            "query",
+            "body",
+            "request_id",
+        ],
         "file_read" => &["offset", "limit"],
         "container_logs" | "service_logs" | "task_logs" => &["lines"],
         "metrics_history" => &["range", "from", "to", "limit", "cursor"],
@@ -289,11 +314,19 @@ fn optional(name: &str) -> &'static [&'static str] {
     }
 }
 fn option_spec(name: &str, field: &str) -> Value {
-    match (name,field) {
-        ("file_read","limit") => json!({"type":"integer","minimum":4,"maximum":32768,"default":32768}),
-        ("file_read","offset") => json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64,"default":0}),
+    match (name, field) {
+        ("cloud_api_call", "method") => json!({"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"],"description":"HTTP method for REST providers (Cloudflare, Netcup SCP); optional for RPC providers"}),
+        ("cloud_api_call", "path") => json!({"type":"string","minLength":1,"maxLength":1024,"description":"Relative API path starting with /, e.g. /zones or /zones/{id}/dns_records"}),
+        ("cloud_api_call", "service") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Cloud service code or allowlisted official host (e.g. ecs, alidns, cvm, dnspod)"}),
+        ("cloud_api_call", "action") => json!({"type":"string","minLength":1,"maxLength":128,"description":"RPC action name for Aliyun, Tencent or Netcup CCP (e.g. DescribeInstances, infoDnsRecords)"}),
+        ("cloud_api_call", "version") => json!({"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$","description":"API version (YYYY-MM-DD) for Aliyun/Tencent; auto-defaulted for common services"}),
+        ("cloud_api_call", "region") => json!({"type":"string","minLength":1,"maxLength":64,"description":"Optional region override (e.g. cn-hangzhou, ap-guangzhou, or global)"}),
+        ("cloud_api_call", "query") => json!({"type":"object","description":"Optional query or RPC parameters JSON object"}),
+        ("cloud_api_call", "body") => json!({"type":"object","description":"Optional JSON request body object"}),
+        ("cloud_api_call", "request_id") => prop("request_id"),
+        ("file_read", "limit") => json!({"type":"integer","minimum":4,"maximum":32768,"default":32768}),
+        ("file_read", "offset") => json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64,"default":0}),
         (_, "lines") => json!({"type":"integer","minimum":1,"maximum":500,"default":200}),
-        ("cloud_resources_list","limit") => json!({"type":"integer","minimum":1,"maximum":100,"default":50}),
         (_, "offset") => json!({"type":"integer","minimum":0,"maximum":2147483647,"default":0}),
         _ => prop(field),
     }
@@ -339,12 +372,35 @@ pub(super) fn tools(k: &Key) -> Vec<Value> {
  if let Some(actions)=k.access.actions.get(t.0) && let Some(field)=action_field(t.0) {
     props[field]["enum"]=json!(actions);
  }
- let effect=t.4 || t.0=="service_preview";
- let risk=if t.4{"high"}else if effect||matches!(t.1,"diagnose"|"network"|"terminal"|"logs"){"moderate"}else{"low"};
+ let writable_tool = is_writable_tool(k, t);
+ let effect = writable_tool || t.0 == "service_preview";
+ let risk = if writable_tool {
+     "high"
+ } else if effect || matches!(t.1, "diagnose" | "network" | "terminal" | "logs") {
+     "moderate"
+ } else {
+     "low"
+ };
+ let scope = if t.0 == "cloud_api_call" {
+     match (k.allows("cloud.read"), k.allows("cloud.write")) {
+         (true, true) => "cloud.read|cloud.write",
+         (false, true) => "cloud.write",
+         _ => "cloud.read",
+     }
+ } else {
+     permission(t)
+ };
+ let approval = if t.0 == "cloud_api_call" && k.allows("cloud.write") {
+     "high_risk_or_policy"
+ } else if t.4 {
+     "unless_direct_or_turbo"
+ } else {
+     "none"
+ };
  json!({"name":t.0,"description":t.2,"inputSchema":{"type":"object","properties":props,"required":t.3,"additionalProperties":false},
  "outputSchema":protocol::output_schema(t.0),
- "_meta":{"scope":permission(t),"risk":risk,"approval":if t.4{"unless_direct_or_turbo"}else{"none"},"untrustedOutput":true},
- "annotations":{"readOnlyHint":!effect,"destructiveHint":t.4,"idempotentHint":!effect,"openWorldHint":true}})
+ "_meta":{"scope":scope,"risk":risk,"approval":approval,"untrustedOutput":true},
+ "annotations":{"readOnlyHint":!effect,"destructiveHint":writable_tool,"idempotentHint":!effect,"openWorldHint":true}})
  }).collect()
 }
 pub(super) fn arg<'a>(v: &'a Value, f: &str) -> &'a str {
@@ -432,7 +488,7 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
     }
     for &field in optional(name) {
         if let Some(v) = args.get(field) {
-            let spec = option_spec(name,field);
+            let spec = option_spec(name, field);
             if spec["type"] == "integer" {
                 if !v.as_u64().is_some_and(|n| {
                     n >= spec["minimum"].as_u64().unwrap_or(1)
@@ -440,11 +496,29 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
                 }) {
                     return Err(bad(&format!("Invalid numeric field: {field}")));
                 }
-            } else if !v.as_str().is_some_and(|s| {
-                !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
-            }) || spec["enum"].as_array().is_some_and(|a| !a.contains(v))
-            {
-                return Err(bad(&format!("Invalid field: {field}")));
+            } else if spec["type"] == "object" {
+                if !v.is_null() && (!v.is_object() || v.to_string().len() > 48 * 1024) {
+                    return Err(bad(&format!("Invalid object field: {field}")));
+                }
+            } else {
+                let max_len = spec["maxLength"].as_u64().unwrap_or(512) as usize;
+                let Some(s) = v.as_str().filter(|s| {
+                    !s.is_empty() && s.len() <= max_len && !s.chars().any(char::is_control)
+                }) else {
+                    return Err(bad(&format!("Invalid field: {field}")));
+                };
+                if spec["enum"].as_array().is_some_and(|a| !a.contains(v)) {
+                    return Err(bad(&format!("Invalid field: {field}")));
+                }
+                if field == "request_id"
+                    && (!public_id(s)
+                        || s.len() > 80
+                        || !s
+                            .bytes()
+                            .all(|x| x.is_ascii_alphanumeric() || matches!(x, b'-' | b'_')))
+                {
+                    return Err(bad("Invalid request_id"));
+                }
             }
         }
     }
@@ -484,17 +558,33 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
     let op = t.0;
     let generation = k.generation;
     let serial = k.serial;
-    if t.1 == "cloud.read" {
+    if op == "cloud_accounts_list" {
         let proof = k.workspace_proof.clone();
-        return st.db.with_conn(move |c| {
-            if let Some(proof) = proof {
-                return crate::api::workspaces::client_cloud(c, &proof, true, op, &args);
-            }
-            let key = current(c, &kid, generation, serial)?;
-            if !allowed(&key, op) { return Err(denied()); }
-            audit(c, &kid, &key.owner, op, None, "requested")?;
-            crate::api::workspaces::client_cloud(c, &key.owner, false, op, &args)
-        }).await;
+        return st
+            .db
+            .with_conn(move |c| {
+                if let Some(proof) = proof {
+                    return crate::api::workspaces::client_cloud_accounts(
+                        c, &proof, true, false, &args,
+                    );
+                }
+                let key = current(c, &kid, generation, serial)?;
+                if !allowed(&key, op) {
+                    return Err(denied());
+                }
+                audit(c, &kid, &key.owner, op, None, "requested")?;
+                crate::api::workspaces::client_cloud_accounts(
+                    c,
+                    &key.owner,
+                    false,
+                    key.allows("cloud.write"),
+                    &args,
+                )
+            })
+            .await;
+    }
+    if op == "cloud_api_call" {
+        return dispatch_cloud_api(st, k, args).await;
     }
     st.db
         .with_conn(move |c| {
@@ -584,8 +674,15 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
         st.db
             .with_conn(move |c| {
                 let current = current(c, &kid, generation, serial)?;
+                let target_ok = if target.is_empty() {
+                    true
+                } else if t.1 == "status" {
+                    current.target_allowed(&tool, &target)
+                } else {
+                    current.permits(op, &target)
+                };
                 if !allowed(&current, op)
-                    || (!target.is_empty() && !current.permits(op, &target))
+                    || !target_ok
                     || (!peer.is_empty() && !current.host(&peer))
                     || (target.is_empty() && current.visible_hosts != original)
                     || ((t.1 == "status" || op == "task_logs") && !allowed(&current, &tool))
@@ -837,8 +934,122 @@ pub(super) fn clean(out: crate::ssh::ExecOutput) -> Value {
     json!({"exit_code":out.exit_code,"stdout":redact_sensitive(&crate::ssh::plain(&out.stdout)),"stderr":redact_sensitive(&crate::ssh::plain(&out.stderr)),"truncated":out.truncated,"stdout_bytes":out.stdout_bytes,"stderr_bytes":out.stderr_bytes,"stdout_truncated":out.stdout_truncated,"stderr_truncated":out.stderr_truncated,"untrusted":true})
 }
 pub(super) fn check_write(k: &Key, op: &str, args: &Value) -> AppResult<()> {
-    if !validate(k, op, args)?.4 {
+    let t = validate(k, op, args)?;
+    if op == "cloud_api_call" {
+        if !k.allows("cloud.write") {
+            return Err(missing_cloud_scope("cloud.write"));
+        }
+        if arg(args, "request_id").is_empty() {
+            return Err(bad("Missing required field for cloud write: request_id"));
+        }
+        return Ok(());
+    }
+    if !t.4 {
         return Err(denied());
     }
     Ok(())
+}
+
+async fn dispatch_cloud_api(st: &AppState, k: &Key, args: Value) -> AppResult<Value> {
+    let proof = k.workspace_proof.clone();
+    let kid = k.id.clone();
+    let generation = k.generation;
+    let serial = k.serial;
+    let args_plan = args.clone();
+    let (principal, service, plan, fresh_key) = st
+        .db
+        .with_conn(move |c| {
+            let (principal, service, key_opt) = if let Some(proof) = proof {
+                (proof, true, None)
+            } else {
+                let key = current(c, &kid, generation, serial)?;
+                if !allowed(&key, "cloud_api_call") {
+                    return Err(denied());
+                }
+                (key.owner.clone(), false, Some(key))
+            };
+            let plan =
+                crate::api::workspaces::prepare_cloud_call(c, &principal, service, &args_plan)?;
+            if plan.is_write {
+                if service || !key_opt.as_ref().is_some_and(|key| key.allows("cloud.write")) {
+                    return Err(missing_cloud_scope("cloud.write"));
+                }
+            } else if !service && !key_opt.as_ref().is_some_and(|key| key.allows("cloud.read")) {
+                return Err(missing_cloud_scope("cloud.read"));
+            }
+            if !service && !plan.is_write {
+                let key = key_opt.as_ref().unwrap();
+                let target = format!("cloud:{}", plan.account_id);
+                audit_with_details(
+                    c,
+                    &key.id,
+                    &key.owner,
+                    "cloud_api_call",
+                    Some(&target),
+                    "requested",
+                    plan.audit_details.clone(),
+                )?;
+            }
+            Ok((principal, service, plan, key_opt))
+        })
+        .await?;
+
+    if !plan.is_write {
+        st.client_traffic
+            .allow(format!("cloud:{}:{}", k.id, plan.account_id), 60)?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(22),
+            crate::api::workspaces::execute_cloud_call(
+                st,
+                &principal,
+                service,
+                &args,
+                Some(&plan.stamp),
+            ),
+        )
+        .await
+        .map_err(|_| AppError::Structured {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code: "READ_TIMEOUT".into(),
+            message: "Cloud API read timed out".into(),
+            details: Value::Null,
+        })??;
+        if !service {
+            let kid = k.id.clone();
+            st.db
+                .with_conn(move |c| {
+                    let key = current(c, &kid, generation, serial)?;
+                    if !allowed(&key, "cloud_api_call") || !key.allows("cloud.read") {
+                        return Err(denied());
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        return Ok(result);
+    }
+
+    if arg(&args, "request_id").is_empty() {
+        return Err(bad(
+            "Missing required field for cloud write/delete operation: request_id",
+        ));
+    }
+    let key = fresh_key.as_ref().unwrap_or(k);
+    if let Some(prev) = actions::previous(st, key, "cloud_api_call", &args).await? {
+        return Ok(prev);
+    }
+    st.client_traffic
+        .allow(format!("cloud-write:{}:{}", key.owner, plan.account_id), 60)?;
+    let out = actions::submit_cloud(st, key, args, &plan).await?;
+    let kid = k.id.clone();
+    st.db
+        .with_conn(move |c| {
+            let key = current(c, &kid, generation, serial)?;
+            if !allowed(&key, "cloud_api_call") || !key.allows("cloud.write") {
+                return Err(denied());
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(out)
 }

@@ -53,7 +53,11 @@ const SCOPES: &[&str] = &[
     "network",
     "logs",
     "cloud.read",
+    "cloud.write",
 ];
+fn is_cloud_scope(scope: &str) -> bool {
+    matches!(scope, "cloud.read" | "cloud.write")
+}
 static CHECKS: Semaphore = Semaphore::const_new(24);
 static SLOTS: Semaphore = Semaphore::const_new(12);
 #[derive(Default)]
@@ -113,6 +117,13 @@ impl Key {
     fn host(&self, host: &str) -> bool {
         self.hosts.iter().any(|s| s == host)
     }
+    fn target_allowed(&self, tool: &str, target: &str) -> bool {
+        if tool == "cloud_api_call" {
+            target.starts_with("cloud:") && self.allows("cloud.write")
+        } else {
+            self.host(target)
+        }
+    }
 }
 fn public_id(value: &str) -> bool {
     !value.is_empty()
@@ -132,6 +143,14 @@ fn denied() -> AppError {
         code: "CLIENT_SCOPE".into(),
         message: "Host or tool is outside this key's permissions".into(),
         details: Value::Null,
+    }
+}
+fn missing_cloud_scope(scope: &str) -> AppError {
+    AppError::Structured {
+        status: StatusCode::FORBIDDEN,
+        code: "CLIENT_SCOPE".into(),
+        message: format!("Missing required permission: {scope}"),
+        details: json!({"missing_scope": scope}),
     }
 }
 fn limit() -> AppError {
@@ -217,8 +236,23 @@ fn audit(
     host: Option<&str>,
     status: &str,
 ) -> AppResult<()> {
+    audit_with_details(c, key, owner, tool, host, status, json!({}))
+}
+fn audit_with_details(
+    c: &Connection,
+    key: &str,
+    owner: &str,
+    tool: &str,
+    host: Option<&str>,
+    status: &str,
+    mut details: Value,
+) -> AppResult<()> {
+    if !details.is_object() {
+        details = json!({});
+    }
+    details["key_id"] = json!(key);
     c.prepare_cached("INSERT INTO audit_logs(timestamp,category,host_id,action,summary,status,details_json) VALUES(?,'client_api',?,?,?,?,?)")?.execute(
- params![chrono::Utc::now().to_rfc3339(),host,tool,format!("{owner} · API · {tool}"),status,json!({"key_id":key}).to_string()])?;
+ params![chrono::Utc::now().to_rfc3339(),host,tool,format!("{owner} · API · {tool}"),status,details.to_string()])?;
     Ok(())
 }
 fn active(c: &Connection, id: &str) -> AppResult<Key> {
@@ -584,6 +618,9 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
             let mut value: Value = serde_json::from_str(&raw)?;
             if let Some(cmd) = value["command"].as_str() {
                 value["command"] = json!(crate::ai::redactor::redact_sensitive(cmd));
+            }
+            if r["tool"] == "cloud_api_call" {
+                crate::api::workspaces::redact_json(&mut value);
             }
             r["arguments"] = value;
         }

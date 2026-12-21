@@ -494,3 +494,172 @@ async fn power_operations_use_scoped_ids_and_confirm_final_state() -> AppResult<
     assert_eq!(rpc.calls[2], "PATCH 1 true");
     Ok(())
 }
+
+#[test]
+fn generic_gateway_signing_ssrf_and_classification() -> AppResult<()> {
+    let http = transport::client()?;
+    let now = chrono::DateTime::from_timestamp(1700000000, 0).unwrap();
+
+    // 1. Cloudflare: REST method classification, Bearer auth, SSRF rejection
+    let cf = account("cloudflare", &[]);
+    let mut cf_cred = Credential::default();
+    cf_cred.token = "cf-secret-token-123456".into();
+
+    let cf_read = client::plan_call(
+        &cf,
+        &json!({"account_id":"a","method":"GET","path":"/zones?per_page=20","query":{"status":"active"}}),
+        "stamp".into(),
+    )?;
+    assert!(!cf_read.is_write && !cf_read.is_high_risk);
+    let cf_req = transport::build_generic_request(&http, &cf_cred, &cf_read.spec_for_test(), now, "n")?;
+    assert_eq!(
+        cf_req.url().as_str(),
+        "https://api.cloudflare.com/client/v4/zones?per_page=20&status=active"
+    );
+    assert!(cf_req.headers()["authorization"].is_sensitive());
+
+    let cf_head = client::plan_call(&cf, &json!({"account_id":"a","method":"HEAD","path":"/zones"}), "s".into())?;
+    assert!(!cf_head.is_write && !cf_head.is_high_risk);
+
+    let cf_post = client::plan_call(
+        &cf,
+        &json!({"account_id":"a","method":"POST","path":"/zones/z1/dns_records","body":{"type":"A","name":"a.example.org","content":"1.2.3.4"}}),
+        "s".into(),
+    )?;
+    assert!(cf_post.is_write && !cf_post.is_high_risk);
+
+    let cf_del = client::plan_call(
+        &cf,
+        &json!({"account_id":"a","method":"DELETE","path":"/zones/z1/dns_records/r1"}),
+        "s".into(),
+    )?;
+    assert!(cf_del.is_write && cf_del.is_high_risk);
+
+    for evil in [
+        json!({"account_id":"a","path":"https://evil.example/zones"}),
+        json!({"account_id":"a","path":"//evil.example/zones"}),
+        json!({"account_id":"a","path":"/zones/../../etc/passwd"}),
+        json!({"account_id":"a","path":"/zones/%2e%2e/secret"}),
+        json!({"account_id":"a","path":"/zones@evil.example"}),
+        json!({"account_id":"a","path":"/zones","service":"evil.example"}),
+        json!({"account_id":"a","method":"GET","path":"/zones","body":{"x":1}}),
+    ] {
+        assert!(client::plan_call(&cf, &evil, "s".into()).is_err(), "must reject {evil}");
+    }
+
+    // 2. Aliyun: ACS3-HMAC-SHA256 reference vector, read/write/high-risk, *.aliyuncs.com whitelist
+    let mut ali = account("aliyun", &[]);
+    ali.region = "cn-hangzhou".into();
+    let mut ak = Credential::default();
+    ak.key = "FixtureKey".into();
+    ak.secret = "fixture-secret".into();
+    let ali_read = client::plan_call(
+        &ali,
+        &json!({"account_id":"a","service":"ecs","action":"DescribeInstances","query":{"MaxResults":50,"NextToken":"a b+=*~"}}),
+        "s".into(),
+    )?;
+    assert!(!ali_read.is_write && !ali_read.is_high_risk);
+    let ali_req = transport::build_generic_request(&http, &ak, &ali_read.spec_for_test(), now, "fixture-nonce")?;
+    assert_eq!(ali_req.url().host_str(), Some("ecs.cn-hangzhou.aliyuncs.com"));
+    assert!(
+        ali_req.headers()["authorization"]
+            .to_str()
+            .unwrap()
+            .ends_with("39cb0ee2911dece808414336fa7d3530c7047b2cbaf3d20225c1061c3eb6f038")
+    );
+    let ali_dns = client::plan_call(&ali, &json!({"account_id":"a","service":"alidns","action":"ListDomainRecords"}), "s".into())?;
+    assert!(!ali_dns.is_write);
+    let ali_dns_req = transport::build_generic_request(&http, &ak, &ali_dns.spec_for_test(), now, "n")?;
+    assert_eq!(ali_dns_req.url().host_str(), Some("alidns.aliyuncs.com"));
+    assert_eq!(ali_dns_req.headers()["x-acs-version"], "2015-01-09");
+
+    for read_act in ["DescribeVpcs", "ListBuckets", "GetInstance", "QueryAccountBalance", "CheckDomain"] {
+        let p = client::plan_call(&ali, &json!({"account_id":"a","service":"ecs","action":read_act}), "s".into())?;
+        assert!(!p.is_write && !p.is_high_risk, "{read_act}");
+    }
+    let ali_write = client::plan_call(&ali, &json!({"account_id":"a","service":"alidns","action":"AddDomainRecord"}), "s".into())?;
+    assert!(ali_write.is_write && !ali_write.is_high_risk);
+    for del_act in ["DeleteDomainRecord", "TerminateInstance", "ReleaseEipAddress"] {
+        let p = client::plan_call(&ali, &json!({"account_id":"a","service":"ecs","action":del_act}), "s".into())?;
+        assert!(p.is_write && p.is_high_risk, "{del_act}");
+    }
+    for evil in [
+        json!({"account_id":"a","service":"evil.com","action":"DescribeInstances"}),
+        json!({"account_id":"a","service":"ecs.aliyuncs.com.evil.com","action":"DescribeInstances"}),
+        json!({"account_id":"a","service":"ecs","region":"cn-hangzhou.evil.com","action":"DescribeInstances"}),
+    ] {
+        assert!(client::plan_call(&ali, &evil, "s".into()).is_err(), "must reject {evil}");
+    }
+
+    // 3. Tencent: TC3-HMAC-SHA256 reference vector, read/write/high-risk, *.tencentcloudapi.com whitelist
+    let mut tx = account("tencent", &[]);
+    tx.region = "ap-guangzhou".into();
+    let tx_read = client::plan_call(
+        &tx,
+        &json!({"account_id":"a","service":"cvm","action":"DescribeInstances","body":{"Limit":50,"Offset":0}}),
+        "s".into(),
+    )?;
+    assert!(!tx_read.is_write && !tx_read.is_high_risk);
+    let tx_req = transport::build_generic_request(&http, &ak, &tx_read.spec_for_test(), now, "n")?;
+    assert_eq!(tx_req.url().host_str(), Some("cvm.tencentcloudapi.com"));
+    assert!(
+        tx_req.headers()["authorization"]
+            .to_str()
+            .unwrap()
+            .ends_with("87dc7834f4322862c8b9c1e27b6f9f400e77bf1c221d46a6702d972282e1c882")
+    );
+    let tx_del = client::plan_call(&tx, &json!({"account_id":"a","service":"dnspod","action":"DeleteRecord","body":{"Domain":"example.org","RecordId":1}}), "s".into())?;
+    assert!(tx_del.is_write && tx_del.is_high_risk);
+    assert!(client::plan_call(&tx, &json!({"account_id":"a","service":"cvm.tencentcloudapi.com.evil.com","action":"DescribeInstances"}), "s".into()).is_err());
+
+    // 4. Netcup CCP & SCP
+    let mut nc = account("netcup", &[]);
+    nc.region = "example.org".into();
+    let nc_read = client::plan_call(&nc, &json!({"account_id":"a","action":"infoDnsRecords","body":{"apikey":"spoof"}}), "s".into())?;
+    assert!(!nc_read.is_write && !nc_read.is_high_risk);
+    let nc_write = client::plan_call(&nc, &json!({"account_id":"a","action":"updateDnsRecords","body":{}}), "s".into())?;
+    assert!(nc_write.is_write && !nc_write.is_high_risk);
+    let nc_del = client::plan_call(&nc, &json!({"account_id":"a","action":"deleteDomain","body":{}}), "s".into())?;
+    assert!(nc_del.is_write && nc_del.is_high_risk);
+    assert!(client::plan_call(&nc, &json!({"account_id":"a","action":"login"}), "s".into()).is_err());
+    assert!(client::plan_call(&nc, &json!({"account_id":"a","action":"logout"}), "s".into()).is_err());
+
+    let mut scp = account("netcup", &[]);
+    scp.region = "scp".into();
+    let scp_read = client::plan_call(&scp, &json!({"account_id":"a","method":"GET","path":"/servers"}), "s".into())?;
+    assert!(!scp_read.is_write && !scp_read.is_high_risk);
+    let scp_req = transport::build_generic_request(&http, &cf_cred, &scp_read.spec_for_test(), now, "n")?;
+    assert_eq!(scp_req.url().as_str(), "https://www.servercontrolpanel.de/scp-core/api/v1/servers");
+    let scp_del = client::plan_call(&scp, &json!({"account_id":"a","method":"DELETE","path":"/servers/1"}), "s".into())?;
+    assert!(scp_del.is_write && scp_del.is_high_risk);
+    Ok(())
+}
+
+#[test]
+fn bounded_response_truncates_over_32kib_and_scrubs_secrets() {
+    let mut cred = Credential::default();
+    cred.token = "super-secret-cf-token-9999".into();
+
+    // Small JSON response: preserved as JSON, secrets scrubbed, NextToken kept
+    let small = json!({"success":true,"NextToken":"page-2","echo":"super-secret-cf-token-9999","password":"plain-secret"}).to_string();
+    let res = transport::format_bounded_response(200, small.as_bytes(), small.len(), &cred, &["session-abc-12345"]);
+    assert!(!res.truncated);
+    assert_eq!(res.original_bytes, small.len());
+    assert_eq!(res.body["NextToken"], "page-2");
+    assert_eq!(res.body["password"], "[REDACTED]");
+    assert!(!res.body.to_string().contains("super-secret-cf-token-9999"));
+
+    // Oversized (> 32 KiB) multi-byte UTF-8 response: truncated cleanly with original_bytes
+    let big = format!(
+        "{{\"data\":\"{}\",\"leak\":\"{}\"}}",
+        "中".repeat(12000),
+        cred.token
+    );
+    assert!(big.len() > transport::MAX_GATEWAY_RESPONSE_BYTES);
+    let over = transport::format_bounded_response(200, big.as_bytes(), big.len(), &cred, &[]);
+    assert!(over.truncated);
+    assert_eq!(over.original_bytes, big.len());
+    assert!(over.returned_bytes.unwrap() <= transport::MAX_GATEWAY_RESPONSE_BYTES);
+    assert!(over.truncation_notice.unwrap().contains(&big.len().to_string()));
+    assert!(!over.body.to_string().contains(&cred.token));
+}

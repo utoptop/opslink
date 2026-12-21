@@ -124,19 +124,25 @@ const OUTPUT: &str = "exit_code:i? stdout stderr truncated:b stdout_bytes:i stde
 const FRESH: &str = "sampled_at:s? age_secs:i? stale_after_secs:i freshness collection_status error_reason:s? collection_ms:i?";
 pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
     let mut schema = match name {
-        "cloud_accounts_list" | "cloud_sync_status" => {
+        "cloud_accounts_list" => {
             let mut v = object("workspace_id", "workspace_id accounts");
-            let spec = if name == "cloud_accounts_list" {
-                "account_id name provider region status enabled:b last_sync:i? resource_count:i"
-            } else {
-                "account_id provider status success:b? last_sync:i? finished_at:i? duration_ms:i? error:s?"
-            };
-            v["properties"]["accounts"] = array(object(spec,"account_id provider status"));
+            let mut row = object(
+                "account_id provider name note region enabled:b status last_sync:i? resource_count:i",
+                "account_id provider name enabled allowed_levels",
+            );
+            row["properties"]["allowed_levels"] = array(json!({"type":"string","enum":["read","write"]}));
+            v["properties"]["accounts"] = array(row);
             v
         }
-        "cloud_resources_list" => {
-            let mut v = object("workspace_id limit:i offset:i next_offset:i?", "workspace_id items limit offset");
-            v["properties"]["items"] = array(object("id name provider account_id resource_type state","id account_id provider resource_type"));
+        "cloud_api_call" => {
+            let mut v = object(
+                "ok:b outcome account_id provider operation high_risk:b http_status:i truncated:b original_bytes:i returned_bytes:i? truncation_notice:s? untrusted:b id key_id request_id host_id tool created:i finished:i? mode expires_at:i phase:s? priority:i queue_ms:i? svc:b result_locked:b next",
+                "",
+            );
+            v["properties"]["body"] = json!({});
+            v["properties"]["status"] = json!({"enum":["pending","running","success","failed","unknown","expired","rejected"]});
+            v["properties"]["state"] = json!({"enum":["queued","pending_approval","running","success","failed","unknown","timeout","cancelled"]});
+            v["properties"]["result"] = json!({"type":"object"});
             v
         }
         "hosts_list" => list("hosts", object("host_id name", "host_id name")),

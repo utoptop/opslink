@@ -107,7 +107,7 @@ impl Access {
             })
             || (!self.host_tags.is_empty() && !scopes.iter().any(|s| s == "monitor"))
             || (hosts.is_empty()
-                && scopes.iter().any(|s| s != "cloud.read" && (s != "monitor" || self.host_tags.is_empty())))
+                && scopes.iter().any(|s| !is_cloud_scope(s) && (s != "monitor" || self.host_tags.is_empty())))
             || hosts.len() > 256
             || scopes.is_empty()
             || scopes.iter().any(|s| !SCOPES.contains(&s.as_str()))
@@ -168,15 +168,35 @@ mod tests {
     fn cloud_catalog_does_not_grant_hosts() -> AppResult<()> {
         let mut key = Key { scopes: vec!["cloud.read".into()], ..Key::default() };
         key.access.validate(&[], &key.scopes, false)?;
-        assert_eq!(catalog::effective_tools(&key).len(), 3);
+        assert_eq!(
+            catalog::effective_tools(&key),
+            ["cloud_accounts_list", "cloud_api_call"]
+        );
         assert!(!catalog::allowed(&key, "hosts_list"));
+        assert!(!catalog::allowed(&key, "request_wait"));
         assert!(catalog::tools(&key).iter().all(|t| t["annotations"]["readOnlyHint"] == true));
+        assert!(key.access.validate(&[], &key.scopes, true).is_err());
+
+        key.scopes.push("cloud.write".into());
+        key.access.validate(&[], &key.scopes, true)?;
+        assert!(!catalog::allowed(&key, "hosts_list"));
+        assert!(catalog::allowed(&key, "request_wait"));
+        assert!(catalog::allowed(&key, "request_status"));
+        let tools = catalog::tools(&key);
+        let list_tool = tools.iter().find(|t| t["name"] == "cloud_accounts_list").unwrap();
+        let call_tool = tools.iter().find(|t| t["name"] == "cloud_api_call").unwrap();
+        assert_eq!(list_tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(call_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(call_tool["annotations"]["destructiveHint"], true);
+
         key.access.host_tags = vec!["team-a".into()];
         key.scopes.push("monitor".into());
         key.access.validate(&[], &key.scopes, false)?;
-        assert!(catalog::allowed(&key, "cloud_resources_list"));
-        key.scopes.remove(0);
-        assert!(!catalog::allowed(&key, "cloud_resources_list"));
+        assert!(catalog::allowed(&key, "cloud_api_call"));
+        assert!(catalog::allowed(&key, "hosts_list"));
+        key.scopes.retain(|s| !is_cloud_scope(s));
+        assert!(!catalog::allowed(&key, "cloud_api_call"));
+        assert!(!catalog::allowed(&key, "cloud_accounts_list"));
         Ok(())
     }
 
@@ -256,5 +276,199 @@ mod tests {
             assert!(active(c,"key").is_err());
             Ok(())
         }).await
+    }
+
+    #[tokio::test]
+    async fn cloud_mcp_read_only_write_isolation_approval_and_audit() -> AppResult<()> {
+        let db = Database::open_in_memory()?;
+        let st = AppState::new(crate::config::Config::from_env(), db.clone());
+        st.vault
+            .setup(&db, zeroize::Zeroizing::new("local-fixture-pass".into()))
+            .await?;
+
+        let cf_aad = json!(["opslink-cloud-v1","personal","cf-1","default","cloudflare","",[],null]).to_string();
+        let ali_aad = json!(["opslink-cloud-v1","personal","ali-1","default","aliyun","cn-hangzhou",[],null]).to_string();
+        let cf_cipher = st
+            .vault
+            .encrypt(
+                cf_aad.as_bytes(),
+                &json!({"token":"cf-super-secret-token-123456"}).to_string(),
+            )
+            .await?;
+        let ali_cipher = st
+            .vault
+            .encrypt(
+                ali_aad.as_bytes(),
+                &json!({"key":"LTAI5tFixtureKey123","secret":"aliyun-super-secret-123456"}).to_string(),
+            )
+            .await?;
+
+        db.with_conn(move |c| {
+            c.execute_batch(r#"
+                INSERT INTO users(username,role,password) VALUES('owner','admin','');
+                INSERT OR IGNORE INTO ws_members(ws,username,role,group_ids) VALUES('personal','owner','owner','[]');
+                INSERT INTO client_keys(id,owner,name,digest,hint,scopes,expires,direct) VALUES
+                    ('k-read','owner','Cloud Read','d-read','olk_r','["cloud.read"]',unixepoch()+3600,0),
+                    ('k-write','owner','Cloud RW','d-write','olk_w','["cloud.read","cloud.write"]',unixepoch()+3600,0);
+            "#)?;
+            c.execute(
+                "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,encrypted,enabled,status) VALUES('personal','cf-1','default','Prod CF','cloudflare','',?,1,'synced')",
+                [&cf_cipher],
+            )?;
+            c.execute(
+                "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,encrypted,enabled,status) VALUES('personal','ali-1','default','Prod Ali','aliyun','cn-hangzhou',?,1,'synced')",
+                [&ali_cipher],
+            )?;
+            c.execute(
+                "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,encrypted,enabled,status) VALUES('personal','cf-off','default','Disabled CF','cloudflare','',?,0,'disabled')",
+                [&cf_cipher],
+            )?;
+            Ok(())
+        })
+        .await?;
+
+        let read_key = db.with_conn(|c| active(c, "k-read")).await?;
+        let write_key = db.with_conn(|c| active(c, "k-write")).await?;
+
+        // 1. MCP tools/list exposes only the 2 generic cloud tools for cloud.read
+        let headers = axum::http::HeaderMap::new();
+        let list_resp = protocol::mcp(
+            &st,
+            &read_key,
+            &headers,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await?;
+        let list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 65536).await.unwrap(),
+        )?;
+        let tool_names: Vec<&str> = list_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_names, ["cloud_accounts_list", "cloud_api_call"]);
+
+        // 2. cloud_accounts_list returns strict masked metadata and allowed_levels
+        let acc_read = catalog::dispatch(&st, &read_key, "cloud_accounts_list", json!({})).await?;
+        let text = acc_read.to_string();
+        assert!(!text.contains("cf-super-secret") && !text.contains("LTAI5tFixtureKey123") && !text.contains("aliyun-super-secret"));
+        let rows = acc_read["accounts"].as_array().unwrap();
+        let cf_row = rows.iter().find(|r| r["account_id"] == "cf-1").unwrap();
+        let off_row = rows.iter().find(|r| r["account_id"] == "cf-off").unwrap();
+        assert_eq!(cf_row["provider"], "cloudflare");
+        assert_eq!(cf_row["enabled"], true);
+        assert_eq!(cf_row["allowed_levels"], json!(["read"]));
+        assert_eq!(off_row["allowed_levels"], json!([]));
+
+        let acc_write = catalog::dispatch(&st, &write_key, "cloud_accounts_list", json!({})).await?;
+        let cf_row_w = acc_write["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["account_id"] == "cf-1")
+            .unwrap();
+        assert_eq!(cf_row_w["allowed_levels"], json!(["read", "write"]));
+
+        // 3. Key without cloud.write gets explicit 403 on write/delete calls (even without request_id)
+        for write_args in [
+            json!({"account_id":"cf-1","method":"POST","path":"/zones/z1/dns_records","body":{"type":"A"}}),
+            json!({"account_id":"cf-1","method":"DELETE","path":"/zones/z1/dns_records/r1"}),
+            json!({"account_id":"ali-1","service":"alidns","action":"AddDomainRecord"}),
+            json!({"account_id":"ali-1","service":"ecs","action":"DeleteInstance"}),
+        ] {
+            let err = catalog::dispatch(&st, &read_key, "cloud_api_call", write_args.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::FORBIDDEN, "{write_args}");
+            assert_eq!(err.code(), "CLIENT_SCOPE");
+            match err {
+                AppError::Structured { message, details, .. } => {
+                    assert!(message.contains("cloud.write"), "{message}");
+                    assert_eq!(details["missing_scope"], "cloud.write");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        // 4. Write without request_id fails with 400
+        let missing_req = catalog::dispatch(
+            &st,
+            &write_key,
+            "cloud_api_call",
+            json!({"account_id":"cf-1","method":"DELETE","path":"/zones/z1/dns_records/r1"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_req.status_code(), StatusCode::BAD_REQUEST);
+
+        // 5. High-risk deletes default to OpsLink panel approval, support idempotency, request_status, and audit redaction
+        let del_args = json!({
+            "account_id": "cf-1",
+            "method": "DELETE",
+            "path": "/zones/z1/dns_records/r1",
+            "body": {"comment": "cleanup", "password": "top-secret-password-value"},
+            "request_id": "cf-del-001"
+        });
+        let pending = catalog::dispatch(&st, &write_key, "cloud_api_call", del_args.clone()).await?;
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["state"], "pending_approval");
+        assert_eq!(pending["mode"], "approval");
+        assert_eq!(pending["host_id"], "cloud:cf-1");
+
+        // Idempotent replay with same request_id + same args returns same pending record
+        let replay = catalog::dispatch(&st, &write_key, "cloud_api_call", del_args).await?;
+        assert_eq!(replay["id"], pending["id"]);
+
+        // Reusing request_id with different args returns 409 Conflict
+        let conflict = catalog::dispatch(
+            &st,
+            &write_key,
+            "cloud_api_call",
+            json!({"account_id":"cf-1","method":"DELETE","path":"/zones/z1/dns_records/other","request_id":"cf-del-001"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict.status_code(), StatusCode::CONFLICT);
+
+        // request_status works for cloud:<account_id> target
+        let checked = catalog::dispatch(
+            &st,
+            &write_key,
+            "request_status",
+            json!({"request_id": "cf-del-001"}),
+        )
+        .await?;
+        assert_eq!(checked["status"], "pending");
+        assert_eq!(checked["tool"], "cloud_api_call");
+
+        // Aliyun high-risk actions (Delete*, Terminate*, Release*) also default to panel approval
+        for (idx, act) in ["DeleteDomainRecord", "TerminateInstance", "ReleaseEipAddress"].iter().enumerate() {
+            let r = catalog::dispatch(
+                &st,
+                &write_key,
+                "cloud_api_call",
+                json!({"account_id":"ali-1","service":"ecs","action":act,"request_id":format!("ali-hr-{idx}")}),
+            )
+            .await?;
+            assert_eq!(r["status"], "pending", "{act}");
+            assert_eq!(r["mode"], "approval", "{act}");
+        }
+
+        // Verify audit_logs recorded the write with redacted request body
+        let details_json: String = db
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT details_json FROM audit_logs WHERE action='cloud_api_call' AND status='pending' AND host_id='cloud:cf-1' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        assert!(details_json.contains("/zones/z1/dns_records/r1"));
+        assert!(details_json.contains("[REDACTED]"));
+        assert!(!details_json.contains("top-secret-password-value"));
+        Ok(())
     }
 }

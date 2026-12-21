@@ -33,7 +33,7 @@ pub(super) async fn turbo(
         let tx=c.unchecked_transaction()?;
         let k=active(&tx,&id).map_err(|_|denied())?;
         if timer.minutes>0 && k.access.previous.is_some(){return Err(stale())}
-        if k.owner!=owner || k.direct || !k.writable() || k.hosts.is_empty(){
+        if k.owner!=owner || k.direct || !k.writable() || (k.hosts.is_empty() && !k.allows("cloud.write")){
             return Err(denied());
         }
         let until:Option<i64> = tx.query_row(
@@ -109,7 +109,12 @@ pub(super) async fn dispatch(
 ) -> AppResult<Value> {
     let start = Instant::now();
     let host = catalog::arg(&args, "host_id");
-    let mut host = k.permits(name, host).then(|| host.to_owned());
+    let mut host = if name == "cloud_api_call" {
+        let aid = catalog::arg(&args, "account_id");
+        (!aid.is_empty() && public_id(aid)).then(|| format!("cloud:{aid}"))
+    } else {
+        k.permits(name, host).then(|| host.to_owned())
+    };
     let tool = catalog::known_tool(name);
     let result = catalog::dispatch(st, k, name, args).await;
     // Workspace calls are audited with their workspace actor, never as a personal key.

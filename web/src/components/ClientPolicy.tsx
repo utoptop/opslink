@@ -25,7 +25,8 @@ const catalog: Record<string, string[]> = {
   terminal: ['terminal_list', 'terminal_tail', 'terminal_send'],
   network: ['network_probe'],
   logs: ['container_logs', 'service_logs', 'task_logs'],
-  'cloud.read': ['cloud_accounts_list', 'cloud_resources_list', 'cloud_sync_status'],
+  'cloud.read': ['cloud_accounts_list', 'cloud_api_call'],
+  'cloud.write': ['cloud_api_call'],
   shell: ['server_exec'],
   files: ['file_read', 'file_list'],
   containers: ['container_action'],
@@ -49,8 +50,9 @@ function granted(scopes: string[]) {
       active.add('deploy');
     }
   }
-  const tools = Array.from(active).flatMap((s) => catalog[s] || []);
-  return active.size === 1 && active.has('cloud.read') ? tools : ['hosts_list', ...tools];
+  const tools = [...new Set(Array.from(active).flatMap((s) => catalog[s] || []))];
+  const cloudOnly = active.size > 0 && Array.from(active).every((s) => s === 'cloud.read' || s === 'cloud.write');
+  return cloudOnly ? tools : ['hosts_list', ...tools];
 }
 export function draft(key?: ClientPolicy): Draft {
   return {

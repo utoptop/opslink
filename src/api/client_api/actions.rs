@@ -61,7 +61,7 @@ pub(super) async fn report(
   c.query_row("SELECT id,host_id,tool,status,created,CASE WHEN finished>=unixepoch()-86400 THEN result END,mode,finished,phase,svc,wait_ms,child_job,generation,coalesce(a.priority,1) FROM client_requests r LEFT JOIN client_admissions a ON a.task_id=r.id WHERE r.key_id=? AND request_id=?",params![kid,rid],
     |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,bool>(9)?,r.get::<_,Option<i64>>(10)?,r.get::<_,Option<i64>>(11)?,r.get::<_,i64>(12)?,r.get::<_,u8>(13)?))).optional()?.ok_or_else(||AppError::NotFound("No such request for this key".into()))
  }).await?;
-    if client.is_some_and(|k| !k.host(&h) || !catalog::allowed(k, &tool)) {
+    if client.is_some_and(|k| !k.target_allowed(&tool, &h) || !catalog::allowed(k, &tool)) {
         return Err(denied());
     }
     let mut out = json!({"id":id,"key_id":key,"phase":phase,"svc":svc,"priority":priority,"queue_ms":wait_ms,"child_job":child,"request_id":request_id,"host_id":h,"tool":tool,"status":status,"created":created,"mode":mode,"finished":finished});
@@ -213,6 +213,137 @@ pub(super) async fn submit(st: &AppState, k: &Key, op: &str, args: Value) -> App
     status(st, k, &req).await
 }
 
+pub(super) async fn submit_cloud(
+    st: &AppState,
+    k: &Key,
+    args: Value,
+    plan: &crate::api::workspaces::CloudCallPlan,
+) -> AppResult<Value> {
+    st.vault.ensure_unlocked().await?;
+    let host = format!("cloud:{}", plan.account_id);
+    let req = arg(&args, "request_id").to_string();
+    let high_risk = plan.is_high_risk;
+    let stamp = format!(
+        "{}:{}",
+        plan.stamp,
+        if high_risk { "high_risk" } else { "normal" }
+    );
+    let id = Uuid::new_v4().to_string();
+    let payload = st
+        .vault
+        .encrypt_background(format!("client:{id}").as_bytes(), &args.to_string())
+        .await?;
+    let new_id = id.clone();
+    let initial_turbo = k.turbo_until;
+    let kid = k.id.clone();
+    let r = req.clone();
+    let state = st.clone();
+    let epoch = st.vault.epoch().await.ok_or(AppError::VaultLocked)?;
+    let initial_epoch = epoch.clone();
+    let generation = k.generation;
+    let serial = k.serial;
+    let svc = epoch.starts_with("svc-");
+    let audit_details = plan.audit_details.clone();
+    let executed_immediately = tokio::spawn(async move {
+        let acquired = state
+            .db
+            .with_conn(move |c| {
+                let tx = c.unchecked_transaction()?;
+                let key = current(&tx, &kid, generation, serial)?;
+                if key.generation != generation {
+                    return Err(unauthorized());
+                }
+                catalog::check_write(&key, "cloud_api_call", &args)?;
+                let hash = digest("cloud_api_call", &args);
+                if let Some(prev) = tx
+                    .query_row(
+                        "SELECT digest FROM client_requests WHERE key_id=? AND request_id=?",
+                        params![kid, r],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    return if prev == hash {
+                        Ok(None)
+                    } else {
+                        Err(stale())
+                    };
+                }
+                cleanup(&tx)?;
+                let n: i64 = tx.query_row(
+                    "SELECT count(*) FROM client_requests WHERE key_id=? AND (status IN ('pending','running') OR created>=unixepoch()-60)",
+                    [&kid],
+                    |r| r.get(0),
+                )?;
+                if n >= 16
+                    || tx.query_row(
+                        "SELECT count(*) FROM client_requests WHERE status='running' OR (host_id=? AND status='pending')",
+                        [&host],
+                        |r| r.get::<_, i64>(0),
+                    )? >= 64
+                {
+                    return Err(limit());
+                }
+                if tx.query_row(
+                    "SELECT count(*) FROM client_requests WHERE host_id=? AND status='running'",
+                    [&host],
+                    |r| r.get::<_, i64>(0),
+                )? >= 8
+                {
+                    return Err(limit());
+                }
+                let mode = if !high_risk || key.direct {
+                    "direct"
+                } else if key.turbo_until.is_some()
+                    && key.turbo_until == initial_turbo
+                    && key.turbo_epoch.as_ref() == Some(&initial_epoch)
+                {
+                    "turbo"
+                } else {
+                    "approval"
+                };
+                tx.execute(
+                    "INSERT INTO client_requests(id,key_id,request_id,host_id,tool,digest,stamp,payload,status,mode,generation,svc) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                    params![new_id, kid, r, host, "cloud_api_call", hash, stamp, payload, mode, generation, svc],
+                )?;
+                tx.execute(
+                    "INSERT INTO client_admissions(task_id,serial,priority) VALUES(?,?,?)",
+                    params![new_id, serial, key.access.priority],
+                )?;
+                let task = if mode != "approval" {
+                    let req = claim_with_details(&tx, &new_id, &key.owner, true, audit_details)?;
+                    Some(req)
+                } else {
+                    audit_with_details(
+                        &tx,
+                        &kid,
+                        &key.owner,
+                        "cloud_api_call",
+                        Some(&host),
+                        "pending",
+                        audit_details,
+                    )?;
+                    None
+                };
+                tx.commit()?;
+                Ok(task)
+            })
+            .await?;
+        let started = acquired.is_some();
+        if let Some(request) = acquired {
+            worker(state, request, epoch);
+        }
+        Ok::<_, AppError>(started)
+    })
+    .await
+    .map_err(|_| stale())??;
+    if executed_immediately {
+        wait(st, k, &req).await
+    } else {
+        status(st, k, &req).await
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Decision {
@@ -254,12 +385,19 @@ pub(super) async fn decide(
         {
             return Err(bad("Remove embedded credentials before approval"));
         }
+        let approve_details = if original.tool == "cloud_api_call" {
+            let mut copy = proposal;
+            crate::api::workspaces::redact_json(&mut copy);
+            json!({"arguments": copy})
+        } else {
+            json!({})
+        };
         tokio::spawn(async move {
             let request = st
                 .db
                 .with_conn(move |c| {
                     let tx = c.unchecked_transaction()?;
-                    let req = claim(&tx, &id, &owner, false)?;
+                    let req = claim_with_details(&tx, &id, &owner, false, approve_details)?;
                     tx.commit()?;
                     Ok(req)
                 })
@@ -284,18 +422,30 @@ pub(super) async fn decide(
     }
 }
 fn claim(tx: &Connection, id: &str, owner: &str, direct: bool) -> AppResult<Request> {
+    claim_with_details(tx, id, owner, direct, json!({}))
+}
+fn claim_with_details(
+    tx: &Connection,
+    id: &str,
+    owner: &str,
+    direct: bool,
+    details: Value,
+) -> AppResult<Request> {
     let mut r = find(tx, id)?;
     let key = current(tx, &r.kid, r.generation, r.serial)?;
+    let cloud_auto_direct = r.tool == "cloud_api_call"
+        && key.allows("cloud.write")
+        && !r.stamp.ends_with(":high_risk");
     let authorized = match r.mode.as_str() {
-        "direct" => direct && key.direct,
+        "direct" => direct && (key.direct || cloud_auto_direct),
         "turbo" => direct && key.turbo_until.is_some(),
-        "approval" => !direct && !key.direct,
+        "approval" => !direct && (!key.direct || r.tool == "cloud_api_call"),
         _ => false,
     };
     r.turbo_until = key.turbo_until;
     if r.generation != key.generation
         || owner != key.owner
-        || !key.host(&r.host)
+        || !key.target_allowed(&r.tool, &r.host)
         || !catalog::allowed(&key, &r.tool)
         || !authorized
     {
@@ -315,13 +465,14 @@ fn claim(tx: &Connection, id: &str, owner: &str, direct: bool) -> AppResult<Requ
         return Err(limit());
     }
     if tx.execute("UPDATE client_requests SET status='running',phase='queued',started=unixepoch(),payload='' WHERE id=? AND status='pending'",[id])?!=1{return Err(stale());}
-    audit(
+    audit_with_details(
         tx,
         &key.id,
         owner,
         &r.tool,
         Some(&r.host),
         if direct { &r.mode } else { "approved" },
+        details,
     )?;
     Ok(r)
 }
@@ -443,15 +594,91 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
         .decrypt(format!("client:{}", r.id).as_bytes(), &r.payload)
         .await?;
     let args: Value = serde_json::from_str(&plain)?;
+    if digest(&r.tool, &args) != r.digest {
+        return Err(stale());
+    }
+    if r.tool == "cloud_api_call" {
+        let expected_host = format!("cloud:{}", arg(&args, "account_id"));
+        let (expected_stamp, risk_tag) = r.stamp.rsplit_once(':').ok_or_else(stale)?;
+        if r.host != expected_host || !matches!(risk_tag, "high_risk" | "normal") {
+            return Err(stale());
+        }
+        let (generation, serial) = (r.generation, r.serial);
+        let id = r.kid.clone();
+        let args_check = args.clone();
+        let (k, plan) = st
+            .db
+            .with_conn(move |c| {
+                let k = current(c, &id, generation, serial)?;
+                if k.generation != generation {
+                    return Err(unauthorized());
+                }
+                catalog::check_write(&k, "cloud_api_call", &args_check)?;
+                let plan = crate::api::workspaces::prepare_cloud_call(
+                    c,
+                    &k.owner,
+                    false,
+                    &args_check,
+                )?;
+                Ok((k, plan))
+            })
+            .await?;
+        if plan.stamp != expected_stamp || plan.is_high_risk != (risk_tag == "high_risk") {
+            return Err(stale());
+        }
+        if r.mode == "turbo"
+            && (k.turbo_until.is_none()
+                || k.turbo_until != r.turbo_until
+                || k.turbo_epoch.as_deref() != Some(epoch))
+        {
+            return Err(denied());
+        }
+        if st.vault.epoch().await.as_deref() != Some(epoch) {
+            return Err(AppError::VaultLocked);
+        }
+        let result = crate::api::workspaces::execute_cloud_call(
+            st,
+            &k.owner,
+            false,
+            &args,
+            Some(expected_stamp),
+        )
+        .await;
+        let mut details = plan.audit_details;
+        let audit_status = match &result {
+            Ok(v) => {
+                details["http_status"] = v["http_status"].clone();
+                details["truncated"] = v["truncated"].clone();
+                if v["ok"] == true { "executed" } else { "upstream_error" }
+            }
+            Err(e) => {
+                details["error_code"] = json!(e.code());
+                "error"
+            }
+        };
+        let (kid, owner, host_copy) = (k.id.clone(), k.owner.clone(), r.host.clone());
+        let _ = st
+            .db
+            .with_conn(move |c| {
+                audit_with_details(
+                    c,
+                    &kid,
+                    &owner,
+                    "cloud_api_call",
+                    Some(&host_copy),
+                    audit_status,
+                    details,
+                )
+            })
+            .await;
+        return result;
+    }
     let (target, grant) = if r.tool == "terminal_send" {
         r.stamp.rsplit_once(':').ok_or_else(stale)?
     } else {
         (r.stamp.as_str(), "")
     };
-    if digest(&r.tool, &args) != r.digest
-        || arg(&args, "host_id") != r.host
-        || catalog::target(st, &r.host).await? != target
-    {
+    if arg(&args, "host_id") != r.host || catalog::target(st, &r.host).await? != target {
         return Err(stale());
     }
     let (generation, serial) = (r.generation, r.serial);

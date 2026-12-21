@@ -1,8 +1,12 @@
 //! Cloud tools use the same workspace membership and group filters as the Web API.
-//! Never open the vault, forward provider payloads, or serialize an Account directly.
+//! Never serialize credentials or allow caller-chosen base URLs.
 use super::super::{access, machine};
 use super::*;
-use crate::ai::redactor::redact_sensitive;
+use crate::{ai::redactor::redact_sensitive, security::auth::hash_session_token};
+use reqwest::Method;
+use std::collections::BTreeMap;
+pub(in crate::api) use transport::redact_json;
+use transport::{GenericSpec, execute_generic, scalar_or_json};
 
 fn service_actor(c: &Connection, digest: &str) -> AppResult<(Actor, String)> {
     let id = machine(c, digest, "client cloud tools")?;
@@ -17,6 +21,21 @@ fn service_actor(c: &Connection, digest: &str) -> AppResult<(Actor, String)> {
     ))
 }
 
+fn resolve_actor(c: &Connection, principal: &str, service: bool) -> AppResult<(Actor, String)> {
+    if service {
+        service_actor(c, principal)
+    } else {
+        Ok((
+            Actor {
+                name: principal.into(),
+                session: None,
+                proof: None,
+            },
+            "personal".into(),
+        ))
+    }
+}
+
 pub(in crate::api) fn client_cloud_auth(c: &Connection, digest: &str) -> AppResult<(String, bool)> {
     let (actor, ws) = service_actor(c, digest)?;
     let rights = access(c, &actor, &ws)?;
@@ -26,6 +45,17 @@ pub(in crate::api) fn client_cloud_auth(c: &Connection, digest: &str) -> AppResu
     ))
 }
 
+pub(in crate::api) fn client_cloud_accounts(
+    c: &Connection,
+    principal: &str,
+    service: bool,
+    can_write: bool,
+    args: &Value,
+) -> AppResult<Value> {
+    client_cloud_inner(c, principal, service, can_write, "cloud_accounts_list", args)
+}
+
+#[cfg(test)]
 pub(in crate::api) fn client_cloud(
     c: &Connection,
     principal: &str,
@@ -33,22 +63,22 @@ pub(in crate::api) fn client_cloud(
     op: &str,
     args: &Value,
 ) -> AppResult<Value> {
-    let (actor, ws) = if service {
-        service_actor(c, principal)?
-    } else {
-        (
-            Actor {
-                name: principal.into(),
-                session: None,
-                proof: None,
-            },
-            "personal".into(),
-        )
-    };
+    client_cloud_inner(c, principal, service, false, op, args)
+}
+
+fn client_cloud_inner(
+    c: &Connection,
+    principal: &str,
+    service: bool,
+    can_write: bool,
+    op: &str,
+    args: &Value,
+) -> AppResult<Value> {
+    let (actor, ws) = resolve_actor(c, principal, service)?;
     if args.get("workspace_id").is_some_and(|w| w != &ws) {
         return Err(denied());
     }
-    let result = read(c, &actor, &ws, op, args);
+    let result = read(c, &actor, &ws, can_write, op, args);
     if service {
         audit(
             c,
@@ -62,7 +92,28 @@ pub(in crate::api) fn client_cloud(
     result
 }
 
-fn read(c: &Connection, actor: &Actor, ws: &str, op: &str, args: &Value) -> AppResult<Value> {
+fn safe_note(a: &Account) -> String {
+    if a.provider == "netcup" {
+        if a.region == "scp" {
+            "SCP API".into()
+        } else {
+            "CCP DNS API".into()
+        }
+    } else if !a.extra.is_empty() {
+        redact_sensitive(&a.extra.join(", "))
+    } else {
+        String::new()
+    }
+}
+
+fn read(
+    c: &Connection,
+    actor: &Actor,
+    ws: &str,
+    can_write: bool,
+    op: &str,
+    args: &Value,
+) -> AppResult<Value> {
     let mut accounts = store::authorized(c, actor, ws)?;
     if let Some(id) = args.get("account_id") {
         accounts.retain(|a| id == &a.id);
@@ -93,11 +144,13 @@ fn read(c: &Connection, actor: &Actor, ws: &str, op: &str, args: &Value) -> AppR
             WHERE i.ws=?1 AND i.account IN (SELECT value FROM json_each(?2)) AND r.state!='missing'
             AND (?3 IS NULL OR r.kind=?3) ORDER BY i.account,i.resource LIMIT ?4 OFFSET ?5",
         )?;
-        let mut items = stmt.query_map(params![ws, ids, kind, limit+1, offset], |r| {
-            let text = |idx| r.get::<_,String>(idx);
-            Ok(json!({"id":text(0)?,"name":redact_sensitive(&text(1)?),"provider":text(2)?,
+        let mut items = stmt
+            .query_map(params![ws, ids, kind, limit + 1, offset], |r| {
+                let text = |idx| r.get::<_, String>(idx);
+                Ok(json!({"id":text(0)?,"name":redact_sensitive(&text(1)?),"provider":text(2)?,
                 "account_id":text(3)?,"resource_type":text(4)?,"state":redact_sensitive(&text(5)?)}))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let next = (items.len() > limit as usize).then_some(offset + limit);
         items.truncate(limit as usize);
         return Ok(
@@ -108,10 +161,25 @@ fn read(c: &Connection, actor: &Actor, ws: &str, op: &str, args: &Value) -> AppR
         "cloud_accounts_list" => accounts
             .iter()
             .map(|a| {
-                json!({"account_id":a.id,
-            "name":redact_sensitive(&a.name),"provider":a.provider,
-            "region":if a.provider=="cloudflare"{""}else{&a.region},
-            "enabled":a.enabled,"status":a.status,"last_sync":a.last_sync,"resource_count":a.count})
+                let levels: Vec<&str> = if a.live().is_err() {
+                    vec![]
+                } else if can_write {
+                    vec!["read", "write"]
+                } else {
+                    vec!["read"]
+                };
+                json!({
+                    "account_id": a.id,
+                    "provider": a.provider,
+                    "name": redact_sensitive(&a.name),
+                    "note": safe_note(a),
+                    "region": if a.provider == "cloudflare" { "" } else { &a.region },
+                    "enabled": a.enabled,
+                    "allowed_levels": levels,
+                    "status": a.status,
+                    "last_sync": a.last_sync,
+                    "resource_count": a.count,
+                })
             })
             .collect(),
         "cloud_sync_status" => accounts.iter().map(sync_status).collect(),
@@ -141,4 +209,744 @@ fn sync_status(a: &Account) -> Value {
     json!({"account_id":a.id,"provider":a.provider,"status":a.status,"last_sync":a.last_sync,
         "success":success,"duration_ms":meta["duration_ms"].as_u64(),
         "finished_at":meta["finished_at"].as_i64().or(a.last_sync.filter(|_| success==Some(true))),"error":error})
+}
+
+pub(in crate::api) struct CloudCallPlan {
+    pub account_id: String,
+    pub provider: String,
+    pub stamp: String,
+    pub is_write: bool,
+    pub is_high_risk: bool,
+    pub audit_details: Value,
+    spec: GenericSpec,
+}
+#[cfg(test)]
+impl CloudCallPlan {
+    pub(super) fn spec_for_test(&self) -> &GenericSpec {
+        &self.spec
+    }
+}
+
+fn opt_str<'a>(args: &'a Value, field: &str) -> Option<&'a str> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_dns_label(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_region(s: &str) -> bool {
+    (2..=40).contains(&s.len()) && s.contains('-') && is_dns_label(s)
+}
+
+fn is_valid_action(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_valid_version(s: &str) -> bool {
+    s.len() == 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && s.bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn is_rpc_read_action(action: &str) -> bool {
+    ["Describe", "List", "Get", "Query", "Check"]
+        .iter()
+        .any(|p| action.starts_with(p))
+}
+
+fn is_rpc_high_risk_action(action: &str) -> bool {
+    ["Delete", "Terminate", "Release"]
+        .iter()
+        .any(|p| action.starts_with(p))
+}
+
+fn is_netcup_ccp_read_action(action: &str) -> bool {
+    let lower = action.to_ascii_lowercase();
+    ["info", "list", "get", "describe", "query", "check", "status"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+fn is_netcup_ccp_high_risk_action(action: &str) -> bool {
+    let lower = action.to_ascii_lowercase();
+    ["delete", "terminate", "release", "cancel"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+fn parse_method(raw: Option<&str>, default: Method) -> AppResult<Method> {
+    match raw {
+        None => Ok(default),
+        Some("GET") => Ok(Method::GET),
+        Some("HEAD") => Ok(Method::HEAD),
+        Some("POST") => Ok(Method::POST),
+        Some("PUT") => Ok(Method::PUT),
+        Some("PATCH") => Ok(Method::PATCH),
+        Some("DELETE") => Ok(Method::DELETE),
+        _ => Err(AppError::BadRequest(
+            "Unsupported HTTP method; use GET, HEAD, POST, PUT, PATCH or DELETE".into(),
+        )),
+    }
+}
+
+pub(super) fn validate_relative_path(raw: &str) -> AppResult<(String, Vec<(String, String)>)> {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || !raw.starts_with('/')
+        || raw.starts_with("//")
+        || raw.starts_with("/\\")
+        || raw.contains("://")
+        || raw.contains('@')
+        || raw.contains('\\')
+        || raw.contains('#')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AppError::BadRequest(
+            "path must be a safe relative API path starting with '/'".into(),
+        ));
+    }
+    let (path_part, query_part) = match raw.split_once('?') {
+        Some((p, q)) => {
+            if q.contains('?') {
+                return Err(AppError::BadRequest("Invalid query string in path".into()));
+            }
+            (p, Some(q))
+        }
+        None => (raw, None),
+    };
+    let lower = path_part.to_ascii_lowercase();
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || path_part
+            .split('/')
+            .any(|seg| matches!(seg, "." | ".."))
+    {
+        return Err(AppError::BadRequest(
+            "path must not contain traversal or encoded slash segments".into(),
+        ));
+    }
+    let mut query = Vec::new();
+    if let Some(q) = query_part {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            query.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    Ok((path_part.to_owned(), query))
+}
+
+fn query_pairs(args: &Value) -> AppResult<Vec<(String, String)>> {
+    let Some(q) = args.get("query").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let obj = q
+        .as_object()
+        .ok_or_else(|| AppError::BadRequest("query must be a JSON object".into()))?;
+    let mut out = Vec::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k.is_empty() || k.len() > 128 || k.chars().any(char::is_control) {
+            return Err(AppError::BadRequest("Invalid query parameter key".into()));
+        }
+        if let Some(s) = scalar_or_json(v) {
+            out.push((k.clone(), s));
+        }
+    }
+    Ok(out)
+}
+
+fn body_object(args: &Value) -> AppResult<Option<Value>> {
+    match args.get("body") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) if v.is_object() => Ok(Some(v.clone())),
+        _ => Err(AppError::BadRequest("body must be a JSON object".into())),
+    }
+}
+
+fn aliyun_default_version(service: &str) -> Option<&'static str> {
+    Some(match service {
+        "ecs" => "2014-05-26",
+        "alidns" | "dns" => "2015-01-09",
+        "vpc" => "2016-04-28",
+        "rds" => "2014-08-15",
+        "slb" => "2014-05-15",
+        "ram" => "2015-05-01",
+        "cdn" => "2018-05-10",
+        "dcdn" => "2018-01-15",
+        "domain" => "2018-01-29",
+        "bssopenapi" => "2017-12-14",
+        "swas" => "2020-06-01",
+        "sts" => "2015-04-01",
+        "cas" => "2020-04-07",
+        "cms" => "2019-01-01",
+        "ess" => "2014-08-28",
+        "cs" => "2015-12-15",
+        "esa" => "2024-09-10",
+        _ => return None,
+    })
+}
+
+fn tencent_default_version(service: &str) -> Option<&'static str> {
+    Some(match service {
+        "cvm" | "cbs" | "vpc" => "2017-03-12",
+        "billing" => "2018-07-09",
+        "dnspod" => "2021-03-23",
+        "lighthouse" => "2020-03-24",
+        "clb" => "2018-03-17",
+        "cdn" => "2018-06-06",
+        "ssl" => "2019-12-05",
+        "cam" => "2019-01-16",
+        "monitor" => "2018-07-24",
+        "tat" => "2020-10-28",
+        "teo" => "2022-09-01",
+        "cdb" => "2017-03-20",
+        "cls" => "2020-10-16",
+        _ => return None,
+    })
+}
+
+fn build_audit_details(account: &Account, args: &Value, is_write: bool, is_high_risk: bool) -> Value {
+    let mut details = json!({
+        "account_id": account.id,
+        "provider": account.provider,
+        "operation": if is_write { "write" } else { "read" },
+        "high_risk": is_high_risk,
+    });
+    for field in [
+        "method",
+        "path",
+        "service",
+        "action",
+        "version",
+        "region",
+        "request_id",
+    ] {
+        if let Some(v) = opt_str(args, field) {
+            details[field] = json!(redact_sensitive(v));
+        }
+    }
+    for field in ["query", "body"] {
+        if let Some(v) = args.get(field).filter(|v| !v.is_null()) {
+            let mut copy = v.clone();
+            redact_json(&mut copy);
+            let serialized = copy.to_string();
+            if serialized.len() > 4096 {
+                let end = serialized.floor_char_boundary(4096);
+                details[field] = json!(format!("{}...[truncated]", &serialized[..end]));
+            } else {
+                details[field] = copy;
+            }
+        }
+    }
+    details
+}
+
+pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppResult<CloudCallPlan> {
+    let (spec, is_write, is_high_risk) = match account.provider.as_str() {
+        "cloudflare" => {
+            if opt_str(args, "service").is_some() {
+                return Err(AppError::BadRequest(
+                    "Cloudflare does not accept custom service/endpoint hosts; use relative path"
+                        .into(),
+                ));
+            }
+            let raw_path = opt_str(args, "path")
+                .ok_or_else(|| AppError::BadRequest("Cloudflare requires a relative path".into()))?;
+            let (path, mut query) = validate_relative_path(raw_path)?;
+            query.extend(query_pairs(args)?);
+            let method = parse_method(opt_str(args, "method"), Method::GET)?;
+            let is_write = !matches!(method, Method::GET | Method::HEAD);
+            let is_high_risk = method == Method::DELETE;
+            let body = body_object(args)?;
+            if !is_write && body.as_ref().is_some_and(|v| !v.as_object().is_none_or(|m| m.is_empty())) {
+                return Err(AppError::BadRequest(
+                    "GET/HEAD requests must not include a request body".into(),
+                ));
+            }
+            (
+                GenericSpec::Cloudflare {
+                    method,
+                    path,
+                    query,
+                    body: if is_write { body } else { None },
+                },
+                is_write,
+                is_high_risk,
+            )
+        }
+        "netcup" if account.region == "scp" => {
+            if opt_str(args, "service").is_some() {
+                return Err(AppError::BadRequest(
+                    "Netcup SCP does not accept custom service/endpoint hosts; use relative path"
+                        .into(),
+                ));
+            }
+            let raw_path = opt_str(args, "path")
+                .ok_or_else(|| AppError::BadRequest("Netcup SCP requires a relative path".into()))?;
+            let (path, mut query) = validate_relative_path(raw_path)?;
+            query.extend(query_pairs(args)?);
+            let method = parse_method(opt_str(args, "method"), Method::GET)?;
+            let is_write = !matches!(method, Method::GET | Method::HEAD);
+            let is_high_risk = method == Method::DELETE;
+            let body = body_object(args)?;
+            if !is_write && body.as_ref().is_some_and(|v| !v.as_object().is_none_or(|m| m.is_empty())) {
+                return Err(AppError::BadRequest(
+                    "GET/HEAD requests must not include a request body".into(),
+                ));
+            }
+            (
+                GenericSpec::NetcupScp {
+                    method,
+                    path,
+                    query,
+                    body: if is_write { body } else { None },
+                },
+                is_write,
+                is_high_risk,
+            )
+        }
+        "netcup" => {
+            if opt_str(args, "path").is_some() || opt_str(args, "service").is_some() {
+                return Err(AppError::BadRequest(
+                    "Netcup CCP uses action and body/query; custom path or host is not allowed"
+                        .into(),
+                ));
+            }
+            let action = opt_str(args, "action")
+                .filter(|a| is_valid_action(a))
+                .ok_or_else(|| {
+                    AppError::BadRequest("Netcup CCP requires a valid RPC action".into())
+                })?;
+            if action.eq_ignore_ascii_case("login") || action.eq_ignore_ascii_case("logout") {
+                return Err(AppError::BadRequest(
+                    "Netcup CCP session login/logout is managed automatically".into(),
+                ));
+            }
+            let is_write = !is_netcup_ccp_read_action(action);
+            let is_high_risk = is_netcup_ccp_high_risk_action(action);
+            let mut param = match body_object(args)? {
+                Some(Value::Object(m)) => m,
+                _ => match args.get("query") {
+                    Some(Value::Object(m)) => m.clone(),
+                    None | Some(Value::Null) => serde_json::Map::new(),
+                    _ => return Err(AppError::BadRequest("query must be a JSON object".into())),
+                },
+            };
+            for reserved in ["apikey", "apipassword", "apisessionid", "customernumber"] {
+                param.remove(reserved);
+            }
+            if !param.contains_key("domainname")
+                && !account.region.is_empty()
+                && action.to_ascii_lowercase().contains("dns")
+            {
+                param.insert("domainname".into(), json!(account.region));
+            }
+            (
+                GenericSpec::NetcupCcp {
+                    action: action.to_owned(),
+                    param,
+                },
+                is_write,
+                is_high_risk,
+            )
+        }
+        "aliyun" => {
+            let action = opt_str(args, "action")
+                .filter(|a| is_valid_action(a))
+                .ok_or_else(|| AppError::BadRequest("Aliyun requires a valid Action name".into()))?;
+            let raw_service = opt_str(args, "service").unwrap_or("ecs");
+            let explicit_region = opt_str(args, "region");
+            let (host, service_code, effective_region) = if let Some(prefix) =
+                raw_service.strip_suffix(".aliyuncs.com")
+            {
+                if raw_service.len() > 128
+                    || prefix.is_empty()
+                    || !prefix.split('.').all(is_dns_label)
+                {
+                    return Err(AppError::BadRequest(
+                        "Aliyun endpoint must be a valid *.aliyuncs.com host".into(),
+                    ));
+                }
+                let code = prefix.split('.').next().unwrap_or("ecs").to_owned();
+                let reg = match explicit_region {
+                    Some("global") => None,
+                    Some(r) => {
+                        if !is_valid_region(r) {
+                            return Err(AppError::BadRequest("Invalid Aliyun region".into()));
+                        }
+                        Some(r.to_owned())
+                    }
+                    None => (!account.region.is_empty()).then(|| account.region.clone()),
+                };
+                (raw_service.to_owned(), code, reg)
+            } else {
+                if raw_service.contains('.') || !is_dns_label(raw_service) {
+                    return Err(AppError::BadRequest(
+                        "Aliyun service must be a service code or *.aliyuncs.com host".into(),
+                    ));
+                }
+                let global_service = matches!(
+                    raw_service,
+                    "alidns"
+                        | "dns"
+                        | "ram"
+                        | "domain"
+                        | "cdn"
+                        | "dcdn"
+                        | "bssopenapi"
+                        | "business"
+                        | "cas"
+                        | "sts"
+                        | "cms"
+                        | "esa"
+                );
+                let (host_region, reg) = match explicit_region {
+                    Some("global") => (None, None),
+                    Some(r) => {
+                        if !is_valid_region(r) {
+                            return Err(AppError::BadRequest("Invalid Aliyun region".into()));
+                        }
+                        (Some(r.to_owned()), Some(r.to_owned()))
+                    }
+                    None => {
+                        if global_service || account.region.is_empty() {
+                            (None, None)
+                        } else {
+                            (Some(account.region.clone()), Some(account.region.clone()))
+                        }
+                    }
+                };
+                let host = match host_region {
+                    Some(r) => format!("{raw_service}.{r}.aliyuncs.com"),
+                    None => format!("{raw_service}.aliyuncs.com"),
+                };
+                (host, raw_service.to_owned(), reg)
+            };
+            let version = match opt_str(args, "version") {
+                Some(v) if is_valid_version(v) => v.to_owned(),
+                Some(_) => {
+                    return Err(AppError::BadRequest(
+                        "Aliyun version must be in YYYY-MM-DD format".into(),
+                    ));
+                }
+                None => aliyun_default_version(&service_code)
+                    .ok_or_else(|| {
+                        AppError::BadRequest(
+                            "Missing version (YYYY-MM-DD) for this Aliyun service".into(),
+                        )
+                    })?
+                    .to_owned(),
+            };
+            let (path, inline_query) = match opt_str(args, "path") {
+                Some(raw) => validate_relative_path(raw)?,
+                None => ("/".to_owned(), Vec::new()),
+            };
+            let is_roa = path != "/";
+            let raw_method = opt_str(args, "method");
+            let is_high_risk = raw_method == Some("DELETE") || is_rpc_high_risk_action(action);
+            let is_write = is_high_risk
+                || !is_rpc_read_action(action)
+                || (is_roa && matches!(raw_method, Some("POST" | "PUT" | "PATCH" | "DELETE")));
+            let method = parse_method(
+                raw_method,
+                if is_write { Method::POST } else { Method::GET },
+            )?;
+            let mut query = BTreeMap::new();
+            for (k, v) in inline_query {
+                query.insert(k, v);
+            }
+            for (k, v) in query_pairs(args)? {
+                query.insert(k, v);
+            }
+            let mut body = body_object(args)?;
+            if !is_roa && matches!(method, Method::GET | Method::HEAD) {
+                if let Some(Value::Object(map)) = body.take() {
+                    for (k, v) in map {
+                        if let Some(s) = scalar_or_json(&v) {
+                            query.insert(k, s);
+                        }
+                    }
+                }
+            }
+            let body_has_region = body
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key("RegionId"));
+            if !is_roa
+                && !query.contains_key("RegionId")
+                && !body_has_region
+                && let Some(r) = effective_region
+            {
+                query.insert("RegionId".into(), r);
+            }
+            (
+                GenericSpec::Aliyun {
+                    host,
+                    path,
+                    method,
+                    action: action.to_owned(),
+                    version,
+                    query,
+                    body,
+                    is_roa,
+                },
+                is_write,
+                is_high_risk,
+            )
+        }
+        "tencent" => {
+            if opt_str(args, "path").is_some() {
+                return Err(AppError::BadRequest(
+                    "Tencent Cloud API 3.0 uses service and action; custom path is not allowed"
+                        .into(),
+                ));
+            }
+            let action = opt_str(args, "action")
+                .filter(|a| is_valid_action(a))
+                .ok_or_else(|| {
+                    AppError::BadRequest("Tencent Cloud requires a valid Action name".into())
+                })?;
+            let raw_service = opt_str(args, "service").unwrap_or("cvm");
+            let (host, service_scope) = if let Some(prefix) =
+                raw_service.strip_suffix(".tencentcloudapi.com")
+            {
+                if raw_service.len() > 128
+                    || prefix.is_empty()
+                    || !prefix.split('.').all(is_dns_label)
+                {
+                    return Err(AppError::BadRequest(
+                        "Tencent endpoint must be a valid *.tencentcloudapi.com host".into(),
+                    ));
+                }
+                let code = prefix.split('.').next().unwrap_or("cvm").to_owned();
+                (raw_service.to_owned(), code)
+            } else {
+                if raw_service.contains('.') || !is_dns_label(raw_service) {
+                    return Err(AppError::BadRequest(
+                        "Tencent service must be a service code or *.tencentcloudapi.com host"
+                            .into(),
+                    ));
+                }
+                (
+                    format!("{raw_service}.tencentcloudapi.com"),
+                    raw_service.to_owned(),
+                )
+            };
+            let version = match opt_str(args, "version") {
+                Some(v) if is_valid_version(v) => v.to_owned(),
+                Some(_) => {
+                    return Err(AppError::BadRequest(
+                        "Tencent version must be in YYYY-MM-DD format".into(),
+                    ));
+                }
+                None => tencent_default_version(&service_scope)
+                    .ok_or_else(|| {
+                        AppError::BadRequest(
+                            "Missing version (YYYY-MM-DD) for this Tencent service".into(),
+                        )
+                    })?
+                    .to_owned(),
+            };
+            let region = match opt_str(args, "region") {
+                Some("global") => None,
+                Some(r) => {
+                    if !is_valid_region(r) {
+                        return Err(AppError::BadRequest("Invalid Tencent region".into()));
+                    }
+                    Some(r.to_owned())
+                }
+                None => {
+                    let global = matches!(
+                        service_scope.as_str(),
+                        "billing" | "dnspod" | "cam" | "cdn" | "ssl" | "teo"
+                    );
+                    if global || account.region.is_empty() {
+                        None
+                    } else {
+                        Some(account.region.clone())
+                    }
+                }
+            };
+            let body = match body_object(args)? {
+                Some(v) => v,
+                None => match args.get("query") {
+                    Some(v) if v.is_object() => v.clone(),
+                    None | Some(Value::Null) => json!({}),
+                    _ => return Err(AppError::BadRequest("query must be a JSON object".into())),
+                },
+            };
+            let is_write = !is_rpc_read_action(action);
+            let is_high_risk = is_rpc_high_risk_action(action);
+            (
+                GenericSpec::Tencent {
+                    host,
+                    service: service_scope,
+                    action: action.to_owned(),
+                    version,
+                    region,
+                    body,
+                },
+                is_write,
+                is_high_risk,
+            )
+        }
+        _ => return Err(denied()),
+    };
+    let audit_details = build_audit_details(account, args, is_write, is_high_risk);
+    Ok(CloudCallPlan {
+        account_id: account.id.clone(),
+        provider: account.provider.clone(),
+        stamp,
+        is_write,
+        is_high_risk,
+        audit_details,
+        spec,
+    })
+}
+
+fn load_authorized_account(
+    c: &Connection,
+    principal: &str,
+    service: bool,
+    account_id: &str,
+) -> AppResult<(Actor, Account, String, Option<String>)> {
+    let (actor, ws) = resolve_actor(c, principal, service)?;
+    let accounts = store::authorized(c, &actor, &ws)?;
+    let account = accounts
+        .into_iter()
+        .find(|a| a.id == account_id)
+        .ok_or_else(denied)?;
+    if account.live().is_err() {
+        return Err(AppError::Structured {
+            status: axum::http::StatusCode::FORBIDDEN,
+            code: "CLOUD_DISABLED".into(),
+            message: "Cloud account is disabled or expired".into(),
+            details: Value::Null,
+        });
+    }
+    let (encrypted, delegated): (String, Option<String>) = c.query_row(
+        "SELECT encrypted, delegated FROM ws_cloud_accounts WHERE ws=? AND id=?",
+        params![account.ws, account.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((actor, account, encrypted, delegated))
+}
+
+fn account_stamp(account: &Account, encrypted: &str) -> String {
+    hash_session_token(&format!("{}:{encrypted}", account.aad()))
+}
+
+pub(in crate::api) fn prepare_cloud_call(
+    c: &Connection,
+    principal: &str,
+    service: bool,
+    args: &Value,
+) -> AppResult<CloudCallPlan> {
+    let account_id = opt_str(args, "account_id")
+        .ok_or_else(|| AppError::BadRequest("Missing required field: account_id".into()))?;
+    let (_, account, encrypted, _) = load_authorized_account(c, principal, service, account_id)?;
+    let stamp = account_stamp(&account, &encrypted);
+    plan_call(&account, args, stamp)
+}
+
+pub(in crate::api) async fn execute_cloud_call(
+    st: &AppState,
+    principal: &str,
+    service: bool,
+    args: &Value,
+    expected_stamp: Option<&str>,
+) -> AppResult<Value> {
+    let account_id = opt_str(args, "account_id")
+        .ok_or_else(|| AppError::BadRequest("Missing required field: account_id".into()))?
+        .to_owned();
+    let principal_owned = principal.to_owned();
+    let args_clone = args.clone();
+    let expected = expected_stamp.map(str::to_owned);
+    let (actor, account, encrypted, delegated, plan) = st
+        .db
+        .with_conn(move |c| {
+            let (actor, account, encrypted, delegated) =
+                load_authorized_account(c, &principal_owned, service, &account_id)?;
+            let stamp = account_stamp(&account, &encrypted);
+            if expected.as_deref().is_some_and(|exp| exp != stamp) {
+                return Err(conflict());
+            }
+            let plan = plan_call(&account, &args_clone, stamp)?;
+            Ok((actor, account, encrypted, delegated, plan))
+        })
+        .await?;
+
+    let plain = if service {
+        let cipher = delegated.ok_or(AppError::VaultLocked)?;
+        account
+            .service(st)
+            .await?
+            .decrypt(account.aad().as_bytes(), &cipher)
+            .await
+            .map_err(|_| AppError::VaultLocked)?
+    } else if st.vault.is_unlocked().await {
+        st.vault.decrypt(account.aad().as_bytes(), &encrypted).await?
+    } else if !plan.is_write
+        && let Some(cipher) = delegated
+    {
+        account
+            .service(st)
+            .await?
+            .decrypt(account.aad().as_bytes(), &cipher)
+            .await
+            .map_err(|_| AppError::VaultLocked)?
+    } else {
+        return Err(AppError::VaultLocked);
+    };
+
+    let cred: Credential = serde_json::from_str(&plain).map_err(|_| AppError::VaultLocked)?;
+    cred.check(&account.provider, account.expires)?;
+    cred.matches_region(&account.provider, &account.region)?;
+
+    let response = execute_generic(&cred, &plan.spec).await;
+    drop(cred);
+
+    if service {
+        let ws = account.ws.clone();
+        let aid = account.id.clone();
+        let outcome = if response.is_ok() { "success" } else { "failed" };
+        let _ = st
+            .db
+            .with_conn(move |c| audit(c, &actor, &ws, "cloud_api_call", &aid, outcome))
+            .await;
+    }
+
+    let bounded = response?;
+    let ok = bounded.http_status < 400;
+    let mut out = json!({
+        "ok": ok,
+        "outcome": if ok { "success" } else { "failed" },
+        "account_id": plan.account_id,
+        "provider": plan.provider,
+        "operation": if plan.is_write { "write" } else { "read" },
+        "high_risk": plan.is_high_risk,
+        "http_status": bounded.http_status,
+        "body": bounded.body,
+        "truncated": bounded.truncated,
+        "original_bytes": bounded.original_bytes,
+        "untrusted": true,
+    });
+    if let Some(returned) = bounded.returned_bytes {
+        out["returned_bytes"] = json!(returned);
+    }
+    if let Some(notice) = bounded.truncation_notice {
+        out["truncation_notice"] = json!(notice);
+    }
+    Ok(out)
 }

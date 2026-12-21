@@ -222,7 +222,7 @@ async fn cancel_request(
             params![owner,id,client.as_ref().map(|k| &k.id)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or_else(stale)?;
         if let Some(k)=client{
             let current=current(&tx,&kid,k.generation,k.serial)?;
-            if !current.host(&host)||k.generation!=current.generation||!catalog::allowed(&current,&tool){return Err(denied())}
+            if !current.target_allowed(&tool, &host) || k.generation!=current.generation || !catalog::allowed(&current,&tool){return Err(denied())}
         }
         if tx.execute("UPDATE client_requests SET status='rejected',phase='cancelled',finished=unixepoch(),payload='' WHERE id=? AND (status='pending' OR (status='running' AND phase='queued'))",[target])?!=1{return Err(stale())}
         audit(&tx,&kid,&owner,&tool,Some(&host),"cancelled")?;tx.commit()?;Ok(())
@@ -264,7 +264,7 @@ pub(super) async fn output(
             if current.generation != k.generation {
                 return Err(unauthorized());
             }
-            if !current.host(&host) || !catalog::allowed(&current, &tool) {
+            if !current.target_allowed(&tool, &host) || !catalog::allowed(&current, &tool) {
                 return Err(denied());
             }
             audit(

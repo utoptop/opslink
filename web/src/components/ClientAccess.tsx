@@ -46,9 +46,10 @@ type Board = {
 type Tab = 'keys' | 'config' | 'activity' | 'calls';
 const format = (s: number) => new Date(s * 1000).toLocaleString();
 const toggle = (set: string[], s: string) => (set.includes(s) ? set.filter((x) => x !== s) : [...set, s]);
+const isCloudScope = (s: string) => s === 'cloud.read' || s === 'cloud.write';
 const mutable = (scopes: string[]) =>
   scopes.some((s) =>
-    ['operate', 'shell', 'terminal', 'files', 'containers', 'compose', 'deploy', 'database'].includes(s),
+    ['operate', 'shell', 'terminal', 'files', 'containers', 'compose', 'deploy', 'database', 'cloud.write'].includes(s),
   );
 const withService = (scopes: string[]) =>
   scopes.some((s) =>
@@ -167,9 +168,9 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
       setForm(true);
     });
   const canDirect = mutable(scopes);
-  const cloudOnly = scopes.length === 1 && scopes[0] === 'cloud.read';
+  const cloudOnly = scopes.length > 0 && scopes.every(isCloudScope);
   const { valid, host_tags, tools, actions } = policy(limits, scopes);
-  const needsHost = scopes.some((s) => s !== 'cloud.read' && !(s === 'monitor' && host_tags.length));
+  const needsHost = scopes.some((s) => !isCloudScope(s) && !(s === 'monitor' && host_tags.length));
   const minimal = editing && (changeMode === 'grace' || changeMode === 'enable');
   const patch = editing && (changeMode === 'policy' || changeMode === 'enable');
   const submitLabel = !editing
@@ -311,7 +312,8 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
     terminal: t('共享终端读写', 'Shared terminals'),
     logs: t('容器、系统服务与本密钥任务日志（只读）', 'Container, service and own task logs (read-only)'),
     network: t('网络诊断', 'Network diagnostics') + ' · network_probe',
-    'cloud.read': t('云资源只读', 'Cloud inventory (read-only)') + ' · cloud.read',
+    'cloud.read': t('云 API 只读', 'Cloud API (read-only)') + ' · cloud.read',
+    'cloud.write': t('云 API 写入与删除', 'Cloud API (write & delete)') + ' · cloud.write',
     files: t('文件读取与列表', 'Read files and directories'),
     containers: t('容器启停与重启', 'Container lifecycle'),
     compose: t('管理 Compose', 'Manage Compose'),
@@ -522,11 +524,11 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                     ))}
                 </div>
               </fieldset>
-              {scopes.includes('cloud.read') && (
-                <p>
+              {(scopes.includes('cloud.read') || scopes.includes('cloud.write')) && (
+                <p className={scopes.includes('cloud.write') ? 'ca-warning' : undefined}>
                   {t(
-                    '只读个人空间的脱敏云账户、已同步资源和同步状态。主机选择和标签不限制云资源。仅查询云资源时取消其他权限，无需选择主机。',
-                    'Read masked accounts, synced resources and sync status in your personal workspace. Hosts and tags do not limit cloud access. For cloud-only access, clear all other scopes. No hosts are required.',
+                    'cloud.read 允许列出个人空间已绑定云账号并发起只读云 API 查询；cloud.write 允许执行云 API 增删改（高危删除默认走面板审批）。仅访问云 API 时无需选择主机。',
+                    'cloud.read lists bound personal cloud accounts and allows read-only cloud API calls; cloud.write allows mutations (high-risk deletes default to panel approval). No hosts are required for cloud-only keys.',
                   )}
                 </p>
               )}
@@ -704,7 +706,8 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                 const unexpired = !k.revoked && k.expires > now;
                 const active = unexpired && !k.disabled;
                 const grace = active && !!k.previous_until && k.previous_until > now;
-                const canTurbo = active && !grace && !k.direct && mutable(k.scopes) && k.host_ids.length > 0;
+                const canTurbo =
+                  active && !grace && !k.direct && mutable(k.scopes) && (k.host_ids.length > 0 || k.scopes.includes('cloud.write'));
                 const hot = canTurbo && !!k.turbo_until && k.turbo_until > now;
                 const label = k.revoked
                   ? t('已撤销', 'Revoked')
@@ -729,8 +732,8 @@ export default function ClientAccess({ hosts }: { hosts: HostDto[] }) {
                     <p>
                       <strong>
                         {[...k.host_ids.map(host), ...(k.host_tags || []).map((x) => '#' + x)].join(' · ') ||
-                          (k.scopes.length === 1 && k.scopes[0] === 'cloud.read'
-                            ? t('个人空间', 'Personal workspace')
+                          (k.scopes.length > 0 && k.scopes.every(isCloudScope)
+                            ? t('个人空间 · 云 API', 'Personal workspace · Cloud API')
                             : t('主机已移除', 'Host removed'))}
                       </strong>{' '}
                       · {k.scopes.map((s) => role[s] || s).join(' · ')}
