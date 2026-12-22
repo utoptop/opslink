@@ -242,6 +242,21 @@ pub(in crate::api) fn client_cloud_auth(
     ))
 }
 
+pub(in crate::api) fn client_workspace_tool_scopes(
+    c: &Connection,
+    digest: &str,
+) -> AppResult<(String, bool, bool, bool, bool)> {
+    let (actor, ws) = service_actor(c, digest)?;
+    let rights = access(c, &actor, &ws)?;
+    Ok((
+        actor.name["machine:".len()..].into(),
+        rights.permits("cloud.read"),
+        rights.permits("cloud.write"),
+        rights.permits("github.read"),
+        rights.permits("github.write"),
+    ))
+}
+
 pub(in crate::api) fn client_cloud_accounts(
     c: &Connection,
     principal: &str,

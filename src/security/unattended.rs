@@ -296,6 +296,88 @@ pub(crate) async fn open_cloud_grant(
     decrypt_with_key(&secret, aad.as_bytes(), sealed).map_err(|_| locked())
 }
 
+pub(crate) fn github_grant_binding(
+    key_kind: &str,
+    key_id: &str,
+    account_id: &str,
+    aad: &str,
+    encrypted: &str,
+    app_fingerprint: &str,
+) -> String {
+    let raw = json!([
+        "opslink-github-key-grant-v1",
+        key_kind,
+        key_id,
+        account_id,
+        aad,
+        encrypted,
+        app_fingerprint
+    ]);
+    blake3::hash(raw.to_string().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+pub(crate) async fn seal_github_grant(
+    st: &AppState,
+    key_kind: &str,
+    key_id: &str,
+    account_id: &str,
+    aad: &str,
+    encrypted: &str,
+    app_fingerprint: &str,
+    plain_json: &str,
+) -> AppResult<SealedGrant> {
+    let b = github_grant_binding(
+        key_kind,
+        key_id,
+        account_id,
+        aad,
+        encrypted,
+        app_fingerprint,
+    );
+    let generation = Uuid::new_v4().to_string();
+    let info = format!("github-key-grant:{key_kind}:{key_id}:{account_id}:{b}:{generation}");
+    let secret = derive(&root(st).await?, &info)?;
+    let sealed = VaultManager::service(secret)
+        .encrypt(aad.as_bytes(), plain_json)
+        .await?;
+    Ok(SealedGrant {
+        generation,
+        epoch: format!("svc-gh-{}", Uuid::new_v4()),
+        binding: b,
+        sealed,
+    })
+}
+
+pub(crate) async fn open_github_grant(
+    st: &AppState,
+    key_kind: &str,
+    key_id: &str,
+    account_id: &str,
+    aad: &str,
+    encrypted: &str,
+    app_fingerprint: &str,
+    generation: &str,
+    saved_binding: &str,
+    sealed: &str,
+) -> AppResult<Zeroizing<String>> {
+    let expected = github_grant_binding(
+        key_kind,
+        key_id,
+        account_id,
+        aad,
+        encrypted,
+        app_fingerprint,
+    );
+    if expected != saved_binding {
+        return Err(locked());
+    }
+    let info = format!("github-key-grant:{key_kind}:{key_id}:{account_id}:{expected}:{generation}");
+    let secret = derive(&root(st).await?, &info)?;
+    decrypt_with_key(&secret, aad.as_bytes(), sealed).map_err(|_| locked())
+}
+
 fn binding(key: &str, h: &HostRecord, fp: &str) -> String {
     let raw = json!([
         key,

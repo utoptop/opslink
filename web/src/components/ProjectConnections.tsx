@@ -14,7 +14,8 @@ import {
   Trash2,
   Unplug,
 } from 'lucide-react';
-import { Button, ConfirmModal, Input, Modal } from '../ui';
+import { Button, ConfirmModal, ErrorBanner, Input, Modal } from '../ui';
+import { request } from '../lib/api';
 import {
   date,
   keyType,
@@ -317,6 +318,12 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
   const [kind, setKind] = useState<Kind>('github');
   const [removingKey, setRemovingKey] = useState<KeyInfo | null>(null);
   const [typedName, setTypedName] = useState('');
+  const [resealNotice, setResealNotice] = useState<{
+    accountId: string;
+    label: string;
+    keys: { key_kind: string; key_id: string; name: string }[];
+  } | null>(null);
+  const [resealing, setResealing] = useState(false);
   function open(item: KeyInfo | null) {
     edit(item);
     setKind(item?.kind || 'github');
@@ -335,9 +342,40 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
     token.value = '';
     setModalOpen(false);
     void act(async () => {
-      await post('/keys', { kind, label, token: value, id: editing?.id, version: editing?.version });
+      const res = await post<{
+        id: string;
+        affected_unattended_keys?: { key_kind: string; key_id: string; name: string }[];
+      }>('/keys', { kind, label, token: value, id: editing?.id, version: editing?.version });
+      if (res.affected_unattended_keys && res.affected_unattended_keys.length > 0) {
+        setResealNotice({
+          accountId: res.id,
+          label,
+          keys: res.affected_unattended_keys,
+        });
+      }
       tell(t('凭据已加密保存', 'Credential saved in the vault'));
     });
+  }
+  async function resealGithub() {
+    if (!resealNotice || resealing) return;
+    setResealing(true);
+    try {
+      const res = await request<{ resealed: number }>('/access-center/github-reseal', {
+        method: 'POST',
+        body: JSON.stringify({ account_id: resealNotice.accountId }),
+      });
+      tell(
+        t(
+          `已为 ${res.resealed} 个后台独立运行密钥重新签发 GitHub 托付`,
+          `Re-sealed GitHub unattended grants for ${res.resealed} key(s)`,
+        ),
+      );
+      setResealNotice(null);
+    } catch (err) {
+      tell(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResealing(false);
+    }
   }
   function remove(k: KeyInfo) {
     setTypedName('');
@@ -371,6 +409,36 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
         </button>
       </header>
       <section className="proj-box proj-key-list">
+        {data.github_sso && (
+          <div style={{ padding: '10px 14px 0' }}>
+            <ErrorBanner
+              tone="info"
+              title={t('SSO 登录授权与仓库访问授权相互独立', 'GitHub SSO vs Repository Access')}
+              message={t(
+                `${data.github_sso.note}${data.github_sso.linked_users.length ? `（SSO 已绑定：${data.github_sso.linked_users.map((u) => u.username).join('、')}）` : ''}`,
+                'GitHub SSO is for sign-in identity only and never grants repository access. Manage bound PAT / GitHub App accounts here and authorize keys in Access Center.',
+              )}
+            />
+          </div>
+        )}
+        {resealNotice && (
+          <div style={{ padding: '10px 14px 0' }}>
+            <ErrorBanner
+              tone="warning"
+              title={t(
+                `凭据「${resealNotice.label}」已轮换，影响 ${resealNotice.keys.length} 个后台独立运行密钥`,
+                `Credential "${resealNotice.label}" rotated — ${resealNotice.keys.length} unattended key(s) affected`,
+              )}
+              message={t(
+                `受影响密钥：${resealNotice.keys.map((k) => k.name).join('、')}。点击右侧按钮立即使用新凭据重新签发后台托付。`,
+                `Affected keys: ${resealNotice.keys.map((k) => k.name).join(', ')}. Re-seal unattended grants now while the vault is unlocked.`,
+              )}
+              onRetry={() => void resealGithub()}
+              retryLabel={resealing ? t('签发中…', 'Re-sealing…') : t('一键重新签发后台托付', 'Re-seal unattended grants')}
+              onDismiss={() => setResealNotice(null)}
+            />
+          </div>
+        )}
         <header>
           <input
             type="search"
@@ -395,10 +463,21 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
           <article className="proj-key" key={k.id}>
             <span className="proj-icon"><GitBranch /></span>
             <div className="proj-name">
-              <b>{k.label}</b>
+              <b>
+                {k.label}
+                {k.github_login ? ` (@${k.github_login})` : ''}
+              </b>
               <p>
                 {keyType(k)} · v{k.version} · {date(k.updated)}
+                {k.private_repos_access ? ` · ${t('私有仓库', 'Private repos')}` : ''}
+                {k.orgs && k.orgs.length > 0 ? ` · ${t('组织', 'Orgs')}: ${k.orgs.slice(0, 3).join(', ')}` : ''}
+                {(k.unattended_keys_count || 0) > 0
+                  ? ` · ${k.unattended_keys_count} ${t('个后台独立密钥', 'unattended key(s)')}`
+                  : ''}
               </p>
+              {k.last_error && (
+                <p style={{ color: 'var(--danger)' }}>{k.last_error}</p>
+              )}
             </div>
             <small
               data-status={k.verified ? 'success' : 'new'}

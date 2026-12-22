@@ -27,6 +27,7 @@ pub(super) fn routes() -> Router<AppState> {
             post(confirm_fingerprints),
         )
         .route("/access-center/cloud-reseal", post(reseal_cloud_account))
+        .route("/access-center/github-reseal", post(reseal_github_account))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -514,6 +515,82 @@ impl CloudGrantInput {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct GithubGrantInput {
+    account_id: String,
+    #[serde(default = "default_cloud_preset")]
+    permission_preset: String, // "read" | "read_write" | "delete_approval" | "custom"
+    #[serde(default = "default_true")]
+    allow_read: bool,
+    #[serde(default)]
+    allow_write: bool,
+    #[serde(default = "default_deny_str")]
+    allow_delete: String, // "allow" | "approval" | "deny"
+    #[serde(default)]
+    repo_allowlist: Vec<String>,
+}
+
+impl GithubGrantInput {
+    fn normalized(&self) -> AppResult<(String, bool, bool, String, Vec<String>)> {
+        let mut repos: Vec<String> = Vec::new();
+        for raw in &self.repo_allowlist {
+            let item = raw.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let Some((owner, repo)) = item.split_once('/') else {
+                return Err(bad("repo_allowlist entries must be 'owner/repo' or 'owner/*'"));
+            };
+            let owner_ok = !owner.is_empty()
+                && owner.len() <= 100
+                && !owner.contains("..")
+                && owner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            let repo_ok = repo == "*"
+                || (!repo.is_empty()
+                    && repo.len() <= 100
+                    && !repo.contains("..")
+                    && repo
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
+            if !owner_ok || !repo_ok {
+                return Err(bad("Invalid GitHub repo_allowlist pattern"));
+            }
+            repos.push(format!("{owner}/{repo}"));
+        }
+        repos.sort();
+        repos.dedup();
+        if repos.len() > 50 {
+            return Err(bad("repo_allowlist supports at most 50 patterns per account"));
+        }
+        let (preset, r, w, del) = match self.permission_preset.as_str() {
+            "read" => ("read".into(), true, false, "deny".into()),
+            "read_write" => ("read_write".into(), true, true, "allow".into()),
+            "delete_approval" => ("delete_approval".into(), true, true, "approval".into()),
+            "custom" => {
+                if !matches!(self.allow_delete.as_str(), "allow" | "approval" | "deny") {
+                    return Err(bad("Invalid allow_delete policy"));
+                }
+                let allow_write = self.allow_write || self.allow_delete != "deny";
+                let allow_read = self.allow_read || allow_write;
+                (
+                    "custom".into(),
+                    allow_read,
+                    allow_write,
+                    if allow_write {
+                        self.allow_delete.clone()
+                    } else {
+                        "deny".into()
+                    },
+                )
+            }
+            _ => return Err(bad("Invalid GitHub permission preset")),
+        };
+        Ok((preset, r, w, del, repos))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct ConfirmFingerprintItem {
     host_id: String,
@@ -549,6 +626,8 @@ struct SaveAccessKeyRequest {
     #[serde(default)]
     cloud_grants: Vec<CloudGrantInput>,
     #[serde(default)]
+    github_grants: Vec<GithubGrantInput>,
+    #[serde(default)]
     guardrails: Guardrails,
     #[serde(default)]
     workspace_permissions: Vec<String>,
@@ -574,6 +653,7 @@ fn derive_scopes_and_tools(
     host_preset: &str,
     host_roles: &BTreeMap<String, HostRoleConfig>,
     cloud_grants: &[(String, bool, bool, String)],
+    github_grants: &[(String, bool, bool, String)],
 ) -> AppResult<(Vec<String>, Vec<String>, BTreeMap<String, HostRoleConfig>)> {
     let mut scope_set: BTreeSet<String> = BTreeSet::new();
     let mut tool_set: BTreeSet<String> = BTreeSet::new();
@@ -657,9 +737,30 @@ fn derive_scopes_and_tools(
         tool_set.insert("cloud_api_call".into());
     }
 
+    let mut any_github_read = false;
+    let mut any_github_write = false;
+    for (_, allow_read, allow_write, _) in github_grants {
+        if *allow_read {
+            any_github_read = true;
+        }
+        if *allow_write {
+            any_github_write = true;
+        }
+    }
+    if any_github_read || any_github_write {
+        scope_set.insert("github.read".into());
+        tool_set.insert("github_accounts_list".into());
+        tool_set.insert("github_repos_list".into());
+        tool_set.insert("github_repo_get".into());
+        tool_set.insert("github_api_call".into());
+    }
+    if any_github_write {
+        scope_set.insert("github.write".into());
+    }
+
     if scope_set.is_empty() {
         return Err(bad(
-            "Select at least one host, dynamic tag, or cloud account to authorize",
+            "Select at least one host, dynamic tag, cloud account, or GitHub account to authorize",
         ));
     }
 
@@ -741,7 +842,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
     let (unattended_configured, unattended_ready, unattended_reason) =
         unattended::check_readiness(&st).await;
 
-    let (workspaces, hosts, cloud_accounts, keys, mut requests) = st
+    let (workspaces, hosts, cloud_accounts, github_accounts, github_sso, keys, mut requests) = st
         .db
         .with_conn(move |c| {
             cleanup(c)?;
@@ -956,6 +1057,9 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                 }));
             }
 
+            let github_accounts = github::list_bound_accounts_conn(c)?;
+            let github_sso = github::sso_separation_summary(c)?;
+
             // 4. Unified Keys: olk_ (`client_keys`) + ows_ (`ws_keys`)
             let now_ts = chrono::Utc::now().timestamp();
             let mut keys_out = Vec::new();
@@ -1103,8 +1207,31 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
 
+                let mut gg_stmt = c.prepare(
+                    "SELECT account_id, permission_preset, allow_read, allow_write, allow_delete, repo_allowlist_json, sealed IS NOT NULL \
+                     FROM access_key_github_grants WHERE key_kind='client' AND key_id=? ORDER BY account_id",
+                )?;
+                let github_grants: Vec<Value> = gg_stmt
+                    .query_map([&id], |r| {
+                        let repos_raw: String = r.get(5)?;
+                        let repos: Value = serde_json::from_str(&repos_raw).unwrap_or_else(|_| json!([]));
+                        Ok(json!({
+                            "account_id": r.get::<_, String>(0)?,
+                            "permission_preset": r.get::<_, String>(1)?,
+                            "allow_read": r.get::<_, i64>(2)? != 0,
+                            "allow_write": r.get::<_, i64>(3)? != 0,
+                            "allow_delete": r.get::<_, String>(4)?,
+                            "repo_allowlist": repos,
+                            "unattended_ready": r.get::<_, bool>(6)? && unattended_ready,
+                        }))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
                 let has_any_unattended = !ssh_map.is_empty()
                     || cloud_grants
+                        .iter()
+                        .any(|g| g["unattended_ready"].as_bool() == Some(true))
+                    || github_grants
                         .iter()
                         .any(|g| g["unattended_ready"].as_bool() == Some(true));
                 let run_mode = if profile.has_profile {
@@ -1177,11 +1304,13 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                     "host_grants": host_grants,
                     "cloud_scope_mode": profile.cloud_scope_mode,
                     "cloud_grants": cloud_grants,
+                    "github_grants": github_grants,
                     "guardrails": profile.guardrails,
                     "workspace_permissions": [],
                     "workspace_group_ids": [],
                     "authorized_host_count": host_ids.len(),
                     "authorized_cloud_count": auth_cloud_count,
+                    "authorized_github_count": github_grants.len(),
                 }));
             }
 
@@ -1245,12 +1374,38 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
 
+                let mut gg_stmt = c.prepare(
+                    "SELECT account_id, permission_preset, allow_read, allow_write, allow_delete, repo_allowlist_json, sealed IS NOT NULL \
+                     FROM access_key_github_grants WHERE key_kind='workspace' AND key_id=? ORDER BY account_id",
+                )?;
+                let github_grants: Vec<Value> = gg_stmt
+                    .query_map([&id], |r| {
+                        let repos_raw: String = r.get(5)?;
+                        let repos: Value = serde_json::from_str(&repos_raw).unwrap_or_else(|_| json!([]));
+                        Ok(json!({
+                            "account_id": r.get::<_, String>(0)?,
+                            "permission_preset": r.get::<_, String>(1)?,
+                            "allow_read": r.get::<_, i64>(2)? != 0,
+                            "allow_write": r.get::<_, i64>(3)? != 0,
+                            "allow_delete": r.get::<_, String>(4)?,
+                            "repo_allowlist": repos,
+                            "unattended_ready": r.get::<_, bool>(6)? && unattended_ready,
+                        }))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
                 let mut scopes = Vec::new();
                 if ws_perms.iter().any(|p| p == "cloud.read") {
                     scopes.push("cloud.read".into());
                 }
                 if ws_perms.iter().any(|p| p == "cloud.write") {
                     scopes.push("cloud.write".into());
+                }
+                if ws_perms.iter().any(|p| p == "github.read") {
+                    scopes.push("github.read".into());
+                }
+                if ws_perms.iter().any(|p| p == "github.write") {
+                    scopes.push("github.write".into());
                 }
                 let preview = Key {
                     workspace_proof: Some("preview".into()),
@@ -1315,11 +1470,13 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                     "host_grants": {},
                     "cloud_scope_mode": profile.cloud_scope_mode,
                     "cloud_grants": cloud_grants,
+                    "github_grants": github_grants,
                     "guardrails": profile.guardrails,
                     "workspace_permissions": ws_perms,
                     "workspace_group_ids": ws_groups,
                     "authorized_host_count": host_ids.len(),
                     "authorized_cloud_count": auth_cloud_count,
+                    "authorized_github_count": github_grants.len(),
                 }));
             }
 
@@ -1352,7 +1509,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
-            Ok((workspaces, hosts_out, cloud_accounts, keys_out, items))
+            Ok((workspaces, hosts_out, cloud_accounts, github_accounts, github_sso, keys_out, items))
         })
         .await?;
 
@@ -1399,6 +1556,8 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
             let name = t["name"].as_str().unwrap_or_default().to_owned();
             let category = if matches!(name.as_str(), "cloud_accounts_list" | "cloud_api_call") {
                 "cloud"
+            } else if name.starts_with("github_") {
+                "github"
             } else if matches!(name.as_str(), "request_wait" | "request_status") {
                 "status"
             } else {
@@ -1428,6 +1587,8 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
         "workspaces": workspaces,
         "hosts": hosts,
         "cloud_accounts": cloud_accounts,
+        "github_accounts": github_accounts,
+        "github_sso": github_sso,
         "tool_catalog": tool_catalog,
         "host_presets": {
             "readonly": {
@@ -1463,6 +1624,16 @@ struct PreparedCloudSeal {
     allow_read: bool,
     allow_write: bool,
     allow_delete: String,
+    sealed: Option<unattended::SealedGrant>,
+}
+
+struct PreparedGithubSeal {
+    account_id: String,
+    permission_preset: String,
+    allow_read: bool,
+    allow_write: bool,
+    allow_delete: String,
+    repo_allowlist_json: String,
     sealed: Option<unattended::SealedGrant>,
 }
 
@@ -1520,9 +1691,31 @@ async fn save_client_key(
         ));
     }
 
+    // Normalize GitHub grants and deduplicate by account_id
+    let mut normalized_github_in: Vec<(String, String, bool, bool, String, Vec<String>)> = Vec::new();
+    let mut seen_github = BTreeSet::new();
+    for gg in &req.github_grants {
+        if gg.account_id.is_empty() || !seen_github.insert(gg.account_id.clone()) {
+            continue;
+        }
+        let (preset, allow_read, allow_write, allow_delete, repos) = gg.normalized()?;
+        normalized_github_in.push((
+            gg.account_id.clone(),
+            preset,
+            allow_read,
+            allow_write,
+            allow_delete,
+            repos,
+        ));
+    }
+
     let cloud_tuples_for_scope: Vec<(String, bool, bool, String)> = normalized_cloud_in
         .iter()
         .map(|(aid, _, r, w, d)| (aid.clone(), *r, *w, d.clone()))
+        .collect();
+    let github_tuples_for_scope: Vec<(String, bool, bool, String)> = normalized_github_in
+        .iter()
+        .map(|(aid, _, r, w, d, _)| (aid.clone(), *r, *w, d.clone()))
         .collect();
     let (scopes, tools, normalized_host_roles) = derive_scopes_and_tools(
         &req.host_ids,
@@ -1530,6 +1723,7 @@ async fn save_client_key(
         &req.host_preset,
         &req.host_roles,
         &cloud_tuples_for_scope,
+        &github_tuples_for_scope,
     )?;
 
     let mut access_obj = Access {
@@ -1565,6 +1759,10 @@ async fn save_client_key(
     let owner_check = owner.clone();
     let host_ids_check = req.host_ids.clone();
     let cloud_check = normalized_cloud_in.clone();
+    let github_ids_check: Vec<String> = normalized_github_in
+        .iter()
+        .map(|(aid, ..)| aid.clone())
+        .collect();
     let confirm_map: HashMap<String, (String, String)> = req
         .confirm_fingerprints
         .iter()
@@ -1659,6 +1857,16 @@ async fn save_client_key(
                 }
                 cloud_entries.push((acct, preset, allow_read, allow_write, allow_delete));
             }
+            for gid in &github_ids_check {
+                let exists: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='github')",
+                    [gid],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Err(AppError::NotFound(format!("Unknown GitHub account_id: {gid}")));
+                }
+            }
             Ok((host_entries, cloud_entries, cur_ver, coords))
         })
         .await?;
@@ -1742,6 +1950,37 @@ async fn save_client_key(
         });
     }
 
+    let mut prepared_githubs: Vec<PreparedGithubSeal> = Vec::new();
+    for (aid, preset, allow_read, allow_write, allow_delete, repos) in normalized_github_in {
+        let sealed = if unattended_mode {
+            let mat = github::load_github_account_for_sealing(&st, &aid).await?;
+            Some(
+                unattended::seal_github_grant(
+                    &st,
+                    "client",
+                    &key_id,
+                    &mat.account_id,
+                    &mat.aad,
+                    &mat.encrypted,
+                    &mat.app_fingerprint,
+                    &mat.plain_json,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        prepared_githubs.push(PreparedGithubSeal {
+            account_id: aid,
+            permission_preset: preset,
+            allow_read,
+            allow_write,
+            allow_delete,
+            repo_allowlist_json: json!(repos).to_string(),
+            sealed,
+        });
+    }
+
     // Re-check vault remained on same unlocked epoch before atomic DB commit
     if st.vault.epoch().await.as_deref() != Some(admin_epoch.as_str()) {
         return Err(AppError::VaultLocked);
@@ -1763,6 +2002,10 @@ async fn save_client_key(
     let cloud_grants_count = prepared_clouds
         .iter()
         .filter(|c| c.sealed.is_some())
+        .count();
+    let github_grants_count = prepared_githubs
+        .iter()
+        .filter(|g| g.sealed.is_some())
         .count();
 
     let new_version = st
@@ -1950,6 +2193,35 @@ async fn save_client_key(
                 )?;
             }
 
+            // Atomically reconcile per-key GitHub grants (unchecked accounts purged with zero zombies)
+            tx.execute(
+                "DELETE FROM access_key_github_grants WHERE key_kind='client' AND key_id=?",
+                [&kid_tx],
+            )?;
+            for pg in prepared_githubs {
+                let (gen_id, epoch, binding, sealed) = match pg.sealed {
+                    Some(s) => (Some(s.generation), Some(s.epoch), Some(s.binding), Some(s.sealed)),
+                    None => (None, None, None, None),
+                };
+                tx.execute(
+                    "INSERT INTO access_key_github_grants(key_kind,key_id,account_id,permission_preset,allow_read,allow_write,allow_delete,repo_allowlist_json,generation,epoch,binding,sealed,updated_at) \
+                     VALUES('client',?,?,?,?,?,?,?,?,?,?,?,unixepoch())",
+                    params![
+                        kid_tx,
+                        pg.account_id,
+                        pg.permission_preset,
+                        if pg.allow_read { 1 } else { 0 },
+                        if pg.allow_write { 1 } else { 0 },
+                        pg.allow_delete,
+                        pg.repo_allowlist_json,
+                        gen_id,
+                        epoch,
+                        binding,
+                        sealed,
+                    ],
+                )?;
+            }
+
             tx.commit()?;
             Ok(next_ver)
         })
@@ -1975,6 +2247,7 @@ async fn save_client_key(
         "effective_tools": catalog::effective_tools(&eff_preview),
         "ssh_grants_count": ssh_grants_count,
         "cloud_grants_count": cloud_grants_count,
+        "github_grants_count": github_grants_count,
     });
     if let Some(tok) = new_token {
         resp["token"] = json!(tok);
@@ -2020,10 +2293,31 @@ async fn save_workspace_key(
         ));
     }
 
+    let mut normalized_github_in: Vec<(String, String, bool, bool, String, Vec<String>)> = Vec::new();
+    let mut seen_github = BTreeSet::new();
+    for gg in &req.github_grants {
+        if gg.account_id.is_empty() || !seen_github.insert(gg.account_id.clone()) {
+            continue;
+        }
+        let (preset, allow_read, allow_write, allow_delete, repos) = gg.normalized()?;
+        normalized_github_in.push((
+            gg.account_id.clone(),
+            preset,
+            allow_read,
+            allow_write,
+            allow_delete,
+            repos,
+        ));
+    }
+
     let kid_r = key_id.clone();
     let owner_r = owner.clone();
     let ver_check = req.version;
     let cloud_check = normalized_cloud_in.clone();
+    let github_ids_check: Vec<String> = normalized_github_in
+        .iter()
+        .map(|(aid, ..)| aid.clone())
+        .collect();
 
     let (ws_id, service_id, cur_ver, cur_perms, cur_groups, cloud_to_seal) = st
         .db
@@ -2057,6 +2351,16 @@ async fn save_workspace_key(
                     });
                 }
                 cloud_entries.push((acct, preset, allow_read, allow_write, allow_delete));
+            }
+            for gid in &github_ids_check {
+                let exists: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='github')",
+                    [gid],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Err(AppError::NotFound(format!("Unknown GitHub account_id: {gid}")));
+                }
             }
             Ok((ws, svc_id, ver, cur_perms, cur_groups, cloud_entries))
         })
@@ -2105,6 +2409,45 @@ async fn save_workspace_key(
         });
     }
 
+    let mut prepared_githubs: Vec<PreparedGithubSeal> = Vec::new();
+    let mut any_github_read = false;
+    let mut any_github_write = false;
+    for (aid, preset, allow_read, allow_write, allow_delete, repos) in normalized_github_in {
+        if allow_read {
+            any_github_read = true;
+        }
+        if allow_write {
+            any_github_write = true;
+        }
+        let sealed = if unattended_mode {
+            let mat = github::load_github_account_for_sealing(&st, &aid).await?;
+            Some(
+                unattended::seal_github_grant(
+                    &st,
+                    "workspace",
+                    &key_id,
+                    &mat.account_id,
+                    &mat.aad,
+                    &mat.encrypted,
+                    &mat.app_fingerprint,
+                    &mat.plain_json,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        prepared_githubs.push(PreparedGithubSeal {
+            account_id: aid,
+            permission_preset: preset,
+            allow_read,
+            allow_write,
+            allow_delete,
+            repo_allowlist_json: json!(repos).to_string(),
+            sealed,
+        });
+    }
+
     let mut next_perms: BTreeSet<String> = if req.workspace_permissions.is_empty() {
         cur_perms.into_iter().collect()
     } else {
@@ -2121,6 +2464,17 @@ async fn save_workspace_key(
     } else {
         next_perms.remove("cloud.write");
     }
+    if any_github_read {
+        next_perms.insert("github.read".into());
+    } else {
+        next_perms.remove("github.read");
+    }
+    if any_github_write {
+        next_perms.insert("github.read".into());
+        next_perms.insert("github.write".into());
+    } else {
+        next_perms.remove("github.write");
+    }
     if next_perms.is_empty() {
         next_perms.insert("inventory.read".into());
     }
@@ -2133,6 +2487,10 @@ async fn save_workspace_key(
     let cloud_grants_count = prepared_clouds
         .iter()
         .filter(|c| c.sealed.is_some())
+        .count();
+    let github_grants_count = prepared_githubs
+        .iter()
+        .filter(|g| g.sealed.is_some())
         .count();
 
     let kid_tx = key_id.clone();
@@ -2153,7 +2511,11 @@ async fn save_workspace_key(
                 serde_json::from_str(&svc_perms_raw).unwrap_or_default();
             let mut svc_changed = false;
             for p in &next_perms_vec {
-                if matches!(p.as_str(), "cloud.read" | "cloud.write") && svc_perms.insert(p.clone()) {
+                if matches!(
+                    p.as_str(),
+                    "cloud.read" | "cloud.write" | "github.read" | "github.write"
+                ) && svc_perms.insert(p.clone())
+                {
                     svc_changed = true;
                 }
             }
@@ -2226,6 +2588,33 @@ async fn save_workspace_key(
                     ],
                 )?;
             }
+            tx.execute(
+                "DELETE FROM access_key_github_grants WHERE key_kind='workspace' AND key_id=?",
+                [&kid_tx],
+            )?;
+            for pg in prepared_githubs {
+                let (gen_id, epoch, binding, sealed) = match pg.sealed {
+                    Some(s) => (Some(s.generation), Some(s.epoch), Some(s.binding), Some(s.sealed)),
+                    None => (None, None, None, None),
+                };
+                tx.execute(
+                    "INSERT INTO access_key_github_grants(key_kind,key_id,account_id,permission_preset,allow_read,allow_write,allow_delete,repo_allowlist_json,generation,epoch,binding,sealed,updated_at) \
+                     VALUES('workspace',?,?,?,?,?,?,?,?,?,?,?,unixepoch())",
+                    params![
+                        kid_tx,
+                        pg.account_id,
+                        pg.permission_preset,
+                        if pg.allow_read { 1 } else { 0 },
+                        if pg.allow_write { 1 } else { 0 },
+                        pg.allow_delete,
+                        pg.repo_allowlist_json,
+                        gen_id,
+                        epoch,
+                        binding,
+                        sealed,
+                    ],
+                )?;
+            }
             audit(&tx, &kid_tx, &owner, "workspace_key.access_center_save", None, "ok")?;
             tx.commit()?;
             Ok(cur_ver + 1)
@@ -2238,6 +2627,12 @@ async fn save_workspace_key(
     }
     if perms_out.iter().any(|p| p == "cloud.write") {
         scopes.push("cloud.write".into());
+    }
+    if perms_out.iter().any(|p| p == "github.read") {
+        scopes.push("github.read".into());
+    }
+    if perms_out.iter().any(|p| p == "github.write") {
+        scopes.push("github.write".into());
     }
     let eff_preview = Key {
         workspace_proof: Some("preview".into()),
@@ -2254,6 +2649,7 @@ async fn save_workspace_key(
         "effective_tools": catalog::effective_tools(&eff_preview),
         "ssh_grants_count": 0,
         "cloud_grants_count": cloud_grants_count,
+        "github_grants_count": github_grants_count,
     })))
 }
 
@@ -2533,6 +2929,10 @@ async fn key_action(
                         tx.execute("DELETE FROM client_access WHERE key_id=?", [&kid])?;
                         tx.execute(
                             "DELETE FROM access_key_cloud_grants WHERE key_kind='client' AND key_id=?",
+                            [&kid],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM access_key_github_grants WHERE key_kind='client' AND key_id=?",
                             [&kid],
                         )?;
                         tx.execute(
@@ -2830,6 +3230,8 @@ struct DryRunDraft {
     #[serde(default)]
     cloud_grants: Vec<CloudGrantInput>,
     #[serde(default)]
+    github_grants: Vec<GithubGrantInput>,
+    #[serde(default)]
     guardrails: Guardrails,
 }
 
@@ -2890,6 +3292,7 @@ fn evaluate_dry_run(
         host_roles: BTreeMap<String, HostRoleConfig>,
         cloud_scope_mode: String,
         cloud_grants: HashMap<String, (bool, bool, String, bool)>, // account_id -> (read, write, delete, sealed_or_planned)
+        github_grants: HashMap<String, (bool, bool, String, Vec<String>, bool)>, // account_id -> (read, write, delete, repo_allowlist, sealed_or_planned)
         guardrails: Guardrails,
         is_draft: bool,
         has_profile: bool,
@@ -2907,9 +3310,20 @@ fn evaluate_dry_run(
                 (r, w, del, d.run_mode == "unattended" && unattended_ready),
             );
         }
+        let mut github_tuples = Vec::new();
+        let mut gg_map = HashMap::new();
+        for gg in &d.github_grants {
+            let (_, r, w, del, repos) = gg.normalized()?;
+            github_tuples.push((gg.account_id.clone(), r, w, del.clone()));
+            gg_map.insert(
+                gg.account_id.clone(),
+                (r, w, del, repos, d.run_mode == "unattended" && unattended_ready),
+            );
+        }
         let (scopes, tools, host_roles) = if d.host_ids.is_empty()
             && d.host_tags.is_empty()
             && cloud_tuples.is_empty()
+            && github_tuples.is_empty()
         {
             (vec![], vec![], BTreeMap::new())
         } else {
@@ -2919,6 +3333,7 @@ fn evaluate_dry_run(
                 &d.host_preset,
                 &d.host_roles,
                 &cloud_tuples,
+                &github_tuples,
             )?
         };
         let access_tmp = Access {
@@ -2943,6 +3358,7 @@ fn evaluate_dry_run(
             host_roles,
             cloud_scope_mode: "explicit".into(),
             cloud_grants: cg_map,
+            github_grants: gg_map,
             guardrails: d.guardrails.clone(),
             is_draft: true,
             has_profile: true,
@@ -2995,6 +3411,12 @@ fn evaluate_dry_run(
             if ws_perms.iter().any(|p| p == "cloud.write") {
                 scopes.push("cloud.write".into());
             }
+            if ws_perms.iter().any(|p| p == "github.read") {
+                scopes.push("github.read".into());
+            }
+            if ws_perms.iter().any(|p| p == "github.write") {
+                scopes.push("github.write".into());
+            }
             let profile = load_profile(c, "workspace", kid)?;
             let mut cg_map = HashMap::new();
             let mut stmt = c.prepare(
@@ -3013,6 +3435,26 @@ fn evaluate_dry_run(
                 let (aid, ar, aw, ad, has_s) = r?;
                 cg_map.insert(aid, (ar, aw, ad, has_s && unattended_ready));
             }
+            let mut gg_map = HashMap::new();
+            let mut gstmt = c.prepare(
+                "SELECT account_id, allow_read, allow_write, allow_delete, repo_allowlist_json, sealed IS NOT NULL \
+                 FROM access_key_github_grants WHERE key_kind='workspace' AND key_id=?",
+            )?;
+            for r in gstmt.query_map([kid], |r| {
+                let repos_raw: String = r.get(4)?;
+                let repos: Vec<String> = serde_json::from_str(&repos_raw).unwrap_or_default();
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(3)?,
+                    repos,
+                    r.get::<_, bool>(5)?,
+                ))
+            })? {
+                let (aid, ar, aw, ad, repos, has_s) = r?;
+                gg_map.insert(aid, (ar, aw, ad, repos, has_s && unattended_ready));
+            }
             let hosts: Vec<String> = serde_json::from_str(&hosts_raw).unwrap_or_default();
             SimState {
                 key_kind: "workspace".into(),
@@ -3028,6 +3470,7 @@ fn evaluate_dry_run(
                 host_roles: BTreeMap::new(),
                 cloud_scope_mode: profile.cloud_scope_mode,
                 cloud_grants: cg_map,
+                github_grants: gg_map,
                 guardrails: profile.guardrails,
                 is_draft: false,
                 has_profile: profile.has_profile,
@@ -3082,6 +3525,26 @@ fn evaluate_dry_run(
                 let (aid, ar, aw, ad, has_s) = r?;
                 cg_map.insert(aid, (ar, aw, ad, has_s && unattended_ready));
             }
+            let mut gg_map = HashMap::new();
+            let mut gstmt = c.prepare(
+                "SELECT account_id, allow_read, allow_write, allow_delete, repo_allowlist_json, sealed IS NOT NULL \
+                 FROM access_key_github_grants WHERE key_kind='client' AND key_id=?",
+            )?;
+            for r in gstmt.query_map([kid], |r| {
+                let repos_raw: String = r.get(4)?;
+                let repos: Vec<String> = serde_json::from_str(&repos_raw).unwrap_or_default();
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(3)?,
+                    repos,
+                    r.get::<_, bool>(5)?,
+                ))
+            })? {
+                let (aid, ar, aw, ad, repos, has_s) = r?;
+                gg_map.insert(aid, (ar, aw, ad, repos, has_s && unattended_ready));
+            }
             let visible_hosts = k.access.visible_hosts(c, &k.hosts)?;
             SimState {
                 key_kind: "client".into(),
@@ -3097,6 +3560,7 @@ fn evaluate_dry_run(
                 host_roles: k.profile.host_roles,
                 cloud_scope_mode: k.profile.cloud_scope_mode,
                 cloud_grants: cg_map,
+                github_grants: gg_map,
                 guardrails: k.profile.guardrails,
                 is_draft: false,
                 has_profile: k.profile.has_profile,
@@ -3372,6 +3836,182 @@ fn evaluate_dry_run(
             "decision": "allow",
             "reason_code": "OK",
             "reason": "所有检查通过，可直接放行执行",
+            "missing_scope": null,
+            "guardrail": null,
+            "vault_locked_simulated": req.simulate_vault_locked,
+            "run_mode": sim.run_mode,
+            "effective_mode": "direct",
+            "checks": checks,
+        }));
+    }
+
+    // Branch G: GitHub tools
+    if matches!(
+        tool,
+        "github_accounts_list" | "github_repos_list" | "github_repo_get" | "github_api_call"
+    ) {
+        if tool == "github_accounts_list" {
+            push_check(
+                &mut checks,
+                "target_isolation",
+                true,
+                format!("列出此密钥已授权的 {} 个 GitHub 仓库账户（不含 SSO 登录链接）", sim.github_grants.len()),
+            );
+            return Ok(json!({
+                "decision": "allow",
+                "reason_code": "OK",
+                "reason": "允许读取已授权 GitHub 账户元数据（不解密上游凭据，锁库状态亦可读）",
+                "missing_scope": null,
+                "guardrail": null,
+                "vault_locked_simulated": req.simulate_vault_locked,
+                "run_mode": sim.run_mode,
+                "effective_mode": "direct",
+                "checks": checks,
+            }));
+        }
+        let target_aid = req
+            .account_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| req.arguments.get("account_id").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+            .or_else(|| {
+                if sim.github_grants.len() == 1 {
+                    sim.github_grants.keys().next().cloned()
+                } else {
+                    None
+                }
+            });
+        let Some(aid) = target_aid else {
+            let msg = if sim.github_grants.is_empty() {
+                "此密钥尚未勾选任何 GitHub 账户".to_owned()
+            } else {
+                "已授权多个 GitHub 账户，请选择目标 account_id".to_owned()
+            };
+            push_check(&mut checks, "target_isolation", false, msg.clone());
+            return Ok(deny_reply("CLIENT_SCOPE", msg, Some("github.read"), None, checks));
+        };
+        let Some((allow_read, allow_write, allow_delete, _repos, has_sealed)) =
+            sim.github_grants.get(&aid)
+        else {
+            let msg = format!("GitHub 账户 '{aid}' 未勾选授权给此密钥");
+            push_check(&mut checks, "target_isolation", false, msg.clone());
+            return Ok(deny_reply("CLIENT_SCOPE", msg, Some("github.read"), None, checks));
+        };
+        push_check(
+            &mut checks,
+            "target_isolation",
+            true,
+            format!("GitHub 账户 '{aid}' 已在账户级授权范围内"),
+        );
+
+        let method = if tool == "github_api_call" {
+            req.arguments
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase()
+        } else {
+            "GET".into()
+        };
+        let is_write = !matches!(method.as_str(), "GET" | "HEAD");
+        let is_delete = method == "DELETE";
+        if is_write && (!sim_key.allows("github.write") || !*allow_write) {
+            let msg = format!("此密钥或账户 '{aid}' 缺少写入权限 (github.write)，拒绝 {method} 请求");
+            push_check(&mut checks, "github_permission", false, msg.clone());
+            return Ok(deny_reply("CLIENT_SCOPE", msg, Some("github.write"), None, checks));
+        }
+        if !is_write && (!sim_key.allows("github.read") || !*allow_read) {
+            let msg = format!("此密钥或账户 '{aid}' 缺少读取权限 (github.read)");
+            push_check(&mut checks, "github_permission", false, msg.clone());
+            return Ok(deny_reply("CLIENT_SCOPE", msg, Some("github.read"), None, checks));
+        }
+        push_check(
+            &mut checks,
+            "github_permission",
+            true,
+            if is_write {
+                format!("允许对该 GitHub 账户执行 {method} 写入调用")
+            } else {
+                "允许对该 GitHub 账户执行只读查询".into()
+            },
+        );
+
+        if is_delete {
+            match allow_delete.as_str() {
+                "deny" => {
+                    let msg = "GitHub 账户删除策略为「禁止」，拦截 DELETE 操作".into();
+                    push_check(&mut checks, "guardrail", false, msg);
+                    return Ok(deny_reply(
+                        "GUARDRAIL_DENIED",
+                        "GitHub DELETE 操作被账户删除护栏拦截".into(),
+                        None,
+                        Some("delete_github"),
+                        checks,
+                    ));
+                }
+                "approval" => {
+                    push_check(&mut checks, "guardrail", true, "高危 GitHub DELETE 需要显式放行策略".into());
+                    return Ok(json!({
+                        "decision": "approval",
+                        "reason_code": "APPROVAL_REQUIRED",
+                        "reason": "高危 GitHub 删除操作受账户删除护栏保护",
+                        "missing_scope": null,
+                        "guardrail": "delete_github",
+                        "vault_locked_simulated": req.simulate_vault_locked,
+                        "run_mode": sim.run_mode,
+                        "effective_mode": "approval",
+                        "checks": checks,
+                    }));
+                }
+                _ => {}
+            }
+        }
+
+        if req.simulate_vault_locked {
+            if sim.run_mode == "manual" {
+                let msg = "凭据库已锁定，且当前密钥为「仅手动解锁」模式，拒绝后台解密 GitHub 凭据".into();
+                push_check(&mut checks, "vault_and_unattended", false, msg);
+                return Ok(deny_reply(
+                    "VAULT_LOCKED",
+                    "凭据库已锁定，且密钥处于「仅手动解锁」模式".into(),
+                    None,
+                    None,
+                    checks,
+                ));
+            }
+            if !unattended_ready {
+                let msg = unattended_reason
+                    .unwrap_or("服务端 [unattended] key_file 未就绪")
+                    .to_owned();
+                push_check(&mut checks, "vault_and_unattended", false, msg.clone());
+                return Ok(deny_reply("UNATTENDED_NOT_READY", msg, None, None, checks));
+            }
+            if !*has_sealed {
+                let msg = "该 GitHub 账户尚未签发独立后台托付副本（保存后台独立运行模式后自动签发）".into();
+                push_check(&mut checks, "vault_and_unattended", false, msg);
+                return Ok(deny_reply(
+                    "VAULT_LOCKED",
+                    "GitHub 账户尚未签发独立托付副本，锁库状态下无法调用".into(),
+                    None,
+                    None,
+                    checks,
+                ));
+            }
+            push_check(
+                &mut checks,
+                "vault_and_unattended",
+                true,
+                "后台独立运行托付已就绪，锁库与重启后可独立访问 GitHub API".into(),
+            );
+        } else {
+            push_check(&mut checks, "vault_and_unattended", true, "凭据库已解锁，可直接调用 GitHub API".into());
+        }
+
+        return Ok(json!({
+            "decision": "allow",
+            "reason_code": "OK",
+            "reason": "GitHub 权限与运行模式检查全部通过，可直接放行",
             "missing_scope": null,
             "guardrail": null,
             "vault_locked_simulated": req.simulate_vault_locked,
@@ -3784,6 +4424,152 @@ async fn reseal_cloud_account(
     Ok(Json(json!({
         "ok": true,
         "owner_ws": owner_ws,
+        "account_id": account_id,
+        "resealed": summary.len(),
+        "keys": summary,
+    })))
+}
+
+#[derive(Deserialize)]
+struct GithubResealRequest {
+    account_id: String,
+}
+
+async fn reseal_github_account(
+    State(st): State<AppState>,
+    auth: UnlockedAuth,
+    Json(req): Json<GithubResealRequest>,
+) -> AppResult<Json<Value>> {
+    let owner = auth.session.identity.username.clone();
+    let admin_epoch = auth
+        .session
+        .identity
+        .grant
+        .clone()
+        .ok_or(AppError::VaultLocked)?;
+    let sid = auth.session.token_hash.clone();
+    let account_id = req.account_id.trim().to_owned();
+    if account_id.is_empty() {
+        return Err(bad("account_id is required"));
+    }
+
+    let (_, ready, reason) = unattended::check_readiness(&st).await;
+    if !ready {
+        return Err(AppError::Structured {
+            status: StatusCode::PRECONDITION_FAILED,
+            code: "UNATTENDED_NOT_READY".into(),
+            message: reason.unwrap_or_else(|| {
+                "Server unattended key_file is not configured or unreadable".into()
+            }),
+            details: json!({"unattended_ready": false}),
+        });
+    }
+
+    let mat = github::load_github_account_for_sealing(&st, &account_id).await?;
+    let owner_q = owner.clone();
+    let aid_q = account_id.clone();
+    let candidates: Vec<(String, String, String, String)> = st
+        .db
+        .with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT g.key_kind, g.key_id, p.workspace_id, \
+                        CASE WHEN g.key_kind='client' THEN coalesce(ck.name, g.key_id) \
+                             ELSE coalesce(wk.name, g.key_id) END AS key_name \
+                 FROM access_key_github_grants g \
+                 JOIN access_key_profiles p ON p.key_kind = g.key_kind AND p.key_id = g.key_id \
+                 LEFT JOIN client_keys ck ON g.key_kind = 'client' AND ck.id = g.key_id \
+                 LEFT JOIN client_access ca ON g.key_kind = 'client' AND ca.key_id = g.key_id \
+                 LEFT JOIN ws_keys wk ON g.key_kind = 'workspace' AND wk.id = g.key_id \
+                 LEFT JOIN ws_services ws ON g.key_kind = 'workspace' AND ws.ws = wk.ws AND ws.id = wk.service_id \
+                 LEFT JOIN ws_members wm ON g.key_kind = 'workspace' AND wm.ws = wk.ws AND wm.username = ?2 AND wm.disabled = 0 AND wm.role IN ('owner','admin') \
+                 WHERE g.account_id = ?1 \
+                   AND p.run_mode = 'unattended' \
+                   AND ( \
+                     (g.key_kind = 'client' AND ck.id IS NOT NULL AND ck.owner = ?2 AND ck.revoked IS NULL AND ck.expires > unixepoch() AND coalesce(ca.disabled, 0) = 0) \
+                     OR \
+                     (g.key_kind = 'workspace' AND wk.id IS NOT NULL AND wm.username IS NOT NULL AND wk.revoked IS NULL AND wk.disabled = 0 AND wk.expires > unixepoch() AND coalesce(ws.disabled, 0) = 0) \
+                   )",
+            )?;
+            let rows = stmt
+                .query_map(params![aid_q, owner_q], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+
+    let mut sealed_rows = Vec::with_capacity(candidates.len());
+    for (key_kind, key_id, workspace_id, key_name) in candidates {
+        let sealed = unattended::seal_github_grant(
+            &st,
+            &key_kind,
+            &key_id,
+            &mat.account_id,
+            &mat.aad,
+            &mat.encrypted,
+            &mat.app_fingerprint,
+            &mat.plain_json,
+        )
+        .await?;
+        sealed_rows.push((key_kind, key_id, workspace_id, key_name, sealed));
+    }
+
+    if st.vault.epoch().await.as_deref() != Some(admin_epoch.as_str()) {
+        return Err(AppError::VaultLocked);
+    }
+
+    let owner_tx = owner.clone();
+    let aid_tx = account_id.clone();
+    let summary: Vec<Value> = st
+        .db
+        .with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM identities i JOIN sessions s ON s.token_hash=i.token \
+                 JOIN users u USING(username) \
+                 WHERE i.token=? AND i.username=? AND i.grant_epoch=? \
+                 AND u.role='admin' AND u.disabled=0 AND unixepoch(s.expires_at)>unixepoch())",
+                params![sid, owner_tx, admin_epoch],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(unauthorized());
+            }
+            let mut out = Vec::new();
+            for (kind, kid, ws_id, name, sealed) in sealed_rows {
+                let updated = tx.execute(
+                    "UPDATE access_key_github_grants \
+                     SET generation=?1, epoch=?2, binding=?3, sealed=?4, updated_at=unixepoch() \
+                     WHERE key_kind=?5 AND key_id=?6 AND account_id=?7",
+                    params![
+                        sealed.generation,
+                        sealed.epoch,
+                        sealed.binding,
+                        sealed.sealed,
+                        kind,
+                        kid,
+                        aid_tx,
+                    ],
+                )?;
+                if updated == 1 {
+                    if kind == "client" {
+                        let _ = audit(&tx, &kid, &owner_tx, "key.github_reseal", None, "ok");
+                    }
+                    out.push(json!({
+                        "key_kind": kind,
+                        "key_id": kid,
+                        "workspace_id": ws_id,
+                        "name": name,
+                    }));
+                }
+            }
+            tx.commit()?;
+            Ok(out)
+        })
+        .await?;
+
+    Ok(Json(json!({
+        "ok": true,
         "account_id": account_id,
         "resealed": summary.len(),
         "keys": summary,

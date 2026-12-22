@@ -1,5 +1,11 @@
 # 变更记录
 
+## 3.3.0
+
+- 统一 GitHub 账户管理（schema v27：`github_account_meta` + `access_key_github_grants` + 自动失效触发器）：复用已绑定 `project_keys (kind='github')`（PAT / OAuth / GitHub App）与凭据库静态加密；显式区分 GitHub SSO 登录身份（`sso_links`，不保存上游 Token、不授予仓库权限）与仓库访问凭据，支持私有仓库、组织仓库及真实 GitHub API 权限验证（`GET/POST /api/v1/github/accounts`、`POST /api/v1/github/accounts/{id}/verify`、`DELETE /api/v1/github/accounts/{id}`、`POST /api/v1/access-center/github-reseal`）。
+- 新增 4 个跨客户端 GitHub 工具并统一注册到 MCP / REST / OpenAPI / OpenAI / Gemini 发现接口（权限调整即时生效，无需升级客户端）：`github_accounts_list`、`github_repos_list`、`github_repo_get`、`github_api_call`，覆盖仓库搜索、分支、提交、文件/目录读取与授权范围内 REST 写入。
+- 新增 `github.read` / `github.write` 权限与账户级授权（含可选 `repo_allowlist` 与 DELETE 护栏）；支持 `unattended` 后台独立运行（基于 `OPSLINK_UNATTENDED_KEY_FILE` 独立封存 PAT / GitHub App 私钥，退出网页、凭据库锁定与重启后仍独立运行），全链路禁止向上游或 AI 暴露凭据。
+
 ## 3.2.0
 
 - 前端信息架构与主导航全面重构：侧栏收口为「工作台 / 部署 / 工作空间 / 自动化 / 设置」五组；「Compose」合并为「项目与部署」子标签（`项目 | Compose | Git 来源 | 发布历史 | 部署凭据`，保留旧路径自动重定向）；「工作空间」取消独立全屏外壳，改为共用主侧栏与顶栏并内置顶部空间切换器（切换空间不中断活动终端会话）；彻底移除「账号与安全」中重复的授权中心标签与快速切换残留 `clients` 入口；「工作空间 → 服务与密钥」更名为「客户端密钥」。

@@ -407,7 +407,7 @@ fn take_token(payload: &mut Value) -> AppResult<Zeroizing<String>> {
 fn key_error() -> AppError {
     bad("GitHub App 私钥不可用，请检查 PEM 文件及应用 ID")
 }
-fn sign_jwt(client_id: &str, pem: &str, now: i64) -> AppResult<Zeroizing<String>> {
+pub(crate) fn sign_jwt(client_id: &str, pem: &str, now: i64) -> AppResult<Zeroizing<String>> {
     let pem = pem.trim();
     let pkcs8 = pem.starts_with("-----BEGIN PRIVATE KEY-----");
     let label = if pkcs8 {
@@ -505,7 +505,7 @@ struct Reference {
     installation: u64,
 }
 
-pub(super) async fn forget_tokens(st: &AppState, id: &str) {
+pub(crate) async fn forget_tokens(st: &AppState, id: &str) {
     if id.starts_with("app-") {
         let prefix = format!("git-installation:{id}:");
         st.github

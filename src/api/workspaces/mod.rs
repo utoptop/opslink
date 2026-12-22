@@ -20,8 +20,8 @@ mod accounts;
 mod cloud;
 pub(super) use cloud::client::{
     CloudCallPlan, CloudKeyContext, client_cloud_accounts, client_cloud_accounts_v2,
-    client_cloud_auth, execute_cloud_call_v2, load_account_for_sealing, prepare_cloud_call_v2,
-    redact_json,
+    client_cloud_auth, client_workspace_tool_scopes, execute_cloud_call_v2, load_account_for_sealing,
+    prepare_cloud_call_v2, redact_json,
 };
 pub(super) use cloud::migrate_legacy_cloudflare_keys;
 pub(crate) mod failover;
@@ -95,6 +95,8 @@ const ALL: &[&str] = &[
     "cloud.sync",
     "cloud.propose",
     "cloud.manage",
+    "github.read",
+    "github.write",
     "audit.read",
     "team.manage",
     "keys.manage",
@@ -112,6 +114,8 @@ const SAFE: &[&str] = &[
     "cloud.write",
     "cloud.sync",
     "cloud.propose",
+    "github.read",
+    "github.write",
     "plan.read",
     "plan.create",
 ];
@@ -128,6 +132,8 @@ fn permissions(c: &Connection, ws: &str, role: &str) -> AppResult<Vec<String>> {
             "cloud.manage",
             "cloud.sync",
             "cloud.propose",
+            "github.read",
+            "github.write",
             "audit.read",
             "team.manage",
             "keys.manage",
@@ -143,6 +149,7 @@ fn permissions(c: &Connection, ws: &str, role: &str) -> AppResult<Vec<String>> {
             "plan.create",
             "events.read",
             "cloud.read",
+            "github.read",
         ],
         "viewer" => &["inventory.read", "monitor.read", "events.read"],
         "auditor" => &["inventory.read", "events.read", "audit.read", "plan.read"],

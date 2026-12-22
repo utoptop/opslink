@@ -23,6 +23,8 @@ use zeroize::Zeroizing;
 
 mod github;
 pub(crate) use github::GithubState;
+pub(crate) use github::sign_jwt as github_sign_jwt;
+pub(crate) use github::forget_tokens as github_forget_tokens;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -57,13 +59,49 @@ fn status(code: u16) -> AppError {
 }
 
 fn history(c: &Connection) -> AppResult<Value> {
-    let keys = c.prepare("SELECT id,kind,label,version,updated,verified FROM project_keys ORDER BY label")?
-   .query_map([], |row|Ok(json!({"id":row.get::<_,String>(0)?,"kind":row.get::<_,String>(1)?,"label":row.get::<_,String>(2)?,"oauth":row.get::<_,String>(0)?.starts_with("oauth-"),"app":row.get::<_,String>(0)?.starts_with("app-"),"version":row.get::<_,i64>(3)?,"updated":row.get::<_,i64>(4)?,"verified":row.get::<_,Option<i64>>(5)?})))?
+    let keys = c.prepare(
+        "SELECT pk.id, pk.kind, pk.label, pk.version, pk.updated, pk.verified, \
+                COALESCE(m.github_login,''), COALESCE(m.account_type,''), \
+                COALESCE(m.scopes_json,'[]'), COALESCE(m.private_repos_access,0), \
+                COALESCE(m.orgs_json,'[]'), m.last_error, COALESCE(m.verified_at, pk.verified), \
+                (SELECT count(*) FROM access_key_github_grants g \
+                   JOIN access_key_profiles p ON p.key_kind=g.key_kind AND p.key_id=g.key_id \
+                  WHERE g.account_id=pk.id AND p.run_mode='unattended') \
+         FROM project_keys pk \
+         LEFT JOIN github_account_meta m ON m.account_id=pk.id \
+         ORDER BY pk.label",
+    )?
+   .query_map([], |row|{
+       let id: String = row.get(0)?;
+       let scopes_raw: String = row.get(8)?;
+       let orgs_raw: String = row.get(10)?;
+       Ok(json!({
+           "id": id,
+           "kind": row.get::<_,String>(1)?,
+           "label": row.get::<_,String>(2)?,
+           "oauth": id.starts_with("oauth-"),
+           "app": id.starts_with("app-"),
+           "auth_kind": if id.starts_with("app-") { "github_app" } else if id.starts_with("oauth-") { "oauth" } else { "pat" },
+           "purpose": "repo_access",
+           "version": row.get::<_,i64>(3)?,
+           "updated": row.get::<_,i64>(4)?,
+           "verified": row.get::<_,Option<i64>>(5)?,
+           "github_login": row.get::<_,String>(6)?,
+           "account_type": row.get::<_,String>(7)?,
+           "scopes": serde_json::from_str::<Value>(&scopes_raw).unwrap_or_else(|_| json!([])),
+           "private_repos_access": row.get::<_,i64>(9)? != 0,
+           "orgs": serde_json::from_str::<Value>(&orgs_raw).unwrap_or_else(|_| json!([])),
+           "last_error": row.get::<_,Option<String>>(11)?,
+           "verified_at": row.get::<_,Option<i64>>(12)?,
+           "unattended_keys_count": row.get::<_,i64>(13)?,
+       }))
+   })?
    .collect::<Result<Vec<_>,_>>()?;
+    let github_sso = crate::api::client_api::github::sso_separation_summary(c)?;
     let releases=c.prepare("SELECT id,project,repo,git_ref,revision,action,manifest,host_id,key_id,actor,created,job,status,report,service_id FROM project_releases WHERE status!='planned' ORDER BY status IN ('unknown','running') DESC, job DESC,created DESC LIMIT 100")?
    .query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"project":r.get::<_,String>(1)?,"repo":r.get::<_,String>(2)?,"git_ref":r.get::<_,String>(3)?,"revision":r.get::<_,String>(4)?,"action":r.get::<_,String>(5)?,"manifest":r.get::<_,String>(6)?,"host_id":r.get::<_,String>(7)?,"key_id":r.get::<_,Option<String>>(8)?,"actor":r.get::<_,String>(9)?,"created":r.get::<_,i64>(10)?,"job":r.get::<_,Option<i64>>(11)?,"status":r.get::<_,String>(12)?,"report":r.get::<_,String>(13)?,"service_id":r.get::<_,Option<String>>(14)?})))?
    .collect::<Result<Vec<_>,_>>()?;
-    Ok(json!({"keys":keys,"releases":releases}))
+    Ok(json!({"keys":keys,"releases":releases,"github_sso":github_sso}))
 }
 async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
     let _ = crate::api::workspaces::migrate_legacy_cloudflare_keys(
@@ -160,8 +198,13 @@ async fn save_key(
    if tx.execute("UPDATE project_keys SET label=?,ciphertext=?,version=version+1,verified=NULL,updated=unixepoch() WHERE id=? AND kind=? AND version=?",params![label,ciphertext,id,kind,version])?!=1{return Err(stale())}
   }
   audit(&tx,if create{"key.create"}else{"key.rotate"},&format!("{kind} · {id}"),&actor)?;
+  let affected = if create {
+      Vec::new()
+  } else {
+      crate::api::client_api::github::query_affected_unattended_github_keys(&tx, &id)?
+  };
   tx.commit()?;
-  Ok(Json(json!({"id":id})))
+  Ok(Json(json!({"id":id,"affected_unattended_keys":affected})))
  }).await
 }
 
@@ -289,45 +332,13 @@ async fn verify(
     auth: UnlockedAuth,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    // Explicit verification refreshes installation permissions after GitHub changes.
-    github::forget_tokens(&st, &id).await;
-    let key = credential(&st, &id, Some("github")).await?;
-    let app = id.starts_with("app-");
-    let endpoint = if app {
-        "https://api.github.com/installation/repositories?per_page=1"
-    } else {
-        "https://api.github.com/user"
-    };
-    let res = client()?
-        .get(endpoint)
-        .bearer_auth(key.token.as_str())
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|_| network())?;
-    let value = read_json(res).await?;
-    if !(if app {
-        value["repositories"].is_array()
-    } else {
-        value["id"].is_number()
-    }) {
-        return Err(bad("令牌未通过服务商验证"));
-    }
-    st.db
-        .with_conn(move |c| {
-            let tx = c.unchecked_transaction()?;
-            if tx.execute(
-                "UPDATE project_keys SET verified=unixepoch() WHERE id=? AND version=?",
-                params![id, key.version],
-            )? != 1
-            {
-                return Err(stale());
-            }
-            audit(&tx, "key.verify", &id, &auth.session.identity.username)?;
-            tx.commit()?;
-            Ok(Json(json!({"verified":true})))
-        })
-        .await
+    let res = crate::api::client_api::github::verify_account_inner(
+        &st,
+        &id,
+        &auth.session.identity.username,
+    )
+    .await?;
+    Ok(Json(res))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

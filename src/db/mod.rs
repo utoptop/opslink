@@ -52,7 +52,7 @@ impl Database {
     }
 
     fn configure_and_migrate(conn: &Connection) -> AppResult<()> {
-        Self::migrate(conn, 26)
+        Self::migrate(conn, 27)
     }
 
     fn migrate(conn: &Connection, target: i64) -> AppResult<()> {
@@ -552,6 +552,15 @@ impl Database {
                 return Err(AppError::Internal("v26 migration foreign key violation".into()));
             }
             tx.execute("INSERT INTO schema_migrations VALUES(26,?1)", [Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+        }
+        if current_version < 27 && target >= 27 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("v27.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(AppError::Internal("v27 migration foreign key violation".into()));
+            }
+            tx.execute("INSERT INTO schema_migrations VALUES(27,?1)", [Utc::now().to_rfc3339()])?;
             tx.commit()?;
         }
         Ok(())

@@ -11,6 +11,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  GitBranch,
   History,
   KeyRound,
   Lock,
@@ -71,6 +72,46 @@ type CloudGrantItem = {
   unattended_ready?: boolean;
 };
 
+type GithubGrantItem = {
+  account_id: string;
+  permission_preset: CloudPreset;
+  allow_read: boolean;
+  allow_write: boolean;
+  allow_delete: GuardrailVal;
+  repo_allowlist: string[];
+  unattended_ready?: boolean;
+};
+
+type GithubAccountItem = {
+  account_id: string;
+  id: string;
+  label: string;
+  version: number;
+  updated: number;
+  verified: number | null;
+  auth_kind: 'pat' | 'oauth' | 'github_app';
+  purpose: string;
+  github_login: string;
+  account_type: string;
+  scopes: string[];
+  private_repos_access: boolean;
+  orgs: string[];
+  installation_id: number | null;
+  repository_selection: string;
+  last_error: string | null;
+  verified_at: number | null;
+  status: 'verified' | 'unverified' | 'error';
+  unattended_keys_count: number;
+};
+
+type GithubSsoInfo = {
+  configured: boolean;
+  linked_users: { username: string; linked_at: number }[];
+  purpose: string;
+  grants_repo_access: boolean;
+  note: string;
+};
+
 type WorkspaceItem = {
   id: string;
   name: string;
@@ -117,7 +158,7 @@ type CloudAccountItem = {
 type ToolMeta = {
   name: string;
   scope: string;
-  category: 'host' | 'cloud' | 'status';
+  category: 'host' | 'cloud' | 'github' | 'status';
   uses_ssh: boolean;
   mutating: boolean;
   description: string;
@@ -165,11 +206,13 @@ type AccessKeyItem = {
   host_grants: Record<string, HostGrantState>;
   cloud_scope_mode: 'explicit' | 'inherit';
   cloud_grants: CloudGrantItem[];
+  github_grants?: GithubGrantItem[];
   guardrails: Guardrails;
   workspace_permissions: string[];
   workspace_group_ids: string[];
   authorized_host_count: number;
   authorized_cloud_count: number;
+  authorized_github_count?: number;
 };
 
 type OverviewPayload = {
@@ -185,6 +228,8 @@ type OverviewPayload = {
   workspaces: WorkspaceItem[];
   hosts: HostItem[];
   cloud_accounts: CloudAccountItem[];
+  github_accounts?: GithubAccountItem[];
+  github_sso?: GithubSsoInfo;
   tool_catalog: ToolMeta[];
   host_presets: Record<'readonly' | 'standard' | 'full', { label_zh: string; label_en: string; tools: string[] }>;
   keys: AccessKeyItem[];
@@ -207,6 +252,7 @@ type FormDraft = {
   host_preset: HostPreset;
   host_roles: Record<string, HostRoleConfig>;
   cloud_grants: Record<string, CloudGrantItem>;
+  github_grants: Record<string, GithubGrantItem>;
   guardrails: Guardrails;
   workspace_permissions: string[];
   workspace_group_ids: string[];
@@ -270,6 +316,7 @@ function makeEmptyDraft(workspaceId: string, unattendedReady: boolean): FormDraf
     host_preset: 'standard',
     host_roles: {},
     cloud_grants: {},
+    github_grants: {},
     guardrails: { ...DEFAULT_GUARDRAILS },
     workspace_permissions: [],
     workspace_group_ids: [],
@@ -297,6 +344,13 @@ function keyToDraft(item: AccessKeyItem, allClouds: CloudAccountItem[]): FormDra
         allow_delete: effWrite ? 'approval' : 'deny',
       };
     }
+  }
+  const githubMap: Record<string, GithubGrantItem> = {};
+  for (const g of item.github_grants || []) {
+    githubMap[g.account_id] = {
+      ...g,
+      repo_allowlist: [...(g.repo_allowlist || [])],
+    };
   }
   const hostRoles: Record<string, HostRoleConfig> = {};
   for (const hid of item.host_ids) {
@@ -335,6 +389,7 @@ function keyToDraft(item: AccessKeyItem, allClouds: CloudAccountItem[]): FormDra
     host_preset: item.host_preset || 'custom',
     host_roles: hostRoles,
     cloud_grants: cloudMap,
+    github_grants: githubMap,
     guardrails: {
       delete_cloud: item.guardrails?.delete_cloud || 'approval',
       force_container: item.guardrails?.force_container || 'approval',
@@ -356,6 +411,11 @@ function serializeDraft(d: FormDraft): string {
     ),
     cloud_grants: Object.fromEntries(
       Object.entries(d.cloud_grants).sort(([a], [b]) => a.localeCompare(b)),
+    ),
+    github_grants: Object.fromEntries(
+      Object.entries(d.github_grants)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => [k, { ...v, repo_allowlist: [...(v.repo_allowlist || [])].sort() }]),
     ),
   });
 }
@@ -401,7 +461,8 @@ export default function AccessCenter({
   const [selectedRef, setSelectedRef] = useState<{ kind: 'client' | 'workspace'; id: string } | 'new' | null>(null);
   const [draft, setDraft] = useState<FormDraft>(() => makeEmptyDraft(initialWorkspaceId || 'personal', false));
   const [baseline, setBaseline] = useState<string>(() => serializeDraft(makeEmptyDraft(initialWorkspaceId || 'personal', false)));
-  const [resourceTab, setResourceTab] = useState<'hosts' | 'clouds'>('hosts');
+  const [resourceTab, setResourceTab] = useState<'hosts' | 'clouds' | 'github'>('hosts');
+  const [verifyingGhId, setVerifyingGhId] = useState<string | null>(null);
   const [expandedHost, setExpandedHost] = useState<string | null>(null);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
 
@@ -446,6 +507,9 @@ export default function AccessCenter({
   const [dryContainerAction, setDryContainerAction] = useState('stop');
   const [dryCloudMethod, setDryCloudMethod] = useState('DELETE');
   const [dryCloudPath, setDryCloudPath] = useState('/zones/z1/dns_records/r1');
+  const [dryGithubAccountId, setDryGithubAccountId] = useState('');
+  const [dryGithubMethod, setDryGithubMethod] = useState('GET');
+  const [dryGithubPath, setDryGithubPath] = useState('/user/repos');
   const [dryBusy, setDryBusy] = useState(false);
   const [dryResult, setDryResult] = useState<DryRunResult | null>(null);
   const [dryError, setDryError] = useState('');
@@ -641,6 +705,14 @@ export default function AccessCenter({
       toolsSet.add('cloud_accounts_list');
       toolsSet.add('cloud_api_call');
     }
+    const githubList = Object.values(draft.github_grants);
+    const hasGithub = githubList.some((g) => g.allow_read || g.allow_write);
+    if (hasGithub) {
+      toolsSet.add('github_accounts_list');
+      toolsSet.add('github_repos_list');
+      toolsSet.add('github_repo_get');
+      toolsSet.add('github_api_call');
+    }
     const mutatingNames = new Set([
       'terminal_send',
       'server_exec',
@@ -660,10 +732,12 @@ export default function AccessCenter({
     const effectiveTools = Array.from(toolsSet).sort();
     const checkedHostItems = workspaceHosts.filter((h) => draft.host_ids.includes(h.id));
     const checkedCloudItems = workspaceClouds.filter((c) => Boolean(draft.cloud_grants[c.account_id]));
+    const checkedGithubItems = (data?.github_accounts || []).filter((g) => Boolean(draft.github_grants[g.account_id]));
     return {
       effectiveTools,
       checkedHostItems,
       checkedCloudItems,
+      checkedGithubItems,
     };
   }, [data, draft, workspaceHosts, workspaceClouds]);
 
@@ -672,7 +746,10 @@ export default function AccessCenter({
     if (!data) return;
     if (!dryHostId && data.hosts[0]) setDryHostId(data.hosts[0].id);
     if (!dryAccountId && data.cloud_accounts[0]) setDryAccountId(data.cloud_accounts[0].account_id);
-  }, [data, dryHostId, dryAccountId]);
+    if (!dryGithubAccountId && data.github_accounts?.[0]) {
+      setDryGithubAccountId(data.github_accounts[0].account_id);
+    }
+  }, [data, dryHostId, dryAccountId, dryGithubAccountId]);
 
   const toggleHost = (hostId: string) => {
     setDraft((prev) => {
@@ -783,6 +860,69 @@ export default function AccessCenter({
     });
   };
 
+  const toggleGithub = (acct: GithubAccountItem) => {
+    setDraft((prev) => {
+      const next = { ...prev.github_grants };
+      if (next[acct.account_id]) {
+        delete next[acct.account_id];
+      } else {
+        next[acct.account_id] = {
+          account_id: acct.account_id,
+          permission_preset: 'read',
+          allow_read: true,
+          allow_write: false,
+          allow_delete: 'deny',
+          repo_allowlist: [],
+        };
+      }
+      return { ...prev, github_grants: next };
+    });
+  };
+
+  const setGithubPreset = (acct: GithubAccountItem, preset: CloudPreset) => {
+    setDraft((prev) => {
+      const cur = prev.github_grants[acct.account_id];
+      const base = cloudPresetToFlags(preset, true);
+      return {
+        ...prev,
+        github_grants: {
+          ...prev.github_grants,
+          [acct.account_id]: {
+            account_id: acct.account_id,
+            permission_preset: base.permission_preset,
+            allow_read: base.allow_read,
+            allow_write: base.allow_write,
+            allow_delete: base.allow_delete,
+            repo_allowlist: cur?.repo_allowlist || [],
+          },
+        },
+      };
+    });
+  };
+
+  const verifyGithubAccount = async (accountId: string) => {
+    if (verifyingGhId) return;
+    setVerifyingGhId(accountId);
+    try {
+      const res = await request<{ github_login?: string; private_repos_access?: boolean }>(
+        `/github/accounts/${encodeURIComponent(accountId)}/verify`,
+        { method: 'POST' },
+      );
+      toast.push(
+        t(
+          `GitHub 验证通过：${res.github_login || accountId}${res.private_repos_access ? '（支持私有仓库）' : ''}`,
+          `GitHub verified: ${res.github_login || accountId}${res.private_repos_access ? ' (private repos enabled)' : ''}`,
+        ),
+        'success',
+      );
+      await fetchOverview(true);
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setVerifyingGhId(null);
+    }
+  };
+
   const hostFingerprintStatus = (h: HostItem): 'verified' | 'unverified' | 'changed' => {
     const grantState = selectedKey?.host_grants?.[h.id];
     if (grantState?.fingerprint_status === 'changed') return 'changed';
@@ -815,6 +955,14 @@ export default function AccessCenter({
         allow_read: g.allow_read,
         allow_write: g.allow_write,
         allow_delete: g.allow_delete,
+      })),
+      github_grants: Object.values(draft.github_grants).map((g) => ({
+        account_id: g.account_id,
+        permission_preset: g.permission_preset,
+        allow_read: g.allow_read,
+        allow_write: g.allow_write,
+        allow_delete: g.allow_delete,
+        repo_allowlist: (g.repo_allowlist || []).filter(Boolean),
       })),
       guardrails: draft.guardrails,
       workspace_permissions: draft.workspace_permissions,
@@ -909,6 +1057,7 @@ export default function AccessCenter({
         version: number;
         ssh_grants_count: number;
         cloud_grants_count: number;
+        github_grants_count?: number;
       }>(endpoint, {
         method: isCreate ? 'POST' : 'PUT',
         body: JSON.stringify(buildSavePayload(confirmFingerprints)),
@@ -917,15 +1066,18 @@ export default function AccessCenter({
       if (res.token) {
         setIssuedToken({ token: res.token, name: draft.name.trim() });
       }
+      const ghCount = res.github_grants_count ?? 0;
+      const ghSuffixZh = ghCount > 0 ? ` / ${ghCount} GitHub` : '';
+      const ghSuffixEn = ghCount > 0 ? ` / ${ghCount} GitHub` : '';
       toast.push(
         isCreate
           ? t(
-              `已签发「${draft.name.trim()}」并完成原子托付（${res.ssh_grants_count} 主机 / ${res.cloud_grants_count} 云账户）`,
-              `Issued "${draft.name.trim()}" (${res.ssh_grants_count} host / ${res.cloud_grants_count} cloud grants)`,
+              `已签发「${draft.name.trim()}」并完成原子托付（${res.ssh_grants_count} 主机 / ${res.cloud_grants_count} 云账户${ghSuffixZh}）`,
+              `Issued "${draft.name.trim()}" (${res.ssh_grants_count} host / ${res.cloud_grants_count} cloud${ghSuffixEn} grants)`,
             )
           : t(
-              `授权配置已原子保存并立即生效（${res.ssh_grants_count} 主机 / ${res.cloud_grants_count} 云账户）`,
-              `Saved & applied atomically (${res.ssh_grants_count} host / ${res.cloud_grants_count} cloud grants)`,
+              `授权配置已原子保存并立即生效（${res.ssh_grants_count} 主机 / ${res.cloud_grants_count} 云账户${ghSuffixZh}）`,
+              `Saved & applied atomically (${res.ssh_grants_count} host / ${res.cloud_grants_count} cloud${ghSuffixEn} grants)`,
             ),
         'success',
       );
@@ -994,6 +1146,7 @@ export default function AccessCenter({
     setDryError('');
     try {
       const isCloudTool = dryTool === 'cloud_api_call' || dryTool === 'cloud_accounts_list';
+      const isGithubTool = dryTool.startsWith('github_');
       const args: Record<string, unknown> = {};
       if (dryTool === 'server_exec' || dryTool === 'terminal_send') {
         args.command = dryCommand;
@@ -1005,6 +1158,12 @@ export default function AccessCenter({
         args.method = dryCloudMethod;
         args.path = dryCloudPath;
         args.account_id = dryAccountId;
+      } else if (dryTool === 'github_api_call') {
+        args.method = dryGithubMethod;
+        args.path = dryGithubPath;
+        if (dryGithubAccountId) args.account_id = dryGithubAccountId;
+      } else if (dryTool === 'github_repos_list' || dryTool === 'github_repo_get') {
+        if (dryGithubAccountId) args.account_id = dryGithubAccountId;
       }
       const payload = {
         key_kind: draft.kind,
@@ -1012,8 +1171,12 @@ export default function AccessCenter({
         draft: buildSavePayload(),
         simulate_vault_locked: dryLocked,
         tool: dryTool,
-        host_id: !isCloudTool ? dryHostId || undefined : undefined,
-        account_id: isCloudTool ? dryAccountId || undefined : undefined,
+        host_id: !isCloudTool && !isGithubTool ? dryHostId || undefined : undefined,
+        account_id: isCloudTool
+          ? dryAccountId || undefined
+          : isGithubTool
+            ? dryGithubAccountId || undefined
+            : undefined,
         arguments: args,
       };
       const res = await request<DryRunResult>('/access-center/dry-run', {
@@ -1113,6 +1276,21 @@ export default function AccessCenter({
                     const g = draft.cloud_grants[c.account_id];
                     const lvl = g?.allow_write ? t('读写', 'R/W') : t('只读', 'RO');
                     return `${c.name}(${lvl})`;
+                  })
+                  .join('、')}
+              </span>
+            </div>
+          )}
+          {effectivePreview.checkedGithubItems.length > 0 && (
+            <div>
+              <strong>{t('可访问 GitHub 账户：', 'GitHub accounts: ')}</strong>
+              <span>
+                {effectivePreview.checkedGithubItems
+                  .map((gh) => {
+                    const g = draft.github_grants[gh.account_id];
+                    const lvl = g?.allow_write ? t('读写', 'R/W') : t('只读', 'RO');
+                    const name = gh.github_login ? `${gh.label}(@${gh.github_login})` : gh.label;
+                    return `${name}[${lvl}]`;
                   })
                   .join('、')}
               </span>
@@ -1257,7 +1435,47 @@ export default function AccessCenter({
               </FormField>
             </div>
           </>
-        ) : dryTool !== 'cloud_accounts_list' && dryTool !== 'hosts_list' && dryTool !== 'fleet_status' ? (
+        ) : dryTool === 'github_api_call' || dryTool === 'github_repos_list' || dryTool === 'github_repo_get' ? (
+          <>
+            <FormField label={t('目标 GitHub 账户', 'Target GitHub account')}>
+              <Select
+                selectSize="sm"
+                value={dryGithubAccountId}
+                onChange={(e) => setDryGithubAccountId(e.target.value)}
+              >
+                {(data?.github_accounts || []).map((g) => (
+                  <option key={g.account_id} value={g.account_id}>
+                    {g.label} {g.github_login ? `(@${g.github_login})` : ''}
+                  </option>
+                ))}
+              </Select>
+            </FormField>
+            {dryTool === 'github_api_call' && (
+              <div className="ac-list-filters">
+                <FormField label="Method">
+                  <Select selectSize="sm" value={dryGithubMethod} onChange={(e) => setDryGithubMethod(e.target.value)}>
+                    {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </Select>
+                </FormField>
+                <FormField label="Path">
+                  <Input
+                    inputSize="sm"
+                    value={dryGithubPath}
+                    onChange={(e) => setDryGithubPath(e.target.value)}
+                    placeholder="/repos/owner/repo"
+                  />
+                </FormField>
+              </div>
+            )}
+          </>
+        ) : dryTool !== 'cloud_accounts_list' &&
+          dryTool !== 'github_accounts_list' &&
+          dryTool !== 'hosts_list' &&
+          dryTool !== 'fleet_status' ? (
           <FormField label={t('目标主机', 'Target host')}>
             <Select selectSize="sm" value={dryHostId} onChange={(e) => setDryHostId(e.target.value)}>
               {(data?.hosts || []).map((h) => (
@@ -1633,8 +1851,8 @@ export default function AccessCenter({
                       <div className="ac-key-meta">
                         <span>
                           {t(
-                            `${k.authorized_host_count} 主机 · ${k.authorized_cloud_count} 云账户`,
-                            `${k.authorized_host_count} hosts · ${k.authorized_cloud_count} clouds`,
+                            `${k.authorized_host_count} 主机 · ${k.authorized_cloud_count} 云账户${(k.authorized_github_count || 0) > 0 ? ` · ${k.authorized_github_count} GitHub` : ''}`,
+                            `${k.authorized_host_count} hosts · ${k.authorized_cloud_count} clouds${(k.authorized_github_count || 0) > 0 ? ` · ${k.authorized_github_count} GitHub` : ''}`,
                           )}
                         </span>
                         <span>{k.last_used ? fmtDate(k.last_used) : t('尚未调用', 'Never used')}</span>
@@ -2036,6 +2254,16 @@ key_file = "/etc/opslink/unattended.key"`}
                     <Cloud size={14} />
                     {t('云账户授权', 'Cloud Accounts')} ({Object.keys(draft.cloud_grants).length}/{workspaceClouds.length})
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    className="ac-tab"
+                    aria-selected={resourceTab === 'github'}
+                    onClick={() => setResourceTab('github')}
+                  >
+                    <GitBranch size={14} />
+                    {t('GitHub 账户', 'GitHub Accounts')} ({Object.keys(draft.github_grants).length}/{(data?.github_accounts || []).length})
+                  </button>
                 </div>
 
                 {resourceTab === 'hosts' ? (
@@ -2220,7 +2448,7 @@ key_file = "/etc/opslink/unattended.key"`}
                       </details>
                     </>
                   )
-                ) : (
+                ) : resourceTab === 'clouds' ? (
                   /* CLOUD ACCOUNTS TAB */
                   <>
                     {!workspaceClouds.length ? (
@@ -2381,6 +2609,257 @@ key_file = "/etc/opslink/unattended.key"`}
                                       <option value="allow">{t('直接放行', 'Allow')}</option>
                                     </Select>
                                   </label>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  /* GITHUB ACCOUNTS TAB */
+                  <>
+                    {data?.github_sso && (
+                      <ErrorBanner
+                        tone="info"
+                        title={t('SSO 登录授权与仓库访问授权严格隔离', 'SSO sign-in vs Repository Access separation')}
+                        message={t(
+                          `${data.github_sso.note}${data.github_sso.linked_users.length ? `（已绑定 SSO 登录账号：${data.github_sso.linked_users.map((u) => u.username).join('、')}，仅用于登录验证）` : ''}`,
+                          `GitHub SSO is for sign-in identity only and never stores tokens or grants repository access. Authorize bound PAT / GitHub App accounts below.`,
+                        )}
+                      />
+                    )}
+                    {!(data?.github_accounts || []).length ? (
+                      <EmptyState
+                        icon={<GitBranch size={18} />}
+                        title={t('暂无已绑定的 GitHub 仓库账户', 'No bound GitHub repository accounts')}
+                        description={t(
+                          '请前往「项目与部署 → Git 来源 / 部署凭据」绑定 GitHub App 或个人访问令牌（PAT），此处将自动复用其加密凭据。',
+                          'Connect a GitHub App or PAT under Projects → Git Sources / Deploy Credentials; bound accounts appear here automatically.',
+                        )}
+                      />
+                    ) : (
+                      <div className="ac-resource-list">
+                        {(data?.github_accounts || []).map((gh) => {
+                          const grant = draft.github_grants[gh.account_id];
+                          const checked = Boolean(grant);
+                          const authLabel =
+                            gh.auth_kind === 'github_app'
+                              ? 'GitHub App'
+                              : gh.auth_kind === 'oauth'
+                                ? 'OAuth'
+                                : 'PAT';
+                          return (
+                            <div className="ac-resource-row" key={gh.account_id} data-checked={checked}>
+                              <div className="ac-resource-main">
+                                <label className="ac-resource-check">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleGithub(gh)}
+                                  />
+                                  <div className="ac-resource-info">
+                                    <div className="ac-resource-name">
+                                      <span>{gh.label}</span>
+                                      <span className="ac-mono-chip">{authLabel}</span>
+                                      {gh.github_login && (
+                                        <span className="ac-mono-chip">@{gh.github_login}</span>
+                                      )}
+                                      <StatusBadge
+                                        tone={
+                                          gh.status === 'verified'
+                                            ? 'success'
+                                            : gh.status === 'error'
+                                              ? 'danger'
+                                              : 'warning'
+                                        }
+                                        dot={false}
+                                        label={
+                                          gh.status === 'verified'
+                                            ? t('已验证', 'Verified')
+                                            : gh.status === 'error'
+                                              ? t('验证异常', 'Error')
+                                              : t('未验证', 'Unverified')
+                                        }
+                                      />
+                                      {gh.private_repos_access && (
+                                        <StatusBadge
+                                          tone="info"
+                                          dot={false}
+                                          label={t('支持私有库', 'Private repos')}
+                                        />
+                                      )}
+                                      {grant?.unattended_ready && (
+                                        <StatusBadge
+                                          tone="success"
+                                          dot={false}
+                                          label={t('后台独立就绪', 'Unattended ready')}
+                                        />
+                                      )}
+                                    </div>
+                                    <div className="ac-resource-sub">
+                                      <span>{t('仓库访问凭据', 'Repo access')}</span>
+                                      {gh.orgs.length > 0 && (
+                                        <>
+                                          <span>·</span>
+                                          <span>
+                                            {t('组织：', 'Orgs: ')}
+                                            {gh.orgs.slice(0, 4).join(', ')}
+                                            {gh.orgs.length > 4 ? ` +${gh.orgs.length - 4}` : ''}
+                                          </span>
+                                        </>
+                                      )}
+                                      {gh.scopes.length > 0 && (
+                                        <>
+                                          <span>·</span>
+                                          <span>{gh.scopes.slice(0, 4).join(', ')}</span>
+                                        </>
+                                      )}
+                                      <span>·</span>
+                                      <span>
+                                        {t('验证：', 'Verified: ')}
+                                        {fmtDate(gh.verified_at)}
+                                      </span>
+                                    </div>
+                                    {gh.last_error && (
+                                      <div className="ac-resource-sub" style={{ color: 'var(--danger)' }}>
+                                        {gh.last_error}
+                                      </div>
+                                    )}
+                                  </div>
+                                </label>
+
+                                <div className="ac-resource-controls">
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    loading={verifyingGhId === gh.account_id}
+                                    icon={<ShieldCheck size={13} />}
+                                    onClick={() => void verifyGithubAccount(gh.account_id)}
+                                  >
+                                    {t('验证权限', 'Verify')}
+                                  </Button>
+                                  {checked && grant && (
+                                    <Select
+                                      selectSize="sm"
+                                      aria-label={t(`GitHub 账户 ${gh.label} 权限预设`, `Permission preset for ${gh.label}`)}
+                                      value={grant.permission_preset}
+                                      onChange={(e) => setGithubPreset(gh, e.target.value as CloudPreset)}
+                                      className="ui-w-auto"
+                                    >
+                                      <option value="read">{t('只读 (github.read)', 'Read-only (github.read)')}</option>
+                                      <option value="delete_approval">{t('读写·删需显式放行', 'R/W · delete protected')}</option>
+                                      <option value="read_write">{t('完整读写 (github.write)', 'Full Read/Write')}</option>
+                                      <option value="custom">{t('自定义', 'Custom')}</option>
+                                    </Select>
+                                  )}
+                                </div>
+                              </div>
+
+                              {checked && grant && (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    alignItems: 'center',
+                                    gap: 10,
+                                    paddingTop: 8,
+                                    borderTop: '1px dashed var(--border-subtle)',
+                                    fontSize: 'var(--font-xs)',
+                                  }}
+                                >
+                                  {grant.permission_preset === 'custom' && (
+                                    <>
+                                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                        <input
+                                          type="checkbox"
+                                          checked={grant.allow_read}
+                                          onChange={(e) =>
+                                            setDraft((p) => ({
+                                              ...p,
+                                              github_grants: {
+                                                ...p.github_grants,
+                                                [gh.account_id]: { ...grant, allow_read: e.target.checked },
+                                              },
+                                            }))
+                                          }
+                                        />
+                                        {t('允许读取 (github.read)', 'Allow read')}
+                                      </label>
+                                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                        <input
+                                          type="checkbox"
+                                          checked={grant.allow_write}
+                                          onChange={(e) =>
+                                            setDraft((p) => ({
+                                              ...p,
+                                              github_grants: {
+                                                ...p.github_grants,
+                                                [gh.account_id]: {
+                                                  ...grant,
+                                                  allow_write: e.target.checked,
+                                                  allow_delete: e.target.checked ? grant.allow_delete : 'deny',
+                                                },
+                                              },
+                                            }))
+                                          }
+                                        />
+                                        {t('允许写入 (github.write)', 'Allow write')}
+                                      </label>
+                                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                        {t('DELETE 策略：', 'DELETE: ')}
+                                        <Select
+                                          selectSize="sm"
+                                          disabled={!grant.allow_write}
+                                          value={grant.allow_delete}
+                                          onChange={(e) =>
+                                            setDraft((p) => ({
+                                              ...p,
+                                              github_grants: {
+                                                ...p.github_grants,
+                                                [gh.account_id]: {
+                                                  ...grant,
+                                                  allow_delete: e.target.value as GuardrailVal,
+                                                },
+                                              },
+                                            }))
+                                          }
+                                          className="ui-w-auto"
+                                        >
+                                          <option value="deny">{t('禁止', 'Deny')}</option>
+                                          <option value="approval">{t('高危拦截', 'Protect high-risk')}</option>
+                                          <option value="allow">{t('放行', 'Allow')}</option>
+                                        </Select>
+                                      </label>
+                                    </>
+                                  )}
+                                  <div style={{ flex: '1 1 220px', minWidth: 200 }}>
+                                    <Input
+                                      inputSize="sm"
+                                      value={(grant.repo_allowlist || []).join(', ')}
+                                      placeholder={t(
+                                        '可选仓库白名单（留空不限，如 owner/ix-web, org/*）',
+                                        'Optional repo allowlist (blank = all, e.g. owner/ix-web, org/*)',
+                                      )}
+                                      onChange={(e) => {
+                                        const list = e.target.value
+                                          .split(/[,，]/)
+                                          .map((s) => s.trim())
+                                          .filter(Boolean);
+                                        setDraft((p) => ({
+                                          ...p,
+                                          github_grants: {
+                                            ...p.github_grants,
+                                            [gh.account_id]: {
+                                              ...grant,
+                                              repo_allowlist: list,
+                                            },
+                                          },
+                                        }));
+                                      }}
+                                    />
+                                  </div>
                                 </div>
                               )}
                             </div>

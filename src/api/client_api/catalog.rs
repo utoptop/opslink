@@ -33,6 +33,34 @@ const ALL: &[Tool] = &[
         false,
     ),
     Tool(
+        "github_accounts_list",
+        "github.read",
+        "List authorized GitHub repository accounts (login, auth_kind, private_repos_access, orgs, scopes, allowed_levels). Excludes SSO sign-in links and never exposes credentials.",
+        &[],
+        false,
+    ),
+    Tool(
+        "github_repos_list",
+        "github.read",
+        "List or search repositories accessible through an authorized GitHub account, including private and organization repositories.",
+        &[],
+        false,
+    ),
+    Tool(
+        "github_repo_get",
+        "github.read",
+        "Read GitHub repository metadata, branches, recent commits, and file or directory contents.",
+        &["repo"],
+        false,
+    ),
+    Tool(
+        "github_api_call",
+        "github",
+        "Call an allowlisted GitHub REST API endpoint using an authorized bound account. GET/HEAD require github.read; POST/PUT/PATCH/DELETE require github.write. Upstream credentials are never exposed.",
+        &["path"],
+        false,
+    ),
+    Tool(
         "hosts_list",
         "",
         "List permitted host IDs and names. Start here.",
@@ -240,6 +268,7 @@ pub(super) fn required_scope_for_tool(name: &str) -> &'static str {
     };
     match permission(t) {
         "cloud" => "cloud.read",
+        "github" => "github.read",
         "status" => "",
         s => s,
     }
@@ -305,6 +334,7 @@ fn is_mutating_tool(k: &Key, t: &Tool) -> bool {
         | "postgres_action"
         | "service_deploy" => true,
         "cloud_api_call" => k.allows("cloud.write"),
+        "github_api_call" => k.allows("github.write"),
         _ => false,
     }
 }
@@ -350,8 +380,12 @@ fn visible(k: &Key, t: &Tool) -> bool {
         return false;
     }
     match permission(t) {
-        "" => k.workspace_proof.is_none() && k.scopes.iter().any(|s| !is_cloud_scope(s)),
+        "" => k.workspace_proof.is_none()
+            && k.scopes
+                .iter()
+                .any(|s| !is_cloud_scope(s) && !is_github_scope(s)),
         "cloud" => k.allows("cloud.read") || k.allows("cloud.write"),
+        "github" => k.allows("github.read") || k.allows("github.write"),
         "database" | "deploy" => {
             k.allows(permission(t)) || (k.allows("operate") && k.allows("projects"))
         }
@@ -373,6 +407,28 @@ fn optional(name: &str) -> &'static [&'static str] {
             "body",
             "request_id",
         ],
+        "github_repos_list" => &[
+            "account_id",
+            "query",
+            "owner",
+            "org",
+            "visibility",
+            "affiliation",
+            "sort",
+            "per_page",
+            "page",
+        ],
+        "github_repo_get" => &[
+            "account_id",
+            "owner",
+            "ref",
+            "branch",
+            "path",
+            "include",
+            "branches_limit",
+            "commits_limit",
+        ],
+        "github_api_call" => &["account_id", "method", "query", "body"],
         "file_read" => &["offset", "limit"],
         "container_logs" => &["tail", "lines", "since", "filter", "offset", "limit"],
         "service_logs" => &["lines", "tail", "since", "filter", "offset", "limit"],
@@ -394,6 +450,28 @@ fn option_spec(name: &str, field: &str) -> Value {
         ("cloud_api_call", "query") => json!({"type":"object","description":"Optional query or RPC parameters JSON object"}),
         ("cloud_api_call", "body") => json!({"type":"object","description":"Optional JSON request body object"}),
         ("cloud_api_call", "request_id") => prop("request_id"),
+        ("github_repos_list", "account_id") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Optional bound GitHub account ID or label (omit if only one account is authorized)"}),
+        ("github_repos_list", "query") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Keyword or owner/repo filter applied across accessible repositories"}),
+        ("github_repos_list", "owner") => json!({"type":"string","minLength":1,"maxLength":100,"description":"Filter by repository owner login (user or organization)"}),
+        ("github_repos_list", "org") => json!({"type":"string","minLength":1,"maxLength":100,"description":"List repositories inside a specific GitHub organization"}),
+        ("github_repos_list", "visibility") => json!({"type":"string","enum":["all","public","private"],"default":"all","description":"Filter by repository visibility (default: all)"}),
+        ("github_repos_list", "affiliation") => json!({"type":"string","minLength":1,"maxLength":128,"default":"owner,collaborator,organization_member","description":"Comma-separated GitHub affiliation list for /user/repos"}),
+        ("github_repos_list", "sort") => json!({"type":"string","enum":["updated","pushed","created","full_name"],"default":"updated","description":"Sort order"}),
+        ("github_repos_list", "per_page") => json!({"type":"integer","minimum":1,"maximum":100,"default":30,"description":"Results per page (1-100)"}),
+        ("github_repos_list", "page") => json!({"type":"integer","minimum":1,"maximum":100,"default":1,"description":"Page number (1-100)"}),
+        ("github_repo_get", "account_id") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Optional bound GitHub account ID or label"}),
+        ("github_repo_get", "owner") => json!({"type":"string","minLength":1,"maxLength":100,"description":"Repository owner login (may be omitted if repo is 'owner/name')"}),
+        ("github_repo_get", "repo") => json!({"type":"string","minLength":1,"maxLength":200,"description":"Repository name or 'owner/repo'"}),
+        ("github_repo_get", "ref" | "branch") => json!({"type":"string","minLength":1,"maxLength":200,"description":"Optional branch name, tag, or commit SHA"}),
+        ("github_repo_get", "path") => json!({"type":"string","minLength":1,"maxLength":512,"description":"Optional file or directory path within the repository (automatically includes contents)"}),
+        ("github_repo_get", "include") => json!({"type":"array","minItems":1,"maxItems":4,"items":{"type":"string","enum":["metadata","branches","commits","contents"]},"description":"Sections to fetch: metadata, branches, commits, contents (default: metadata)"}),
+        ("github_repo_get", "branches_limit") => json!({"type":"integer","minimum":1,"maximum":50,"default":20,"description":"Max branches to return (1-50)"}),
+        ("github_repo_get", "commits_limit") => json!({"type":"integer","minimum":1,"maximum":30,"default":10,"description":"Max commits to return (1-30)"}),
+        ("github_api_call", "account_id") => json!({"type":"string","minLength":1,"maxLength":128,"description":"Optional bound GitHub account ID or label"}),
+        ("github_api_call", "method") => json!({"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"],"default":"GET","description":"HTTP method (GET/HEAD require github.read; writes require github.write)"}),
+        ("github_api_call", "path") => json!({"type":"string","minLength":1,"maxLength":512,"description":"Relative GitHub REST API path starting with /, e.g. /repos/{owner}/{repo} or /repos/{owner}/{repo}/issues"}),
+        ("github_api_call", "query") => json!({"type":"object","description":"Optional query parameters JSON object"}),
+        ("github_api_call", "body") => json!({"type":"object","description":"Optional JSON request body object for write operations"}),
         ("file_read", "limit") => json!({"type":"integer","minimum":4,"maximum":32768,"default":32768}),
         ("file_read", "offset") => json!({"type":"integer","minimum":0,"maximum":9007199254740991_i64,"default":0}),
         ("container_logs", "tail" | "lines") => json!({"type":"integer","minimum":1,"maximum":500,"default":100,"description":"Trailing line count fetched before pagination (default 100, max 500)"}),
@@ -468,10 +546,18 @@ pub(super) fn tools(k: &Key) -> Vec<Value> {
          (false, true) => "cloud.write",
          _ => "cloud.read",
      }
+ } else if t.0 == "github_api_call" {
+     match (k.allows("github.read"), k.allows("github.write")) {
+         (true, true) => "github.read|github.write",
+         (false, true) => "github.write",
+         _ => "github.read",
+     }
  } else {
      permission(t)
  };
- let approval = if t.0 == "cloud_api_call" && k.allows("cloud.write") {
+ let approval = if (t.0 == "cloud_api_call" && k.allows("cloud.write"))
+     || (t.0 == "github_api_call" && k.allows("github.write"))
+ {
      "high_risk_or_policy"
  } else if t.4 {
      "unless_direct_or_turbo"
@@ -518,7 +604,7 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
             continue;
         }
         let s = arg(args, field);
-        if s.trim().is_empty() || s.chars().any(|ch|ch.is_control()||matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')) || s.len()>match field{"command"=>2048,"path"=>512,"request_id"=>80,_=>128}{
+        if s.trim().is_empty() || s.chars().any(|ch|ch.is_control()||matches!(ch,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')) || s.len()>match field{"command"=>2048,"path"=>512,"repo"=>200,"request_id"=>80,_=>128}{
  return Err(bad(&format!("Missing or invalid field: {field}")));
  }
         match field {
@@ -563,27 +649,28 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
                 docker::validate_container_id(s).map_err(|_| bad("Invalid container_id"))?;
             }
             "path"
-                if s.trim() != s
-                    || !s.starts_with('/')
-                    || (s != "/"
-                        && s.trim_end_matches('/')
-                            .split('/')
-                            .skip(1)
-                            .any(|v| matches!(v, "" | "." | "..")))
-                    || [
-                        "/proc",
-                        "/sys",
-                        "/dev",
-                        "/run",
-                        "/var/run",
-                        "/etc/opslink",
-                        "/var/lib/opslink-monitor",
-                    ]
-                    .iter()
-                    .any(|x| s == *x || s.starts_with(&format!("{x}/")))
-                    || s.trim_end_matches('/').ends_with("/opslink.toml")
-                    || s.contains("/.ssh/")
-                    || crate::ai::tools::is_sensitive_path(s) =>
+                if !name.starts_with("github_")
+                    && (s.trim() != s
+                        || !s.starts_with('/')
+                        || (s != "/"
+                            && s.trim_end_matches('/')
+                                .split('/')
+                                .skip(1)
+                                .any(|v| matches!(v, "" | "." | "..")))
+                        || [
+                            "/proc",
+                            "/sys",
+                            "/dev",
+                            "/run",
+                            "/var/run",
+                            "/etc/opslink",
+                            "/var/lib/opslink-monitor",
+                        ]
+                        .iter()
+                        .any(|x| s == *x || s.starts_with(&format!("{x}/")))
+                        || s.trim_end_matches('/').ends_with("/opslink.toml")
+                        || s.contains("/.ssh/")
+                        || crate::ai::tools::is_sensitive_path(s)) =>
             {
                 return Err(bad("Use an absolute, non-sensitive path"));
             }
@@ -620,17 +707,36 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
                         "Field {field} must contain between {min_items} and {max_items} items"
                     )));
                 }
-                for item in arr {
-                    let valid = item
-                        .as_i64()
-                        .or_else(|| item.as_str().and_then(|s| s.parse().ok()))
-                        .is_some_and(|n| n >= 1);
-                    if !valid {
-                        return Err(bad(&format!("Invalid item in {field}")));
+                if spec["items"]["type"] == "string" {
+                    let allowed_enum = spec["items"]["enum"].as_array();
+                    for item in arr {
+                        let Some(s) = item.as_str().filter(|s| {
+                            !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+                        }) else {
+                            return Err(bad(&format!("Invalid item in {field}")));
+                        };
+                        if let Some(en) = allowed_enum
+                            && !en.iter().any(|e| e.as_str() == Some(s))
+                        {
+                            return Err(bad(&format!("Invalid item in {field}")));
+                        }
+                    }
+                } else {
+                    for item in arr {
+                        let valid = item
+                            .as_i64()
+                            .or_else(|| item.as_str().and_then(|s| s.parse().ok()))
+                            .is_some_and(|n| n >= 1);
+                        if !valid {
+                            return Err(bad(&format!("Invalid item in {field}")));
+                        }
                     }
                 }
             } else if spec["type"] == "object" {
-                if !v.is_null() && (!v.is_object() || v.to_string().len() > 48 * 1024) {
+                let valid_obj = v.is_null()
+                    || ((v.is_object() || (name == "github_api_call" && field == "body" && v.is_array()))
+                        && v.to_string().len() <= 48 * 1024);
+                if !valid_obj {
                     return Err(bad(&format!("Invalid object field: {field}")));
                 }
             } else {
@@ -701,7 +807,10 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
     if !visible(k, t_meta) {
         return Err(tool_denied(k, t_meta));
     }
-    if t_meta.0 != "cloud_accounts_list" && t_meta.0 != "cloud_api_call" {
+    if t_meta.0 != "cloud_accounts_list"
+        && t_meta.0 != "cloud_api_call"
+        && !t_meta.0.starts_with("github_")
+    {
         let h_check = arg(&args, "host_id").to_owned();
         let p_check = arg(&args, "target_id").to_owned();
         if !h_check.is_empty() || !p_check.is_empty() {
@@ -762,6 +871,9 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
     }
     if op == "cloud_api_call" {
         return dispatch_cloud_api(st, k, args).await;
+    }
+    if op.starts_with("github_") {
+        return dispatch_github_tool(st, k, op, args).await;
     }
     st.db
         .with_conn(move |c| {
@@ -1362,6 +1474,128 @@ async fn dispatch_cloud_api(st: &AppState, k: &Key, mut args: Value) -> AppResul
         })
         .await?;
     Ok(out)
+}
+
+async fn dispatch_github_tool(st: &AppState, k: &Key, op: &str, args: Value) -> AppResult<Value> {
+    let proof = k.workspace_proof.clone();
+    let kid = k.id.clone();
+    let generation = k.generation;
+    let serial = k.serial;
+    let op_owned = op.to_owned();
+    let ws_ctx_base = k.github_context();
+    let audit_target = args
+        .get("account_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("github:{s}"));
+    let audit_summary = json!({
+        "tool": op,
+        "method": args.get("method").and_then(Value::as_str).unwrap_or("GET"),
+        "path": args.get("path").and_then(Value::as_str),
+        "owner": args.get("owner").and_then(Value::as_str),
+        "repo": args.get("repo").and_then(Value::as_str),
+        "org": args.get("org").and_then(Value::as_str),
+    });
+
+    // Re-check live key & scopes before calling upstream GitHub so changes apply immediately
+    let (ctx, is_ws, owner_label) = st
+        .db
+        .with_conn(move |c| {
+            if let Some(proof) = proof {
+                let (wk_id, _, _, gh_read, gh_write) =
+                    crate::api::workspaces::client_workspace_tool_scopes(c, &proof)?;
+                if !gh_read && !gh_write {
+                    return Err(AppError::Structured {
+                        status: StatusCode::FORBIDDEN,
+                        code: "CLIENT_SCOPE".into(),
+                        message: "Missing required permission: github.read".into(),
+                        details: json!({"missing_scope": "github.read", "denied_tool": op_owned}),
+                    });
+                }
+                let profile = access_center::load_profile(c, "workspace", &wk_id)?;
+                let mut ctx = ws_ctx_base;
+                ctx.key_id = wk_id;
+                ctx.run_mode = profile.run_mode;
+                ctx.allow_read_scope = gh_read;
+                ctx.allow_write_scope = gh_write;
+                return Ok((ctx, true, "workspace".to_owned()));
+            }
+            let key = current(c, &kid, generation, serial)?;
+            if !allowed(&key, &op_owned) {
+                return Err(denied());
+            }
+            audit_with_details(
+                c,
+                &key.id,
+                &key.owner,
+                &op_owned,
+                audit_target.as_deref(),
+                "requested",
+                audit_summary,
+            )?;
+            let ctx = key.github_context();
+            Ok((ctx, false, key.owner))
+        })
+        .await?;
+
+    st.client_traffic
+        .allow(format!("github:{}:{op}", k.id), 60)?;
+
+    let fut = async {
+        match op {
+            "github_accounts_list" => github::tool_github_accounts_list(st, &ctx).await,
+            "github_repos_list" => github::tool_github_repos_list(st, &ctx, &args).await,
+            "github_repo_get" => github::tool_github_repo_get(st, &ctx, &args).await,
+            "github_api_call" => github::tool_github_api_call(st, &ctx, &args).await,
+            _ => Err(AppError::NotFound("Unknown GitHub client tool".into())),
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(28), fut)
+        .await
+        .map_err(|_| AppError::Structured {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            code: "GITHUB_TIMEOUT".into(),
+            message: "GitHub API request timed out".into(),
+            details: Value::Null,
+        })?;
+
+    // Re-check live key & scopes after async call so revoked keys never receive upstream results
+    if result.is_ok() {
+        let proof_post = k.workspace_proof.clone();
+        let kid_post = k.id.clone();
+        let op_post = op.to_owned();
+        st.db
+            .with_conn(move |c| {
+                if let Some(proof) = proof_post {
+                    let (_, _, _, gh_read, gh_write) =
+                        crate::api::workspaces::client_workspace_tool_scopes(c, &proof)?;
+                    if !gh_read && !gh_write {
+                        return Err(denied());
+                    }
+                    return Ok(());
+                }
+                let key = current(c, &kid_post, generation, serial)?;
+                if !allowed(&key, &op_post) {
+                    return Err(denied());
+                }
+                Ok(())
+            })
+            .await?;
+    }
+
+    if is_ws {
+        let kid_copy = k.id.clone();
+        let op_log = op.to_owned();
+        let status_label = if result.is_ok() { "executed" } else { "error" };
+        let _ = st
+            .db
+            .with_conn(move |c| {
+                audit(c, &kid_copy, &owner_label, &op_log, None, status_label)
+            })
+            .await;
+    }
+
+    result
 }
 
 fn valid_docker_since(s: &str) -> bool {

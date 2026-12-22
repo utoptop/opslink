@@ -171,6 +171,49 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
             v["properties"]["result"] = json!({"type":"object"});
             v
         }
+        "github_accounts_list" => {
+            let mut v = object("run_mode sso_note", "accounts run_mode");
+            let mut row = object(
+                "account_id label auth_kind purpose github_login account_type private_repos_access:b allow_delete unattended_ready:b verified_at:i?",
+                "account_id label auth_kind allowed_levels",
+            );
+            row["properties"]["allowed_levels"] = array(json!({"type":"string","enum":["read","write"]}));
+            row["properties"]["orgs"] = array(json!({"type":"string"}));
+            row["properties"]["scopes"] = array(json!({"type":"string"}));
+            row["properties"]["repo_allowlist"] = array(json!({"type":"string"}));
+            v["properties"]["accounts"] = array(row);
+            v
+        }
+        "github_repos_list" => {
+            let mut v = object(
+                "account_id account_label auth_kind total_returned:i total_matched:i page:i per_page:i has_more:b rate_limit_remaining:i? untrusted:b",
+                "account_id repos total_returned",
+            );
+            v["properties"]["repos"] = array(object(
+                "id:i? name full_name owner owner_type private:b visibility default_branch:s? description:s? html_url:s? language:s? archived:b disabled:b permissions:o? pushed_at:s? updated_at:s?",
+                "name full_name private",
+            ));
+            v
+        }
+        "github_repo_get" => {
+            let mut v = object(
+                "account_id auth_kind owner repo full_name rate_limit_remaining:i? untrusted:b",
+                "account_id owner repo full_name",
+            );
+            v["properties"]["metadata"] = json!({"type":"object"});
+            v["properties"]["branches"] = array(object("name sha protected:b", "name"));
+            v["properties"]["commits"] = array(object("sha short_sha message author:s? author_login:s? date:s?", "sha message"));
+            v["properties"]["contents"] = json!({"type":"object"});
+            v
+        }
+        "github_api_call" => {
+            let mut v = object(
+                "ok:b account_id auth_kind method path http_status:i truncated:b original_bytes:i returned_bytes:i rate_limit_remaining:i? untrusted:b",
+                "ok account_id method path http_status",
+            );
+            v["properties"]["body"] = json!({});
+            v
+        }
         "hosts_list" => list("hosts", object("host_id name", "host_id name")),
         "fleet_status" => {
             let mut v = object("generated_at stale_after_secs:i", "hosts generated_at");

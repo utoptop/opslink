@@ -12,6 +12,16 @@ export type KeyInfo = {
   verified: number | null;
   oauth?: boolean;
   app?: boolean;
+  auth_kind?: 'pat' | 'oauth' | 'github_app';
+  purpose?: string;
+  github_login?: string;
+  account_type?: string;
+  scopes?: string[];
+  private_repos_access?: boolean;
+  orgs?: string[];
+  last_error?: string | null;
+  verified_at?: number | null;
+  unattended_keys_count?: number;
 };
 export type Source = {
   repo: string;
@@ -33,7 +43,19 @@ export type Release = Source &
   };
 export type Installation = { id: number; login: string; selection: 'all' | 'selected' };
 export type AppConfig = { enabled: boolean; install_url: string | null; installations: Installation[] };
-export type Overview = { github_app?: AppConfig; keys: KeyInfo[]; releases: Release[] };
+export type GithubSsoSummary = {
+  configured: boolean;
+  linked_users: { username: string; linked_at: number }[];
+  purpose: string;
+  grants_repo_access: boolean;
+  note: string;
+};
+export type Overview = {
+  github_app?: AppConfig;
+  github_sso?: GithubSsoSummary;
+  keys: KeyInfo[];
+  releases: Release[];
+};
 type Entry = { id: string; name: string; version: number };
 export type Project = Entry & { description: string };
 export type Environment = Entry & { project_id: string };

@@ -117,7 +117,11 @@ impl Access {
             })
             || (!self.host_tags.is_empty() && !scopes.iter().any(|s| s == "monitor"))
             || (hosts.is_empty()
-                && scopes.iter().any(|s| !is_cloud_scope(s) && (s != "monitor" || self.host_tags.is_empty())))
+                && scopes.iter().any(|s| {
+                    !is_cloud_scope(s)
+                        && !is_github_scope(s)
+                        && (s != "monitor" || self.host_tags.is_empty())
+                }))
             || hosts.len() > 256
             || scopes.is_empty()
             || scopes.iter().any(|s| !SCOPES.contains(&s.as_str()))
@@ -733,7 +737,7 @@ mod tests {
         })
         .await?;
 
-        // 1. Audit ALL 31 tools' readOnlyHint / destructiveHint / _meta.writes / _meta.destructive
+        // 1. Audit ALL 35 tools' readOnlyHint / destructiveHint / _meta.writes / _meta.destructive
         let full_key = Key {
             id: "k-full".into(),
             owner: "owner".into(),
@@ -743,7 +747,7 @@ mod tests {
             ..Key::default()
         };
         let all_tools = catalog::tools(&full_key);
-        assert_eq!(all_tools.len(), 31);
+        assert_eq!(all_tools.len(), 35);
         let mutating_names = [
             "terminal_send",
             "server_exec",
@@ -752,6 +756,7 @@ mod tests {
             "postgres_action",
             "service_deploy",
             "cloud_api_call",
+            "github_api_call",
         ];
         for tool in &all_tools {
             let name = tool["name"].as_str().unwrap();
@@ -789,9 +794,22 @@ mod tests {
         assert_eq!(cf_ro["annotations"]["readOnlyHint"], true);
         assert_eq!(cf_ro["annotations"]["destructiveHint"], false);
 
+        // github_api_call without github.write is read-only
+        let gh_ro_key = Key {
+            id: "k-gr".into(),
+            scopes: vec!["github.read".into()],
+            ..Key::default()
+        };
+        let gh_ro = catalog::tools(&gh_ro_key)
+            .into_iter()
+            .find(|t| t["name"] == "github_api_call")
+            .unwrap();
+        assert_eq!(gh_ro["annotations"]["readOnlyHint"], true);
+        assert_eq!(gh_ro["annotations"]["destructiveHint"], false);
+
         // 2. OpenAPI dynamic filtering by Bearer key vs unauthenticated scope descriptions
         let pub_api = protocol::openapi_filtered("https://ops.example.org", &all_tools, false);
-        assert_eq!(pub_api["paths"].as_object().unwrap().len(), 31);
+        assert_eq!(pub_api["paths"].as_object().unwrap().len(), 35);
         for (path, item) in pub_api["paths"].as_object().unwrap() {
             let desc = item["post"]["description"].as_str().unwrap_or("");
             assert!(
