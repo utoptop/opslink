@@ -204,7 +204,6 @@ async fn attach_request_id(response: Response, id: &str, is_mcp: bool) -> Respon
                 if let Some(data) = err.get_mut("data").and_then(Value::as_object_mut) {
                     data.insert("request_id".into(), Value::String(id.to_owned()));
                 }
-                obj.insert("request_id".into(), Value::String(id.to_owned()));
                 modified = true;
             } else if let Some(res) = obj.get_mut("result").and_then(Value::as_object_mut)
                 && res.get("isError").and_then(Value::as_bool) == Some(true)
@@ -226,6 +225,7 @@ async fn attach_request_id(response: Response, id: &str, is_mcp: bool) -> Respon
                     }
                     err_obj.insert("request_id".into(), Value::String(id.to_owned()));
                     updated_err_text = Some(Value::Object(err_obj.clone()).to_string());
+                    modified = true;
                 }
                 if let Some(text) = updated_err_text
                     && let Some(first) = res
@@ -236,9 +236,6 @@ async fn attach_request_id(response: Response, id: &str, is_mcp: bool) -> Respon
                 {
                     first.insert("text".into(), Value::String(text));
                 }
-                res.insert("request_id".into(), Value::String(id.to_owned()));
-                obj.insert("request_id".into(), Value::String(id.to_owned()));
-                modified = true;
             }
         } else if is_error_status {
             if let Some(prev) = obj
@@ -368,5 +365,86 @@ mod tests {
         assert!(!trusted_origin(&req, public));
         *req.uri_mut() = "/api/v1/auth/sso/github/callback".parse().unwrap();
         assert!(trusted_origin(&req, public));
+    }
+
+    #[tokio::test]
+    async fn attach_request_id_keeps_mcp_jsonrpc_strict_and_preserves_rest_and_sse() {
+        let rid = "req-trace-12345";
+
+        // 1. JSON-RPC error: no outer request_id; only error.data.request_id
+        let rpc_err = Response::builder()
+            .status(axum::http::StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "error": {"code": -32601, "message": "Method not found"}
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let out = attach_request_id(rpc_err, rid, true).await;
+        let bytes = axum::body::to_bytes(out.into_body(), 65536).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(v.get("request_id").is_none());
+        assert_eq!(v["error"]["data"]["request_id"], rid);
+        assert_eq!(v.as_object().unwrap().len(), 3);
+
+        // 2. MCP tool error (isError=true): no outer or result top-level request_id; only structuredContent.error & content[0].text
+        let inner = serde_json::json!({"code": "CLIENT_SCOPE", "message": "Denied"});
+        let mcp_tool_err = Response::builder()
+            .status(axum::http::StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "result": {
+                        "content": [{"type": "text", "text": inner.to_string()}],
+                        "structuredContent": {"error": inner},
+                        "isError": true
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let out = attach_request_id(mcp_tool_err, rid, true).await;
+        let bytes = axum::body::to_bytes(out.into_body(), 65536).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(v.get("request_id").is_none());
+        assert!(v["result"].get("request_id").is_none());
+        assert_eq!(v["result"]["structuredContent"]["error"]["request_id"], rid);
+        let parsed_text: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_text["request_id"], rid);
+
+        // 3. REST error: top-level request_id preserved
+        let rest_err = Response::builder()
+            .status(axum::http::StatusCode::FORBIDDEN)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"code": "CLIENT_SCOPE", "error": "Denied"}).to_string(),
+            ))
+            .unwrap();
+        let out = attach_request_id(rest_err, rid, false).await;
+        let bytes = axum::body::to_bytes(out.into_body(), 65536).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["request_id"], rid);
+
+        // 4. SSE response: completely untouched
+        let sse_body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+        let sse_resp = Response::builder()
+            .status(axum::http::StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from(sse_body))
+            .unwrap();
+        let out = attach_request_id(sse_resp, rid, true).await;
+        assert_eq!(
+            out.headers().get("content-type").unwrap().to_str().unwrap(),
+            "text/event-stream"
+        );
+        let bytes = axum::body::to_bytes(out.into_body(), 65536).await.unwrap();
+        assert_eq!(bytes.as_ref(), sse_body.as_bytes());
     }
 }

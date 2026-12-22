@@ -4464,9 +4464,16 @@ mod tests {
         assert_eq!(s_mc, StatusCode::OK);
         assert_eq!(v_mc["result"]["isError"], true);
         let x_rid = h_mc.get("x-request-id").unwrap().to_str().unwrap();
-        assert_eq!(v_mc["request_id"], x_rid);
+        assert_strict_mcp_call_tool_result(&v_mc, true);
+        assert!(v_mc.get("request_id").is_none());
+        assert!(v_mc["result"].get("request_id").is_none());
         assert_eq!(v_mc["result"]["structuredContent"]["error"]["code"], "CLIENT_SCOPE");
         assert_eq!(v_mc["result"]["structuredContent"]["error"]["request_id"], x_rid);
+        let mc_text: Value = serde_json::from_str(
+            v_mc["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mc_text["request_id"], x_rid);
 
         // 6h. Manual key calling its authorized host (h1) AND cloud account (cf-p) while locked -> 423 VAULT_LOCKED + request_id
         let (s_mh, h_mh, v_mh) = http_json(
@@ -4503,7 +4510,7 @@ mod tests {
             h_mcl.get("x-request-id").unwrap().to_str().unwrap()
         );
 
-        // 6i. MCP JSON-RPC protocol error also includes request_id matching X-Request-Id
+        // 6i. MCP JSON-RPC protocol error keeps strict JSON-RPC envelope; request_id only in error.data & X-Request-Id
         let (s_me, h_me, v_me) = http_json(
             &restarted_app,
             Method::POST,
@@ -4515,7 +4522,8 @@ mod tests {
         .await;
         assert_eq!(s_me, StatusCode::OK);
         let x_me = h_me.get("x-request-id").unwrap().to_str().unwrap();
-        assert_eq!(v_me["request_id"], x_me);
+        assert_strict_jsonrpc_envelope(&v_me, true);
+        assert!(v_me.get("request_id").is_none());
         assert_eq!(v_me["error"]["data"]["request_id"], x_me);
 
         Ok(())
@@ -4860,6 +4868,368 @@ mod tests {
         )
         .await?;
         assert!(opened.contains("cf_new_rotated_secret_value_987654"));
+
+        Ok(())
+    }
+
+    fn assert_strict_jsonrpc_envelope(v: &Value, expect_error: bool) {
+        let obj = v.as_object().expect("JSON-RPC response must be a JSON object");
+        assert_eq!(obj.get("jsonrpc").and_then(Value::as_str), Some("2.0"));
+        assert!(
+            obj.get("request_id").is_none(),
+            "JSON-RPC outer envelope must NOT contain request_id: {v}"
+        );
+        let allowed: std::collections::HashSet<&str> = if expect_error {
+            ["jsonrpc", "id", "error"].into_iter().collect()
+        } else {
+            ["jsonrpc", "id", "result"].into_iter().collect()
+        };
+        for key in obj.keys() {
+            assert!(
+                allowed.contains(key.as_str()),
+                "Unrecognized top-level JSON-RPC key `{key}` in {v}"
+            );
+        }
+        if expect_error {
+            assert!(obj.get("result").is_none());
+            let err = obj
+                .get("error")
+                .and_then(Value::as_object)
+                .expect("JSON-RPC error must be an object");
+            assert!(err.get("code").and_then(Value::as_i64).is_some());
+            assert!(err.get("message").and_then(Value::as_str).is_some());
+            for key in err.keys() {
+                assert!(
+                    matches!(key.as_str(), "code" | "message" | "data"),
+                    "Unrecognized JSON-RPC error key `{key}` in {v}"
+                );
+            }
+        } else {
+            assert!(obj.get("error").is_none());
+            assert!(obj.get("result").is_some());
+        }
+    }
+
+    fn assert_strict_mcp_call_tool_result(v: &Value, expect_is_error: bool) {
+        assert_strict_jsonrpc_envelope(v, false);
+        let res = v["result"]
+            .as_object()
+            .expect("MCP tools/call result must be a JSON object");
+        assert!(
+            res.get("request_id").is_none(),
+            "MCP CallToolResult must NOT contain top-level request_id: {v}"
+        );
+        for key in res.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "content" | "structuredContent" | "isError" | "_meta" | "resultType"
+                ),
+                "Unrecognized MCP CallToolResult key `{key}` in {v}"
+            );
+        }
+        let content = res
+            .get("content")
+            .and_then(Value::as_array)
+            .expect("MCP CallToolResult.content must be an array");
+        assert!(!content.is_empty(), "MCP CallToolResult.content must not be empty");
+        assert_eq!(
+            res.get("isError").and_then(Value::as_bool).unwrap_or(false),
+            expect_is_error
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_jsonrpc_strict_schema_and_rest_request_id_regression() -> AppResult<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = crate::config::Config::from_env();
+        cfg.data_dir = data_dir;
+        let db = Database::open_in_memory()?;
+        let st = AppState::new(cfg, db.clone());
+        st.vault
+            .setup(&db, zeroize::Zeroizing::new("passphrase-mcp-strict".into()))
+            .await?;
+        let cookie = setup_admin_session(&st).await;
+
+        let enc_h1 = st.vault.encrypt(b"host:h1:password", "pw-h1").await?;
+        let enc_h2 = st.vault.encrypt(b"host:h2:password", "pw-h2").await?;
+        st.db
+            .with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO hosts(id,name,hostname,port,username,auth_type,encrypted_password,tags,notes,created_at,updated_at) \
+                     VALUES('h1','prod-1','10.0.0.10',22,'root','password',?,'[\"prod\"]','','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    [&enc_h1],
+                )?;
+                c.execute(
+                    "INSERT INTO hosts(id,name,hostname,port,username,auth_type,encrypted_password,tags,notes,created_at,updated_at) \
+                     VALUES('h2','prod-2','10.0.0.11',22,'root','password',?,'[\"prod\"]','','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    [&enc_h2],
+                )?;
+                c.execute(
+                    "INSERT INTO known_hosts(hostname,port,algorithm,fingerprint,first_seen_at,last_seen_at) \
+                     VALUES('10.0.0.10',22,'ssh-ed25519','SHA256:testfp1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+
+        let app = crate::build_router(st.clone());
+
+        // Create a manual full-access key and a manual read-only key
+        let (s_k1, _, v_k1) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/access-center/keys",
+            Some(&cookie),
+            None,
+            Some(json!({
+                "name": "MCP Full Manual",
+                "workspace_id": "personal",
+                "run_mode": "manual",
+                "expires_days": 7,
+                "host_ids": ["h1"],
+                "host_preset": "full",
+                "host_roles": {"h1": {"preset": "full", "tools": []}},
+                "cloud_grants": [],
+                "guardrails": {"delete_cloud": "approval", "force_container": "approval", "dangerous_shell": "deny"}
+            })),
+        )
+        .await;
+        assert_eq!(s_k1, StatusCode::OK, "{v_k1}");
+        let full_tok = v_k1["token"].as_str().unwrap().to_owned();
+
+        let (s_k2, _, v_k2) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/access-center/keys",
+            Some(&cookie),
+            None,
+            Some(json!({
+                "name": "MCP ReadOnly Manual",
+                "workspace_id": "personal",
+                "run_mode": "manual",
+                "expires_days": 7,
+                "host_ids": ["h1"],
+                "host_preset": "readonly",
+                "host_roles": {"h1": {"preset": "readonly", "tools": []}},
+                "cloud_grants": [],
+                "guardrails": {"delete_cloud": "deny", "force_container": "deny", "dangerous_shell": "deny"}
+            })),
+        )
+        .await;
+        assert_eq!(s_k2, StatusCode::OK, "{v_k2}");
+        let ro_tok = v_k2["token"].as_str().unwrap().to_owned();
+
+        // 1. Successful tools/list: strict JSON-RPC envelope, tools array intact, X-Request-Id present
+        let (s_list, h_list, v_list) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&full_tok),
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+        )
+        .await;
+        assert_eq!(s_list, StatusCode::OK, "{v_list}");
+        assert!(h_list.get("x-request-id").is_some());
+        assert_strict_jsonrpc_envelope(&v_list, false);
+        assert!(v_list["result"].get("request_id").is_none());
+        assert!(v_list["result"]["tools"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // 2. Successful tools/call (fleet_status): strict CallToolResult, isError=false, no request_id leak
+        let (s_ok, h_ok, v_ok) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&full_tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "fleet_status", "arguments": {}}
+            })),
+        )
+        .await;
+        assert_eq!(s_ok, StatusCode::OK, "{v_ok}");
+        assert!(h_ok.get("x-request-id").is_some());
+        assert_strict_mcp_call_tool_result(&v_ok, false);
+        assert!(v_ok["result"]["structuredContent"].is_object());
+
+        // 3. tools/call invalid arguments (server_exec missing command/request_id)
+        let (s_arg, h_arg, v_arg) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&full_tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "server_exec", "arguments": {"host_id": "h1"}}
+            })),
+        )
+        .await;
+        assert_eq!(s_arg, StatusCode::OK, "{v_arg}");
+        let x_arg = h_arg.get("x-request-id").unwrap().to_str().unwrap();
+        assert_strict_mcp_call_tool_result(&v_arg, true);
+        assert_eq!(v_arg["result"]["structuredContent"]["error"]["request_id"], x_arg);
+        let arg_text: Value =
+            serde_json::from_str(v_arg["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(arg_text["request_id"], x_arg);
+
+        // 4a. tools/call insufficient tool-scope permission (read-only key calling server_exec -> JSON-RPC error -32602)
+        let (s_perm, h_perm, v_perm) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&ro_tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "server_exec",
+                    "arguments": {"host_id": "h1", "command": "uptime", "request_id": "op-perm-1"}
+                }
+            })),
+        )
+        .await;
+        assert_eq!(s_perm, StatusCode::BAD_REQUEST, "{v_perm}");
+        let x_perm = h_perm.get("x-request-id").unwrap().to_str().unwrap();
+        assert_strict_jsonrpc_envelope(&v_perm, true);
+        assert_eq!(v_perm["error"]["code"], -32602);
+        assert_eq!(v_perm["error"]["data"]["code"], "CLIENT_SCOPE");
+        assert_eq!(v_perm["error"]["data"]["request_id"], x_perm);
+
+        // 4b. tools/call insufficient host permission (full key calling unauthorized host -> CallToolResult isError=true)
+        let (s_host_perm, h_host_perm, v_host_perm) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&full_tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "file_read",
+                    "arguments": {"host_id": "h2", "path": "/etc/hostname", "request_id": "op-unauth-1"}
+                }
+            })),
+        )
+        .await;
+        assert_eq!(s_host_perm, StatusCode::OK, "{v_host_perm}");
+        let x_host_perm = h_host_perm.get("x-request-id").unwrap().to_str().unwrap();
+        assert_strict_mcp_call_tool_result(&v_host_perm, true);
+        assert_eq!(
+            v_host_perm["result"]["structuredContent"]["error"]["code"],
+            "CLIENT_SCOPE"
+        );
+        assert_eq!(
+            v_host_perm["result"]["structuredContent"]["error"]["request_id"],
+            x_host_perm
+        );
+        let hp_text: Value = serde_json::from_str(
+            v_host_perm["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hp_text["request_id"], x_host_perm);
+
+        // 5. tools/call unknown tool
+        let (s_unk, h_unk, v_unk) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&full_tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "no_such_mcp_tool", "arguments": {}}
+            })),
+        )
+        .await;
+        let x_unk = h_unk.get("x-request-id").unwrap().to_str().unwrap();
+        if v_unk.get("error").is_some() {
+            assert_strict_jsonrpc_envelope(&v_unk, true);
+            assert_eq!(v_unk["error"]["data"]["request_id"], x_unk);
+        } else {
+            assert_eq!(s_unk, StatusCode::OK, "{v_unk}");
+            assert_strict_mcp_call_tool_result(&v_unk, true);
+            assert_eq!(v_unk["result"]["structuredContent"]["error"]["request_id"], x_unk);
+            let unk_text: Value =
+                serde_json::from_str(v_unk["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(unk_text["request_id"], x_unk);
+        }
+
+        // 6. Unknown JSON-RPC method -> strict JSON-RPC error envelope (-32601)
+        let (s_meth, h_meth, v_meth) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&full_tok),
+            Some(json!({"jsonrpc": "2.0", "id": 6, "method": "unknown/rpc_method"})),
+        )
+        .await;
+        assert_eq!(s_meth, StatusCode::OK, "{v_meth}");
+        let x_meth = h_meth.get("x-request-id").unwrap().to_str().unwrap();
+        assert_strict_jsonrpc_envelope(&v_meth, true);
+        assert_eq!(v_meth["error"]["code"], -32601);
+        assert_eq!(v_meth["error"]["data"]["request_id"], x_meth);
+
+        // 7. Lock vault -> tools/call VAULT_LOCKED via MCP (strict schema, no outer/result request_id)
+        st.vault.lock().await;
+        let (s_lock, h_lock, v_lock) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(&full_tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "file_read",
+                    "arguments": {"host_id": "h1", "path": "/etc/hostname", "request_id": "op-lock-mcp-1"}
+                }
+            })),
+        )
+        .await;
+        assert_eq!(s_lock, StatusCode::OK, "{v_lock}");
+        let x_lock = h_lock.get("x-request-id").unwrap().to_str().unwrap();
+        assert_strict_mcp_call_tool_result(&v_lock, true);
+        assert_eq!(v_lock["result"]["structuredContent"]["error"]["code"], "VAULT_LOCKED");
+        assert_eq!(v_lock["result"]["structuredContent"]["error"]["request_id"], x_lock);
+        let lock_text: Value =
+            serde_json::from_str(v_lock["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lock_text["request_id"], x_lock);
+
+        // 8. REST error response still keeps top-level request_id == X-Request-Id
+        let (s_rest, h_rest, v_rest) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/tools/file_read",
+            None,
+            Some(&full_tok),
+            Some(json!({"host_id": "h1", "path": "/etc/hostname", "request_id": "op-lock-rest-1"})),
+        )
+        .await;
+        assert_eq!(s_rest, StatusCode::LOCKED, "{v_rest}");
+        let x_rest = h_rest.get("x-request-id").unwrap().to_str().unwrap();
+        assert_eq!(v_rest["code"], "VAULT_LOCKED");
+        assert_eq!(v_rest["request_id"], x_rest);
 
         Ok(())
     }
