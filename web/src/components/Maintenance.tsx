@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Check, ChevronRight, Loader2, ShieldCheck } from 'lucide-react';
 import { request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { ConfirmModal } from '../ui';
 type Mode = 'off' | 'local' | 'ai';
 type Policy = { mode: Mode; critical_only: boolean; cooldown_minutes: number; max_daily: number };
 type State = {
@@ -29,6 +30,7 @@ export function Maintenance({ onDiagnose }: { onDiagnose: (host: string, prompt:
   const [saving, busy] = useState(false);
   const [notice, report] = useState('');
   const [error, fail] = useState('');
+  const [confirmAiMode, setConfirmAiMode] = useState(false);
   useEffect(() => {
     let live = true,
       loading = false;
@@ -65,6 +67,22 @@ export function Maintenance({ onDiagnose }: { onDiagnose: (host: string, prompt:
     ['local', zh ? '本地规则' : 'Local'],
     ['ai', zh ? 'AI 分析' : 'AI analysis'],
   ];
+  async function commitMaintenanceSave() {
+    if (!form || saving) return;
+    busy(true);
+    report('');
+    try {
+      await request('/ops/maintenance', { method: 'PUT', body: JSON.stringify(form) });
+      update(await load());
+      set(undefined);
+      setConfirmAiMode(false);
+      report(zh ? '策略已保存' : 'Saved');
+    } catch (e) {
+      report((e as Error).message);
+    } finally {
+      busy(false);
+    }
+  }
   return (
     <div className="maintenance">
       <div className="ops-heading">
@@ -85,31 +103,14 @@ export function Maintenance({ onDiagnose }: { onDiagnose: (host: string, prompt:
       {error && <p role="alert">{error}</p>}
       <form
         className="ops-panel"
-        onSubmit={async (e) => {
+        onSubmit={(e) => {
           e.preventDefault();
           if (!form || saving) return;
-          if (
-            form.mode === 'ai' &&
-            data.policy.mode !== 'ai' &&
-            !confirm(
-              zh
-                ? '允许后台向巡检模型发送告警主机的匿名指标？调用可能产生费用。'
-                : 'Send anonymized metrics to the inspection model? Charges may apply.',
-            )
-          )
+          if (form.mode === 'ai' && data.policy.mode !== 'ai') {
+            setConfirmAiMode(true);
             return;
-          busy(true);
-          report('');
-          try {
-            await request('/ops/maintenance', { method: 'PUT', body: JSON.stringify(form) });
-            update(await load());
-            set(undefined);
-            report(zh ? '策略已保存' : 'Saved');
-          } catch (e) {
-            report((e as Error).message);
-          } finally {
-            busy(false);
           }
+          void commitMaintenanceSave();
         }}
       >
         <div className="ops-flex">
@@ -242,6 +243,20 @@ export function Maintenance({ onDiagnose }: { onDiagnose: (host: string, prompt:
           ))}
         </section>
       </div>
+      <ConfirmModal
+        open={confirmAiMode}
+        busy={saving}
+        title={zh ? '开启后台 AI 主动巡检分析' : 'Enable background AI inspection'}
+        impacts={[
+          zh ? '触发持续告警时，后台会自动向已配置的 AI 巡检模型发送主机匿名化指标摘要' : 'Persistent alerts send anonymized host metrics to your configured inspection model',
+          zh ? '外部模型 API 调用可能按 token 产生费用，可在每日上限中控制频次' : 'External LLM API calls may incur token charges within your daily cap',
+        ]}
+        confirmLabel={zh ? '确认开启并保存' : 'Enable & save'}
+        onCancel={() => {
+          if (!saving) setConfirmAiMode(false);
+        }}
+        onConfirm={() => void commitMaintenanceSave()}
+      />
     </div>
   );
 }

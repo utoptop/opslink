@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Antenna, CheckCircle2, CircleAlert, Loader2, RefreshCw, Server, ShieldCheck, X } from 'lucide-react';
+import { Antenna, CheckCircle2, CircleAlert, RefreshCw, Server, ShieldCheck } from 'lucide-react';
 import { request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { useLivePoll } from './useLive';
+import { Button, ConfirmModal, EmptyState, ErrorBanner, Modal, Skeleton } from '../ui';
 import './agentDeployment.css';
 
 type Machine = {
@@ -78,7 +79,6 @@ function Templates({ plans, clear, zh }: { plans: Plan[]; clear: () => void; zh:
 
 export default function AgentDeployment({ initial, onClose }: { initial?: string; onClose: () => void }) {
   const zh = useI18n().locale === 'zh';
-  const modal = useRef<HTMLDialogElement>(null);
   const [chosen, choose] = useState<string[]>([]);
   const [sending, send] = useState(false);
   const [errors, show] = useState<Record<string, string>>({});
@@ -94,8 +94,6 @@ export default function AgentDeployment({ initial, onClose }: { initial?: string
   const { data, error } = useLivePoll<Inventory>('/agent/installations', poll);
   const seeded = useRef(false);
   useEffect(() => {
-    const dialog = modal.current!;
-    dialog.showModal();
     const clear = () => {
       controller.current?.abort();
       setPlans([]);
@@ -104,7 +102,6 @@ export default function AgentDeployment({ initial, onClose }: { initial?: string
     return () => {
       window.removeEventListener('pagehide', clear);
       controller.current?.abort();
-      dialog.close();
     };
   }, []);
   useEffect(() => {
@@ -134,9 +131,14 @@ export default function AgentDeployment({ initial, onClose }: { initial?: string
   const missing = available.filter((h) => !h.registered);
   const selected = available.filter((h) => chosen.includes(identity(h)));
   const update = selected.some((h) => h.registered);
-  async function install() {
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  async function install(confirmed = false) {
     if (!data?.origin || !selected.length || sending) return;
-    if (update && !confirm(zh ? '新容器首报成功后旧凭证将失效。确认生成替换配置？' : 'First report will invalidate the old token. Generate replacement templates?')) return;
+    if (update && !confirmed) {
+      setConfirmReplace(true);
+      return;
+    }
+    setConfirmReplace(false);
     controller.current = new AbortController();
     const { signal } = controller.current;
     send(true);
@@ -175,50 +177,55 @@ export default function AgentDeployment({ initial, onClose }: { initial?: string
     }
   }
   return (
-    <dialog className="agent-deploy" ref={modal} aria-labelledby="agent-title" onCancel={onClose}>
-      <header>
-        <span className="agent-emblem">
-          <Antenna size={22} />
-        </span>
-        <div>
-          <h2 id="agent-title">{zh ? '添加监控 Agent' : 'Add monitoring agents'}</h2>
-          <p>
+    <Modal
+      open
+      size="lg"
+      busy={sending}
+      onClose={onClose}
+      title={
+        <span className="agent-modal-title">
+          <Antenna size={18} />
+          <span>{zh ? '添加监控 Agent' : 'Add monitoring agents'}</span>
+          <small style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
             {data?.origin ?? 'OpsLink'} {data && ' · v' + data.version}
-          </p>
-        </div>
-        <button className="agent-dismiss" type="button" onClick={onClose} aria-label={zh ? '关闭' : 'Close'}>
-          <X size={18} />
-        </button>
-      </header>
+          </small>
+        </span>
+      }
+    >
+      <div className="agent-deploy-body">
       <p className="agent-about">
         {zh
           ? '面板仅生成 Rust Agent 容器配置。请在对应 Linux 主机上用 Docker 或 Compose 启动，首报通过后接入。'
           : 'Generate Rust agent templates only. Start Docker or Compose on each Linux host to enroll on the first valid report.'}
       </p>
-      {error && (
-        <p className="agent-warn" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <ErrorBanner message={error} />}
       {data && !data.origin && (
-        <p className="agent-warn" role="alert">
-          {zh
+        <ErrorBanner
+          tone="warning"
+          message={zh
             ? '请先在 opslink.toml 中配置可访问的 HTTPS server.public_url。'
             : 'Configure an accessible HTTPS server.public_url in opslink.toml.'}
-        </p>
+        />
       )}
       <div className="agent-bar">
-        <strong>{zh ? '选择服务器' : 'Select servers'}</strong>
-        <button
+        <strong>{zh ? '选择主机' : 'Select hosts'}</strong>
+        <Button
+          size="sm"
+          variant="secondary"
           disabled={!missing.length || sending || !data?.origin}
           onClick={() => choose(missing.map(identity))}
         >
           {zh ? '选择未部署主机' : 'Select unregistered'}
-        </button>
+        </Button>
       </div>
       <div className="agent-hosts">
-        {!data && !error && <Loader2 className="animate-spin" size={19} />}
-        {data && !rows.length && <p>{zh ? '请先添加服务器' : 'Add a server first'}</p>}
+        {!data && !error && <Skeleton rows={3} label={zh ? '正在加载主机列表…' : 'Loading hosts…'} />}
+        {data && !rows.length && (
+          <EmptyState
+            title={zh ? '请先添加主机' : 'Add a host first'}
+            description={zh ? '在主机页添加 Linux 主机后即可生成轻量化监控 Agent 容器配置。' : 'Add a Linux host first to generate Agent templates.'}
+          />
+        )}
         {rows.map((h) => {
           const busy = pending(h);
           const problem = errors[h.id] || (!busy && h.status === 'failed' ? h.message : null);
@@ -288,7 +295,7 @@ export default function AgentDeployment({ initial, onClose }: { initial?: string
         <ShieldCheck size={17} />
         <div>
           {zh
-            ? '容器使用宿主机网络，只读挂载 /proc、/sys 和 /，可能读取敏感信息。持久凭证保存在独立具名卷中。'
+            ? '容器使用宿主机网络，只读挂载 /proc、/sys 和 /，可能读取敏感信息。持久凭据保存在独立具名卷中。'
             : 'The container uses host networking. Read-only mounts of /proc, /sys and / may expose sensitive data. A named volume stores the persistent credential.'}
           <p className={docker ? 'agent-warn' : undefined}>
             {zh ? 'Docker 套接字即使只读挂载也可能授予宿主机管理权限。' : 'Even a read-only Docker socket mount can grant host administration privileges.'}
@@ -307,19 +314,35 @@ export default function AgentDeployment({ initial, onClose }: { initial?: string
         <span aria-live="polite">
           {zh ? '已选 ' + selected.length + ' 台' : selected.length + ' selected'}
         </span>
-        <button type="button" onClick={onClose}>
+        <Button variant="secondary" onClick={onClose}>
           {zh ? '关闭' : 'Close'}
-        </button>
-        <button
-          type="button"
-          className="agent-go"
-          disabled={sending || !selected.length || !data?.origin || !!error}
+        </Button>
+        <Button
+          variant="primary"
+          loading={sending}
+          disabled={!selected.length || !data?.origin || !!error}
+          icon={<Antenna size={15} />}
           onClick={() => void install()}
         >
-          {sending ? <Loader2 className="animate-spin" size={16} /> : <Antenna size={16} />}
           {update ? (zh ? '生成替换配置' : 'Prepare replacement') : zh ? '生成部署配置' : 'Generate templates'}
-        </button>
+        </Button>
       </footer>
-    </dialog>
+      <ConfirmModal
+        open={confirmReplace}
+        danger
+        busy={sending}
+        title={zh ? '确认生成监控 Agent 替换配置' : 'Generate replacement Agent templates'}
+        impacts={[
+          zh ? `涉及 ${selected.filter((h) => h.registered).length} 台已注册主机：新容器首次成功上报后，旧上报凭据将立即失效` : `${selected.filter((h) => h.registered).length} registered host(s): old credentials expire once the new container reports`,
+          zh ? '请自行停止目标主机上的旧 Agent 容器并保留持久化卷数据' : 'Stop previous Agent containers on target hosts manually after cutover',
+        ]}
+        confirmLabel={zh ? '确认生成替换配置' : 'Generate replacement'}
+        onCancel={() => {
+          if (!sending) setConfirmReplace(false);
+        }}
+        onConfirm={() => void install(true)}
+      />
+      </div>
+    </Modal>
   );
 }

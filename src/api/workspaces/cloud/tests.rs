@@ -1288,12 +1288,6 @@ async fn upstream_403_and_500_map_to_real_http_status_with_unified_error_body() 
 #[tokio::test]
 async fn independent_cloud_execution_survives_vault_lock_and_service_restart() -> AppResult<()> {
     use std::os::unix::fs::PermissionsExt;
-    struct KeyGuard;
-    impl Drop for KeyGuard {
-        fn drop(&mut self) {
-            crate::security::unattended::set_test_key_file(None);
-        }
-    }
 
     let root_dir = tempfile::tempdir().unwrap();
     let data_dir = root_dir.path().join("data");
@@ -1302,8 +1296,7 @@ async fn independent_cloud_execution_survives_vault_lock_and_service_restart() -
     let raw_key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
     std::fs::write(&key_file, raw_key).unwrap();
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    crate::security::unattended::set_test_key_file(Some(key_file));
-    let _guard = KeyGuard;
+    let _guard = crate::security::unattended::lock_test_key_file(key_file).await;
 
     let make_cfg = || crate::config::Config {
         bind_addr: "127.0.0.1:0".into(),

@@ -316,10 +316,10 @@
 }
 .pty-copilot button.pty-danger,
 .pty-revoke.active {
-  color: #f1a668;
+  color: var(--color-warning);
 }
 .pty-copilot button.pty-danger[aria-pressed='true'] {
-  background: #ed78332b;
+  background: var(--color-warning-soft);
 }
 .pty-model {
   padding: 0 14px;
@@ -364,7 +364,7 @@
   margin-left: auto;
 }
 .pty-thread [role='alert'] {
-  color: #eb8274;
+  color: var(--color-danger);
 }
 .pty-thread small {
   display: block;
@@ -461,7 +461,7 @@
     height: 58px;
   }
 }
-@media (max-width: 600px) {
+@media (max-width: 639px) {
   .workbar {
     min-height: 48px;
   }
@@ -569,7 +569,7 @@
   color: var(--text-muted);
   padding: 8px;
 }
-@media (max-width: 530px) {
+@media (max-width: 639px) {
   .ai-space .composer-actions {
     gap: 2px;
   }

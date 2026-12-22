@@ -3,6 +3,7 @@ import { ChevronRight } from 'lucide-react';
 import { api } from '../lib/api';
 import { Action, Back, Data, Editor, Modal, useZh, value, type Toast } from './AiAdminUi';
 import type { PromptTemplateDto } from '../types';
+import { ConfirmModal } from '../ui';
 
 export type AdvancedTab =
   'advanced' | 'routing' | 'security' | 'network' | 'tools' | 'memory' | 'prompts';
@@ -28,6 +29,14 @@ export function Advanced({
   const [scenario, pick] = useState('image_gen');
   const [editing, edit] = useState<PromptTemplateDto | 'new'>();
   const [adding, add] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    impacts: string[];
+    danger?: boolean;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const menu = [
     [
       'routing',
@@ -57,10 +66,10 @@ export function Advanced({
   ] as const;
   if (page === 'advanced')
     return (
-      <section className="ac-list">
+      <section className="aia-list">
         {menu.map(([key, title, hint]) => (
-          <button className="ac-nav" key={key} onClick={() => select(key)}>
-            <span className="ac-flex">
+          <button className="aia-nav" key={key} onClick={() => select(key)}>
+            <span className="aia-flex">
               <strong>{title}</strong>
               <small>{hint}</small>
             </span>
@@ -85,7 +94,7 @@ export function Advanced({
                 m.provider_id === route?.primary_provider_id && m.model_id === route?.primary_model_id,
             );
             return (
-              <section className="ac-list">
+              <section className="aia-list">
                 <label>
                   {zh ? '场景' : 'Scenario'}
                   <select value={scenario} onChange={(e) => pick(e.target.value)}>
@@ -197,12 +206,12 @@ export function Advanced({
         <Data load={api.listPromptTemplates}>
           {({ prompts }, reload) => (
             <>
-              <button className="ac-primary" onClick={() => edit('new')}>
+              <button className="aia-primary" onClick={() => edit('new')}>
                 {zh ? '新建提示词' : 'New prompt'}
               </button>
               {prompts.map((p) => (
-                <div key={p.id} className="ac-line">
-                  <div className="ac-flex">
+                <div key={p.id} className="aia-line">
+                  <div className="aia-flex">
                     {p.name}
                     <small>
                       {p.category} · v{p.version}
@@ -211,17 +220,26 @@ export function Advanced({
                   {p.is_active ? (
                     <button onClick={() => edit(p)}>{zh ? '编辑' : 'Edit'}</button>
                   ) : (
-                    <Action
-                      run={async () => {
-                        if (confirm(zh ? '还原这个版本？' : 'Restore this version?')) {
-                          await api.restorePromptVersion(p.id);
-                          reload();
-                          saved();
-                        }
-                      }}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setConfirmState({
+                          title: zh ? `还原提示词「${p.name}」至 v${p.version}` : `Restore "${p.name}" to v${p.version}`,
+                          impacts: [
+                            zh ? `当前启用版本将被替换为 v${p.version}` : `Active prompt will be replaced with v${p.version}`,
+                            zh ? '后续 AI 对话将立即采用还原后的指令' : 'Subsequent AI sessions will use the restored prompt',
+                          ],
+                          confirmLabel: zh ? '确认还原' : 'Restore',
+                          onConfirm: async () => {
+                            await api.restorePromptVersion(p.id);
+                            reload();
+                            saved();
+                          },
+                        })
+                      }
                     >
                       {zh ? '还原' : 'Restore'}
-                    </Action>
+                    </button>
                   )}
                 </div>
               ))}
@@ -282,12 +300,12 @@ export function Advanced({
         <Data load={api.listMcpServers}>
           {({ servers }, reload) => (
             <>
-              <button className="ac-primary" onClick={() => add(true)}>
+              <button className="aia-primary" onClick={() => add(true)}>
                 {zh ? '添加 MCP 服务' : 'Add MCP server'}
               </button>
               {servers.map((p) => (
-                <div key={p.id} className="ac-line">
-                  <span className="ac-flex">
+                <div key={p.id} className="aia-line">
+                  <span className="aia-flex">
                     {p.name}
                     <small>
                       {p.enabled ? 'ON' : 'OFF'} · {p.last_status || '—'}
@@ -302,17 +320,27 @@ export function Advanced({
                   >
                     {zh ? '测试' : 'Test'}
                   </Action>
-                  <Action
-                    danger
-                    run={async () => {
-                      if (confirm(zh ? '删除该连接？' : 'Delete connection?')) {
-                        await api.deleteMcpServer(p.id);
-                        reload();
-                      }
-                    }}
+                  <button
+                    type="button"
+                    className="aia-danger"
+                    onClick={() =>
+                      setConfirmState({
+                        title: zh ? `删除 MCP 服务「${p.name}」` : `Delete MCP server "${p.name}"`,
+                        impacts: [
+                          zh ? '将移除该外部 MCP 服务连接及其工具白名单配置' : 'Removes this external MCP server and tool allowlist',
+                          zh ? '正在进行的对话将无法继续调用此 MCP 工具' : 'AI sessions will no longer invoke tools from this server',
+                        ],
+                        danger: true,
+                        confirmLabel: zh ? '确认删除' : 'Delete',
+                        onConfirm: async () => {
+                          await api.deleteMcpServer(p.id);
+                          reload();
+                        },
+                      })
+                    }
                   >
                     {zh ? '删除' : 'Delete'}
-                  </Action>
+                  </button>
                 </div>
               ))}
               {adding && (
@@ -353,6 +381,29 @@ export function Advanced({
           )}
         </Data>
       )}
+      <ConfirmModal
+        open={Boolean(confirmState)}
+        title={confirmState?.title || ''}
+        impacts={confirmState?.impacts || []}
+        danger={confirmState?.danger}
+        confirmLabel={confirmState?.confirmLabel}
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setConfirmState(null);
+        }}
+        onConfirm={async () => {
+          if (!confirmState) return;
+          setConfirmBusy(true);
+          try {
+            await confirmState.onConfirm();
+            setConfirmState(null);
+          } catch (e) {
+            onToast(e instanceof Error ? e.message : String(e));
+          } finally {
+            setConfirmBusy(false);
+          }
+        }}
+      />
     </>
   );
 }

@@ -238,7 +238,7 @@ function Binding({ asset, close }: { asset: Asset; close: () => void }) {
     >
       <p>
         {t(
-          '仅支持此主机已获无人值守授权的只读密钥。关联后，已批准的诊断可在凭据库锁定时运行。',
+          '仅支持此主机已获后台独立运行授权的只读密钥。关联后，已批准的诊断可在凭据库锁定时运行。',
           'Use an unattended read-only key for this host. Approved checks can run with the vault locked.',
         )}
       </p>

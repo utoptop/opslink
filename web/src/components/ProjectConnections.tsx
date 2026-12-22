@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -6,7 +6,6 @@ import {
   ExternalLink,
   GitBranch,
   KeyRound,
-  Loader2,
   LockKeyhole,
   Plus,
   RefreshCw,
@@ -14,8 +13,8 @@ import {
   ShieldCheck,
   Trash2,
   Unplug,
-  X,
 } from 'lucide-react';
+import { Button, ConfirmModal, Input, Modal } from '../ui';
 import {
   date,
   keyType,
@@ -170,7 +169,7 @@ export function GitSources({ config, host, data, busy, act, tell, useKey, secret
             ) : (
               <p className="proj-attention">
                 {t(
-                  '在 opslink.toml 的 [server] 中设置 HTTPS 的 public_url 后可创建 GitHub App。也可在密钥库添加细粒度令牌。',
+                  '在 opslink.toml 的 [server] 中设置 HTTPS 的 public_url 后可创建 GitHub App。也可在部署密钥库添加细粒度令牌。',
                   'Configure an HTTPS [server] public_url in opslink.toml to create an app, or add a fine-grained token in Secrets.',
                 )}
               </p>
@@ -263,7 +262,7 @@ export function GitSources({ config, host, data, busy, act, tell, useKey, secret
             <h3>{t('尚未连接仓库', 'No Git sources yet')}</h3>
             <p>
               {t(
-                '连接 GitHub App，或在密钥库添加 GitHub 令牌。',
+                '连接 GitHub App，或在部署密钥库添加 GitHub 令牌。',
                 'Link a GitHub App or add a GitHub token in Secrets.',
               )}
             </p>
@@ -314,12 +313,14 @@ export function GitSources({ config, host, data, busy, act, tell, useKey, secret
 export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
   const t = useText();
   const [editing, edit] = useState<KeyInfo | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
   const [kind, setKind] = useState<Kind>('github');
-  const form = useRef<HTMLDialogElement>(null);
+  const [removingKey, setRemovingKey] = useState<KeyInfo | null>(null);
+  const [typedName, setTypedName] = useState('');
   function open(item: KeyInfo | null) {
     edit(item);
     setKind(item?.kind || 'github');
-    form.current?.showModal();
+    setModalOpen(true);
   }
   const [query, set] = useState('');
   const rows = data.keys.filter((k) =>
@@ -332,38 +333,26 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
     const label = (fields.elements.namedItem('label') as HTMLInputElement).value.trim();
     const value = token.value;
     token.value = '';
-    form.current?.close();
+    setModalOpen(false);
     void act(async () => {
       await post('/keys', { kind, label, token: value, id: editing?.id, version: editing?.version });
       tell(t('凭据已加密保存', 'Credential saved in the vault'));
     });
   }
   function remove(k: KeyInfo) {
-    const accepted =
-      k.app || k.oauth
-        ? window.confirm(
-            k.label +
-              ' · ' +
-              t(
-                '仅移除本地连接，撤销权限请前往 GitHub。确认断开？',
-                'Disconnect locally? Revoke the grant separately on GitHub.',
-              ),
-          )
-        : window.prompt(
-            t(
-              '仅移除本地密钥，不撤销服务商令牌。输入名称确认',
-              'Type the name to remove the local copy. Provider tokens are not revoked.',
-            ) +
-              ' · ' +
-              k.label,
-          ) === k.label;
-    if (accepted)
-      void act(async () => {
-        await post('/keys/' + encodeURIComponent(k.id), { version: k.version, confirm: k.label }, 'DELETE');
-        tell(t('本地凭据已移除', 'Local credential removed'));
-      });
+    setTypedName('');
+    setRemovingKey(k);
   }
-  useEffect(() => () => form.current?.close(), []);
+  function confirmRemoveKey() {
+    if (!removingKey) return;
+    const k = removingKey;
+    setRemovingKey(null);
+    setTypedName('');
+    void act(async () => {
+      await post('/keys/' + encodeURIComponent(k.id), { version: k.version, confirm: k.label }, 'DELETE');
+      tell(t('本地凭据已移除', 'Local credential removed'));
+    });
+  }
   return (
     <>
       <header className="proj-title">
@@ -455,14 +444,13 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
           </article>
         ))}
       </section>
-      <dialog ref={form} className="proj-dialog" onClose={() => form.current?.querySelector('form')?.reset()}>
-        <form className="proj-box" onSubmit={save} key={editing?.id || 'new'}>
-          <header>
-            <h2>{editing ? t('轮换密钥', 'Rotate key') : t('添加密钥', 'Add key')}</h2>
-            <button type="button" onClick={() => form.current?.close()} aria-label={t('取消', 'Cancel')}>
-              <X />
-            </button>
-          </header>
+      <Modal
+        open={modalOpen}
+        title={editing ? t('轮换部署凭据', 'Rotate deploy credential') : t('添加部署凭据', 'Add deploy credential')}
+        busy={busy}
+        onClose={() => setModalOpen(false)}
+      >
+        <form className="proj-modal-form" onSubmit={save} key={editing?.id || 'new'}>
           <fieldset disabled={busy}>
             <label>
               {t('服务商', 'Provider')}
@@ -471,7 +459,7 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
               </select>
             </label>
             <label>
-              {t('密钥名称', 'Key name')}
+              {t('凭据名称', 'Credential name')}
               <input
                 name="label"
                 required
@@ -498,13 +486,75 @@ export function SecretLibrary({ busy, act, data, tell, useKey }: Props) {
                 'Use a fine-grained token with Contents read on selected repositories. Configure cloud provider credentials under Workspaces → Cloud accounts.',
               )}
             </p>
-            <button type="submit" className="proj-primary">
-              {busy ? <Loader2 className="animate-spin" /> : <LockKeyhole />}
-              {t('加密保存', 'Save encrypted')}
-            </button>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <Button variant="secondary" disabled={busy} onClick={() => setModalOpen(false)}>
+                {t('取消', 'Cancel')}
+              </Button>
+              <Button type="submit" variant="primary" loading={busy} icon={<LockKeyhole size={14} />}>
+                {t('加密保存', 'Save encrypted')}
+              </Button>
+            </div>
           </fieldset>
         </form>
-      </dialog>
+      </Modal>
+      {removingKey && (removingKey.app || removingKey.oauth) && (
+        <ConfirmModal
+          open
+          danger
+          busy={busy}
+          title={t(`断开本地连接「${removingKey.label}」`, `Disconnect "${removingKey.label}"`)}
+          impacts={[
+            t('仅移除 OpsLink 本地保存的连接记录，不会自动撤销 GitHub 端授权', 'Removes the local connection only; revoke the GitHub grant separately if needed'),
+            t('依赖该连接的项目将无法拉取仓库，直到重新授权', 'Projects using this connection cannot pull until reconnected'),
+          ]}
+          confirmLabel={t('确认断开', 'Disconnect')}
+          onCancel={() => setRemovingKey(null)}
+          onConfirm={confirmRemoveKey}
+        />
+      )}
+      {removingKey && !(removingKey.app || removingKey.oauth) && (
+        <Modal
+          open
+          busy={busy}
+          title={t(`移除本地部署凭据「${removingKey.label}」`, `Remove credential "${removingKey.label}"`)}
+          onClose={() => setRemovingKey(null)}
+          footer={
+            <>
+              <Button variant="secondary" disabled={busy} onClick={() => setRemovingKey(null)}>
+                {t('取消', 'Cancel')}
+              </Button>
+              <Button
+                variant="danger-solid"
+                loading={busy}
+                disabled={typedName.trim() !== removingKey.label}
+                onClick={confirmRemoveKey}
+              >
+                {t('确认移除', 'Remove')}
+              </Button>
+            </>
+          }
+        >
+          <div className="ui-impact-box">
+            <strong>{t('影响范围', 'Impact scope')}</strong>
+            <ul>
+              <li>{t('仅移除本地部署密钥库中的凭据，不撤销远端服务商令牌', 'Removes local vault copy only; remote provider token is unchanged')}</li>
+              <li>{t('引用此凭据的部署任务需改选其他有效凭据', 'Deployments referencing this credential must select another credential')}</li>
+            </ul>
+          </div>
+          <label style={{ display: 'grid', gap: 6, marginTop: 12 }}>
+            <span>
+              {t('请输入凭据名称以确认移除：', 'Type the credential name to confirm:')}{' '}
+              <code>{removingKey.label}</code>
+            </span>
+            <Input
+              autoFocus
+              value={typedName}
+              onChange={(e) => setTypedName(e.target.value)}
+              placeholder={removingKey.label}
+            />
+          </label>
+        </Modal>
+      )}
     </>
   );
 }

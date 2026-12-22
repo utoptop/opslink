@@ -39,6 +39,8 @@ const AiWorkspace = lazy(() => import('./components/AiWorkspace').then((m) => ({
 const AiAdminCenter = lazy(() =>
   import('./components/AiAdminCenter').then((m) => ({ default: m.AiAdminCenter })),
 );
+const AccessCenter = lazy(() => import('./components/AccessCenter'));
+const ApprovalCenter = lazy(() => import('./components/ApprovalCenter'));
 import { QuickSwitch } from './components/QuickSwitch';
 import type { FleetSession } from './components/useFleetData';
 import { ThemeLangSwitcher } from './components/ThemeLangSwitcher';
@@ -127,9 +129,20 @@ export function App() {
   }, [toggleSidebar]);
   const [aiRequest, setAiRequest] = useState<{ hostId: string; prompt: string }>();
   const [aiAdminTab, setAiAdminTab] = useState<string>('overview');
+  const [accessWorkspaceFilter, setAccessWorkspaceFilter] = useState<string>('');
+  const [projectsTab, setProjectsTab] = useState<'projects' | 'compose' | 'sources' | 'history' | 'secrets'>('projects');
+  const [pendingApprovals, setPendingApprovals] = useState<number>(0);
   const openAiAdmin = useCallback((tab?: string) => {
     if (tab) setAiAdminTab(tab);
     setMode('ai_admin');
+  }, []);
+  const openAccessCenter = useCallback((wsId = '') => {
+    if (window.innerWidth < 900) setMobileSidebarOpen(false);
+    setSnippetsOpen(false);
+    setShowAgents(false);
+    setQuickPublish(false);
+    setAccessWorkspaceFilter(wsId);
+    setMode('access');
   }, []);
   const [visited, setVisited] = useState<Partial<Record<WorkspaceMode, boolean>>>({});
   useEffect(() => setVisited((old) => (old[mode] ? old : { ...old, [mode]: true })), [mode]);
@@ -157,7 +170,6 @@ export function App() {
   const [snippetsOpen, setSnippetsOpen] = useState(false);
   const [snippetsVersion, bumpSnippets] = useState(0);
   const [showAgents, setShowAgents] = useState(false);
-  const [clientRequest, setClientRequest] = useState(0);
 
   const [testingHostId, setTestingHostId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
@@ -254,34 +266,72 @@ export function App() {
 
   const restored = useRef(false);
   const [ssoMessage, setSsoMessage] = useState('');
-  const [workspaces, setWorkspaces] = useState(false);
-  const isolated = Boolean(workspaces || authStatus?.workspace_only);
+  const isolated = Boolean(authStatus?.workspace_only);
   const isUnlocked = Boolean(authStatus?.authenticated && authStatus?.vault_unlocked && !isolated);
-  useEffect(() => {
-    if (!authStatus?.authenticated) setWorkspaces(false);
-  }, [authStatus?.authenticated]);
   const enterWorkspaces = () => {
-    if (tabs.length) {
-      setConfirmState({
-        title: zh ? '切换到工作空间' : 'Switch to Workspaces',
-        description: zh
-          ? '当前仍有打开的终端标签页，切换后将会关闭这些会话。'
-          : 'You have active terminal tabs that will be closed.',
-        impacts: [
-          zh ? `将关闭 ${tabs.length} 个活动终端标签页` : `${tabs.length} active terminal tab(s) will be closed`,
-          zh ? '未保存的终端前台任务可能中断' : 'Running foreground terminal jobs may be interrupted',
-        ],
-        confirmLabel: zh ? '关闭终端并进入' : 'Close tabs & switch',
-        onConfirm: () => {
-          setMobileSidebarOpen(false);
-          setWorkspaces(true);
-        },
-      });
+    setMobileSidebarOpen(false);
+    setMode('workspaces');
+  };
+
+  // Lightweight pending approvals count for Sidebar badge
+  useEffect(() => {
+    if (!isUnlocked || authStatus?.role !== 'admin') {
+      setPendingApprovals(0);
       return;
     }
-    setMobileSidebarOpen(false);
-    setWorkspaces(true);
-  };
+    let alive = true;
+    const refreshBadge = async () => {
+      try {
+        const [ov, wsIdx, propsList, revList] = await Promise.allSettled([
+          api.requestJson<{ requests?: Array<{ status: string }> }>('/access-center/overview'),
+          api.requestJson<{ spaces?: Array<{ id: string; permissions?: string[] }> }>('/workspaces'),
+          api.listProposals(undefined, 50),
+          api.requestJson<Array<{ decision?: string }>>('/ops/reviews'),
+        ]);
+        let count = 0;
+        if (ov.status === 'fulfilled') {
+          count += (ov.value.requests || []).filter((r) =>
+            ['pending', 'pending_approval', 'queued'].includes(r.status),
+          ).length;
+        }
+        if (wsIdx.status === 'fulfilled') {
+          const spaces = (wsIdx.value.spaces || []).filter(
+            (s) => !s.permissions || s.permissions.includes('plan.read'),
+          );
+          const planResults = await Promise.allSettled(
+            spaces.map((s) =>
+              api.requestJson<{ items?: Array<{ status: string }>; plans?: Array<{ status: string }> }>(
+                `/workspaces/${encodeURIComponent(s.id)}/plans`,
+              ),
+            ),
+          );
+          for (const pr of planResults) {
+            if (pr.status === 'fulfilled') {
+              const rows = pr.value.items || pr.value.plans || [];
+              count += rows.filter((pl) => pl.status === 'pending_approval' || pl.status === 'queued').length;
+            }
+          }
+        }
+        if (propsList.status === 'fulfilled') {
+          count += (propsList.value || []).filter((p) => p.status === 'pending').length;
+        }
+        if (revList.status === 'fulfilled') {
+          count += (revList.value || []).filter((r) => !r.decision).length;
+        }
+        if (alive) setPendingApprovals(count);
+      } catch {
+        // ignore transient badge poll errors
+      }
+    };
+    void refreshBadge();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshBadge();
+    }, 30000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [isUnlocked, authStatus?.role, mode]);
   // A single in-memory preview survives switching pages, never lock or sign-out.
   const fleetSession = useMemo<FleetSession>(
     () => ({ last: null, serverOffset: 0 }),
@@ -299,7 +349,14 @@ export function App() {
       const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming;
       const last = navigation?.type === 'reload' ? sessionStorage.getItem('opslink.view') : null;
       if (location.hash.startsWith('#github=')) setMode('projects');
-      else if (last === 'ai' || last === 'projects') setMode(last);
+      else if (location.hash === '#compose' || last === 'compose') {
+        setProjectsTab('compose');
+        setMode('projects');
+      } else if (location.hash === '#clients') {
+        setMode('access');
+      } else if (last === 'ai' || last === 'projects' || last === 'access' || last === 'workspaces' || last === 'approvals') {
+        setMode(last);
+      }
     }
     if (!isUnlocked) {
       if (restored.current) restored.current = false;
@@ -317,7 +374,6 @@ export function App() {
       setVisited({});
       setHostModalOpen(false);
       setSnippetsOpen(false);
-      setClientRequest(0);
       setEditingHost(null);
       setPendingMismatch(null);
       ++inventoryVersion.current;
@@ -693,7 +749,6 @@ export function App() {
           auth={authStatus}
           refresh={refreshAuth}
           logout={handleLogout}
-          leave={authStatus.workspace_only ? undefined : () => setWorkspaces(false)}
         />
       </Suspense>
     );
@@ -726,26 +781,38 @@ export function App() {
   const titles: Record<WorkspaceMode, string> = {
     ops: zh ? '运维中心' : 'Operations',
     users: zh ? '账号与安全' : 'Identity',
-    compose: 'Docker Compose',
-    projects: zh ? '项目与部署' : 'Projects',
-    hosts: zh ? '主机库' : 'Hosts',
+    compose: zh ? '项目与部署' : 'Projects & Deploy',
+    projects: zh ? '项目与部署' : 'Projects & Deploy',
+    hosts: zh ? '主机' : 'Hosts',
     terminal: t('nav.terminal'),
-    sftp: 'SFTP',
+    sftp: zh ? '文件（SFTP）' : 'Files (SFTP)',
     monitor: zh ? '监控' : 'Monitoring',
     ai: 'AI Copilot',
     ai_admin: zh ? 'AI 管理中心' : 'AI Admin Center',
+    access: zh ? '授权中心' : 'Access Center',
+    workspaces: zh ? '工作空间' : 'Workspaces',
+    approvals: zh ? '审批中心' : 'Approvals',
   };
   const select = (next: WorkspaceMode) => {
     mobileClose();
     if (next === 'monitor') setMonitorHost(null);
-    setClientRequest(0);
+    if (next === 'access') setAccessWorkspaceFilter('');
     setShowAgents(false);
     if (next !== 'terminal') setSnippetsOpen(false);
     setQuickPublish(false);
+    if (next === 'compose') {
+      setProjectsTab('compose');
+      setMode('projects');
+      return;
+    }
+    if (next === 'projects') {
+      setProjectsTab('projects');
+    }
     setMode(next);
   };
   const openProjects = (hostId: string) => {
     setSelectedHostId(hostId || null);
+    setProjectsTab('projects');
     select('projects');
     setQuickPublish(true);
   };
@@ -763,12 +830,12 @@ export function App() {
             <button className="rail-mask" onClick={() => setMobileSidebarOpen(false)} aria-label="Close" />
           )}
           <Sidebar
-            onWorkspace={enterWorkspaces}
             hosts={hosts}
             mode={mode}
             select={select}
             selectedHostId={selectedHostId}
             tabs={tabs.length}
+            pendingApprovals={pendingApprovals}
             authStatus={authStatus}
             close={() => setMobileSidebarOpen(false)}
             onFocusHostTerminal={(h) => {
@@ -834,20 +901,23 @@ export function App() {
           <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
             <Projects
               quick={quickPublish}
+              initialTab={projectsTab}
               hosts={hosts}
               selected={selectedHostId}
               onCompose={(id) => {
                 setSelectedHostId(id);
-                select('compose');
+                setProjectsTab('compose');
+                setMode('projects');
               }}
             />
           </Suspense>
         )}
-        {(mode === 'ops' || mode === 'users' || mode === 'compose') && (
+        {(mode === 'ops' || mode === 'users') && (
           <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
             <Operations
-              key={mode === 'users' ? 'users-' + clientRequest : mode}
-              openClients={clientRequest > 0}
+              key={mode}
+              onOpenAccessCenter={() => openAccessCenter('')}
+              onOpenApprovals={() => select('approvals')}
               onProjects={openProjects}
               mode={mode}
               hosts={hosts}
@@ -861,6 +931,32 @@ export function App() {
               refresh={() => void refreshAuth()}
             />
           </Suspense>
+        )}
+        {mode === 'workspaces' && (
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
+              <Workspaces
+                embedded
+                key={authStatus.username}
+                auth={authStatus}
+                refresh={refreshAuth}
+                logout={handleLogout}
+                onOpenAccessCenter={openAccessCenter}
+                onOpenApprovals={() => select('approvals')}
+              />
+            </Suspense>
+          </div>
+        )}
+        {mode === 'approvals' && (
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
+              <ApprovalCenter
+                hosts={hosts}
+                onCountChange={setPendingApprovals}
+                onNavigate={(target) => select(target)}
+              />
+            </Suspense>
+          </div>
         )}
         {mode === 'hosts' && (
           <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
@@ -983,6 +1079,7 @@ export function App() {
                 request={aiRequest}
                 onToast={showToast}
                 onOpenAiAdmin={openAiAdmin}
+                onOpenApprovals={() => select('approvals')}
               />
             </Suspense>
           )}
@@ -993,6 +1090,18 @@ export function App() {
             <AiAdminCenter initialTab={aiAdminTab} onToast={showToast} />
           </Suspense>
         )}
+
+        {mode === 'access' && (
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
+              <AccessCenter
+                hosts={hosts}
+                initialWorkspaceId={accessWorkspaceFilter}
+                onOpenApprovals={() => select('approvals')}
+              />
+            </Suspense>
+          </div>
+        )}
       </div>
 
       {finder !== null && (
@@ -1002,16 +1111,6 @@ export function App() {
           close={() => setFinder(null)}
           change={select}
           openSnippets={showSnippets}
-          openClients={
-            authStatus.role === 'admin'
-              ? () => {
-                  mobileClose();
-                  setSnippetsOpen(false);
-                  setClientRequest((n) => n + 1);
-                  setMode('users');
-                }
-              : undefined
-          }
           terminalOnly={finder !== 'switch'}
           connect={
             finder === 'switch' ? focusOrOpenDefaultTerminal : (host) => openTerminalForHost(host, finder)

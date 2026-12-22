@@ -331,8 +331,32 @@ pub(super) async fn submit(st: &AppState, k: &Key, op: &str, args: Value) -> App
   let n:i64=tx.query_row("SELECT count(*) FROM client_requests WHERE key_id=? AND (status IN ('pending','running') OR created>=unixepoch()-60)",[&kid],|r|r.get(0))?;
   if n>=16 || tx.query_row("SELECT count(*) FROM client_requests WHERE status='running' OR (host_id=? AND status='pending')",[&host],|r|r.get::<_,i64>(0))?>=64{return Err(limit())}
   if tx.query_row("SELECT count(*) FROM client_requests WHERE host_id=? AND status='running'",[&host],|r|r.get::<_,i64>(0))?>=8{return Err(limit())}
-  // A request begun before Turbo was enabled remains subject to approval.
-  let mode=if key.direct {"direct"} else if key.turbo_until.is_some() && key.turbo_until==initial_turbo && key.turbo_epoch.as_ref()==Some(&initial_epoch) {"turbo"} else {"approval"};
+  // Enforce high-risk host guardrails when Access Center profile is active.
+  let guardrail_hit = if key.profile.has_profile {
+      access_center::match_host_guardrail(&key.profile.guardrails, &op, &args)
+  } else {
+      None
+  };
+  let mode = match guardrail_hit {
+      Some((gname, access_center::GuardrailPolicy::Deny)) => {
+          return Err(access_center::guardrail_denied_error(gname, &op));
+      }
+      Some((_, access_center::GuardrailPolicy::Approval)) => "approval",
+      Some((_, access_center::GuardrailPolicy::Allow)) => "direct",
+      None => {
+          // A request begun before Turbo was enabled remains subject to approval.
+          if key.direct {
+              "direct"
+          } else if key.turbo_until.is_some()
+              && key.turbo_until == initial_turbo
+              && key.turbo_epoch.as_ref() == Some(&initial_epoch)
+          {
+              "turbo"
+          } else {
+              "approval"
+          }
+      }
+  };
   tx.execute("INSERT INTO client_requests(id,key_id,request_id,host_id,tool,digest,stamp,payload,status,mode,generation,svc) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)",params![new_id,kid,r,host,op,hash,stamp,payload,mode,generation,svc])?;
   tx.execute("INSERT INTO client_output_links(task_id,grant_id)
     SELECT ?,grant_id FROM client_result_grants WHERE key_id=? AND host_id=?",params![new_id,kid,host])?;
@@ -366,6 +390,8 @@ pub(super) async fn submit_cloud(
         .is_some_and(|e| !e.is_empty() && !e.starts_with("svc-"));
     let scoped = if web_unlocked {
         st.clone()
+    } else if k.profile.has_profile && k.profile.run_mode == "manual" {
+        return Err(crate::security::unattended::manual_mode_locked());
     } else if plan.delegated {
         crate::security::unattended::cloud_scope(st, &k.id, &plan.account_id).await?
     } else {
@@ -374,10 +400,19 @@ pub(super) async fn submit_cloud(
     let host = format!("cloud:{}", plan.account_id);
     let req = arg(&args, "request_id").to_string();
     let high_risk = plan.is_high_risk;
+    let delete_policy = plan.delete_policy.clone();
     let stamp = format!(
         "{}:{}",
         plan.stamp,
-        if high_risk { "high_risk" } else { "normal" }
+        if high_risk {
+            if delete_policy == "allow" {
+                "high_risk_allow"
+            } else {
+                "high_risk"
+            }
+        } else {
+            "normal"
+        }
     );
     let id = Uuid::new_v4().to_string();
     let payload = scoped
@@ -443,7 +478,20 @@ pub(super) async fn submit_cloud(
                 {
                     return Err(limit());
                 }
-                let mode = if !high_risk || key.direct {
+                let mode = if !high_risk {
+                    "direct"
+                } else if key.profile.has_profile {
+                    match delete_policy.as_str() {
+                        "allow" => "direct",
+                        "deny" => {
+                            return Err(access_center::guardrail_denied_error(
+                                "delete_cloud",
+                                "cloud_api_call",
+                            ));
+                        }
+                        _ => "approval",
+                    }
+                } else if key.direct {
                     "direct"
                 } else if key.turbo_until.is_some()
                     && key.turbo_until == initial_turbo
@@ -634,11 +682,12 @@ fn claim_with_details(
     let key = current(tx, &r.kid, r.generation, r.serial)?;
     let cloud_auto_direct = r.tool == "cloud_api_call"
         && key.allows("cloud.write")
-        && !r.stamp.ends_with(":high_risk");
+        && (!r.stamp.ends_with(":high_risk"));
+    let guardrail_allow_direct = key.profile.has_profile && r.mode == "direct";
     let authorized = match r.mode.as_str() {
-        "direct" => direct && (key.direct || cloud_auto_direct),
+        "direct" => direct && (key.direct || cloud_auto_direct || guardrail_allow_direct),
         "turbo" => direct && key.turbo_until.is_some(),
-        "approval" => !direct && (!key.direct || r.tool == "cloud_api_call"),
+        "approval" => !direct,
         _ => false,
     };
     r.turbo_until = key.turbo_until;
@@ -830,13 +879,13 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
     if r.tool == "cloud_api_call" {
         let expected_host = format!("cloud:{}", arg(&args, "account_id"));
         let (expected_stamp, risk_tag) = r.stamp.rsplit_once(':').ok_or_else(stale)?;
-        if r.host != expected_host || !matches!(risk_tag, "high_risk" | "normal") {
+        if r.host != expected_host || !matches!(risk_tag, "high_risk" | "high_risk_allow" | "normal") {
             return Err(stale());
         }
         let (generation, serial) = (r.generation, r.serial);
         let id = r.kid.clone();
         let args_check = args.clone();
-        let (k, plan) = st
+        let (k, ctx, plan) = st
             .db
             .with_conn(move |c| {
                 let k = current(c, &id, generation, serial)?;
@@ -844,16 +893,14 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
                     return Err(unauthorized());
                 }
                 catalog::check_write(&k, "cloud_api_call", &args_check)?;
-                let plan = crate::api::workspaces::prepare_cloud_call(
-                    c,
-                    &k.owner,
-                    false,
-                    &args_check,
-                )?;
-                Ok((k, plan))
+                let ctx = k.cloud_context();
+                let plan =
+                    crate::api::workspaces::prepare_cloud_call_v2(c, &ctx, &args_check)?;
+                Ok((k, ctx, plan))
             })
             .await?;
-        if plan.stamp != expected_stamp || plan.is_high_risk != (risk_tag == "high_risk") {
+        let was_high_risk = matches!(risk_tag, "high_risk" | "high_risk_allow");
+        if plan.stamp != expected_stamp || plan.is_high_risk != was_high_risk {
             return Err(stale());
         }
         if r.mode == "turbo"
@@ -868,10 +915,9 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
         } else if st.vault.epoch().await.as_deref() != Some(epoch) {
             return Err(AppError::VaultLocked);
         }
-        let result = crate::api::workspaces::execute_cloud_call(
+        let result = crate::api::workspaces::execute_cloud_call_v2(
             st,
-            &k.owner,
-            false,
+            &ctx,
             &args,
             Some(expected_stamp),
         )

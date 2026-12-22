@@ -45,11 +45,22 @@ type Props = {
   logout: () => Promise<void>;
   refresh: () => Promise<AuthStatus | null>;
   leave?: () => void;
+  embedded?: boolean;
+  onOpenAccessCenter?: (wsId: string) => void;
+  onOpenApprovals?: () => void;
 };
 type Index = { spaces: Space[]; username: string; workspace_only: boolean };
 type View = 'overview' | 'inventory' | 'graph' | 'cloud' | 'members' | 'keys' | 'plans' | 'events' | 'audit';
 
-export default function Workspaces({ auth, logout, refresh, leave }: Props) {
+export default function Workspaces({
+  auth,
+  logout,
+  refresh,
+  leave,
+  embedded = false,
+  onOpenAccessCenter,
+  onOpenApprovals,
+}: Props) {
   const t = useText();
   const [revision, inc] = useState(0);
   const [liveRevision, restart] = useState(0);
@@ -94,7 +105,7 @@ export default function Workspaces({ auth, logout, refresh, leave }: Props) {
   const space = data && data.id === current?.id ? data : undefined;
   const can = (p: string) => Boolean(space?.permissions.includes(p));
   const context: Workspace | undefined = space
-    ? { space, url, can, auth, reload, revision, liveRevision, accessLost }
+    ? { space, url, can, auth, reload, revision, liveRevision, accessLost, onOpenAccessCenter, onOpenApprovals }
     : undefined;
   function switchSpace(id: string) {
     block(false);
@@ -110,7 +121,7 @@ export default function Workspaces({ auth, logout, refresh, leave }: Props) {
     ['cloud', Cloud, t('云账户', 'Cloud accounts'), 'cloud.read'],
     ['plans', GitPullRequest, t('变更与审批', 'Change plans'), 'plan.read'],
     ['members', Users, t('成员与角色', 'Membership'), 'team.manage'],
-    ['keys', KeyRound, t('服务与密钥', 'Service keys'), 'keys.manage'],
+    ['keys', KeyRound, t('客户端密钥', 'Client keys'), 'keys.manage'],
     ['events', Waypoints, t('事件流', 'Events'), 'events.read'],
     ['audit', History, t('审计记录', 'Audit log'), 'audit.read'],
   ];
@@ -144,91 +155,146 @@ export default function Workspaces({ auth, logout, refresh, leave }: Props) {
   const personal = space?.kind === 'personal';
   const admin = auth.role === 'admin' && !auth.workspace_only;
   return (
-    <div className="ws">
-      <header className="ws-top">
-        <Brand />
-        <div className="ws-row">
-          {leave && !index?.workspace_only && (
-            <button onClick={leave}>
-              <ArrowLeft size={15} />
-              {t('返回控制台', 'Console')}
-            </button>
-          )}
-          <ThemeLangSwitcher compact />
-          <button
-            aria-label={t('退出登录', 'Sign out')}
-            title={auth.username}
-            onClick={() => void logout().catch(() => failed(true))}
-          >
-            <LogOut size={16} />
-            <span className="ws-wide">{auth.username}</span>
-          </button>
-        </div>
-      </header>
-      <aside className="ws-aside">
-        <div className="ws-context">
-          <select
-            value={current?.id || ''}
-            aria-label={t('切换工作空间', 'Switch workspace')}
-            onChange={(e) => switchSpace(e.target.value)}
-          >
-            {match &&
-              index.spaces.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.kind === 'personal' ? t('个人 · ', 'Personal · ') : s.organization + ' / '}
-                  {s.name}
-                </option>
-              ))}
-            {!current && <option value="">{t('工作空间', 'Workspaces')}</option>}
-          </select>
+    <div className={embedded ? 'ws ws-embedded' : 'ws'}>
+      {!embedded && (
+        <header className="ws-top">
+          <Brand />
           <div className="ws-row">
-            {admin && (
-              <button onClick={() => show('create')}>
-                <Plus size={14} />
-                {t('新建团队', 'New team')}
+            {leave && !index?.workspace_only && (
+              <button onClick={leave}>
+                <ArrowLeft size={15} />
+                {t('返回控制台', 'Console')}
               </button>
             )}
-            <button onClick={() => show('join')}>{t('接受邀请', 'Join team')}</button>
-          </div>
-        </div>
-        <nav ref={navigation} aria-label={t('工作空间导航', 'Workspace navigation')}>
-          {allowed.map(([v, Icon, label]) => (
-            <button key={v} onClick={() => go(v)} aria-current={selected === v ? 'page' : undefined}>
-              <Icon size={17} />
-              {label}
+            <ThemeLangSwitcher compact />
+            <button
+              aria-label={t('退出登录', 'Sign out')}
+              title={auth.username}
+              onClick={() => void logout().catch(() => failed(true))}
+            >
+              <LogOut size={16} />
+              <span className="ws-wide">{auth.username}</span>
             </button>
-          ))}
-        </nav>
-        <div className="ws-id">
-          <ShieldCheck size={17} />
-          <div>
-            <strong>{auth.username}</strong>
-            <p>{space?.role || '—'}</p>
           </div>
+        </header>
+      )}
+      {embedded ? (
+        <div className="ws-embedded-bar">
+          <div className="ws-embedded-switcher">
+            <select
+              value={current?.id || ''}
+              aria-label={t('切换工作空间', 'Switch workspace')}
+              onChange={(e) => switchSpace(e.target.value)}
+            >
+              {match &&
+                index.spaces.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.kind === 'personal' ? t('个人 · ', 'Personal · ') : s.organization + ' / '}
+                    {s.name}
+                  </option>
+                ))}
+              {!current && <option value="">{t('工作空间', 'Workspaces')}</option>}
+            </select>
+            <div className="ws-row">
+              {admin && (
+                <button type="button" onClick={() => show('create')}>
+                  <Plus size={14} />
+                  {t('新建团队', 'New team')}
+                </button>
+              )}
+              <button type="button" onClick={() => show('join')}>
+                {t('接受邀请', 'Join team')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  block(false);
+                  reload();
+                  void refresh();
+                }}
+              >
+                <RefreshCw size={14} />
+                {t('刷新', 'Refresh')}
+              </button>
+            </div>
+          </div>
+          <nav ref={navigation} className="ws-embedded-nav" aria-label={t('工作空间导航', 'Workspace navigation')}>
+            {allowed.map(([v, Icon, label]) => (
+              <button type="button" key={v} onClick={() => go(v)} aria-current={selected === v ? 'page' : undefined}>
+                <Icon size={15} />
+                {label}
+              </button>
+            ))}
+          </nav>
         </div>
-      </aside>
+      ) : (
+        <aside className="ws-aside">
+          <div className="ws-context">
+            <select
+              value={current?.id || ''}
+              aria-label={t('切换工作空间', 'Switch workspace')}
+              onChange={(e) => switchSpace(e.target.value)}
+            >
+              {match &&
+                index.spaces.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.kind === 'personal' ? t('个人 · ', 'Personal · ') : s.organization + ' / '}
+                    {s.name}
+                  </option>
+                ))}
+              {!current && <option value="">{t('工作空间', 'Workspaces')}</option>}
+            </select>
+            <div className="ws-row">
+              {admin && (
+                <button onClick={() => show('create')}>
+                  <Plus size={14} />
+                  {t('新建团队', 'New team')}
+                </button>
+              )}
+              <button onClick={() => show('join')}>{t('接受邀请', 'Join team')}</button>
+            </div>
+          </div>
+          <nav ref={navigation} aria-label={t('工作空间导航', 'Workspace navigation')}>
+            {allowed.map(([v, Icon, label]) => (
+              <button key={v} onClick={() => go(v)} aria-current={selected === v ? 'page' : undefined}>
+                <Icon size={17} />
+                {label}
+              </button>
+            ))}
+          </nav>
+          <div className="ws-id">
+            <ShieldCheck size={17} />
+            <div>
+              <strong>{auth.username}</strong>
+              <p>{space?.role || '—'}</p>
+            </div>
+          </div>
+        </aside>
+      )}
       <main key={selected + scope}>
         <div className="ws-wrap">
-          <div className="ws-head">
-            <div>
-              <p className="ws-breadcrumb">
-                {personal ? t('个人空间', 'Personal') : space?.organization || 'OpsLink'}
-                <span>/</span>
-                {space?.name || t('工作空间', 'Workspaces')}
-              </p>
-              <h1>{heading}</h1>
+          {!embedded && (
+            <div className="ws-head">
+              <div>
+                <p className="ws-breadcrumb">
+                  {personal ? t('个人空间', 'Personal') : space?.organization || 'OpsLink'}
+                  <span>/</span>
+                  {space?.name || t('工作空间', 'Workspaces')}
+                </p>
+                <h1>{heading}</h1>
+              </div>
+              <button
+                onClick={() => {
+                  block(false);
+                  reload();
+                  void refresh();
+                }}
+              >
+                <RefreshCw size={14} />
+                {t('刷新', 'Refresh')}
+              </button>
             </div>
-            <button
-              onClick={() => {
-                block(false);
-                reload();
-                void refresh();
-              }}
-            >
-              <RefreshCw size={14} />
-              {t('刷新', 'Refresh')}
-            </button>
-          </div>
+          )}
           {signout && (
             <ErrorBanner
               message={t('退出失败，请检查连接并重试。', 'Sign-out failed. Check your connection and retry.')}

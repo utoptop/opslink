@@ -34,15 +34,15 @@ export function HostKeyAlertModal({ mismatch, onClose, onAccepted }: HostKeyAler
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="surface-modal w-full max-w-xl rounded-2xl border-rose-500/50">
-        <div className="flex items-start justify-between rounded-t-2xl border-b border-rose-500/30 bg-rose-500/10 px-6 py-4">
+      <div className="surface-modal w-full max-w-xl rounded-2xl border-danger">
+        <div className="flex items-start justify-between rounded-t-2xl border-b border-danger bg-danger-soft px-6 py-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-500/20 text-rose-400">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-danger-soft text-danger">
               <ShieldAlert className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-rose-400">{t('hostKey.title')}</h2>
-              <p className="text-xs text-rose-300/90">
+              <h2 className="text-base font-semibold text-danger">{t('hostKey.title')}</h2>
+              <p className="text-xs text-danger">
                 {t('hostKey.blockedDesc', { addr: `${mismatch.hostname}:${mismatch.port}` })}
               </p>
             </div>
@@ -60,22 +60,22 @@ export function HostKeyAlertModal({ mismatch, onClose, onAccepted }: HostKeyAler
               <div className="mb-1 text-[11px] font-medium text-muted">
                 {t('hostKey.expected', { algo: mismatch.expected_algorithm })}
               </div>
-              <div className="font-mono-code break-all rounded-lg bg-input px-2.5 py-1.5 text-emerald-400">
+              <div className="font-mono-code break-all rounded-lg bg-input px-2.5 py-1.5 text-success">
                 {mismatch.expected_fingerprint}
               </div>
             </div>
             <div>
-              <div className="mb-1 text-[11px] font-medium text-rose-400">
+              <div className="mb-1 text-[11px] font-medium text-danger">
                 {t('hostKey.presented', { algo: mismatch.presented_algorithm })}
               </div>
-              <div className="font-mono-code break-all rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-rose-400 ring-1 ring-rose-500/30">
+              <div className="font-mono-code break-all rounded-lg bg-danger-soft px-2.5 py-1.5 text-danger ring-1 ring-danger">
                 {mismatch.presented_fingerprint}
               </div>
             </div>
           </div>
 
           {error && (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-400">
+            <div className="rounded-xl border border-danger bg-danger-soft px-3 py-2 text-danger">
               {error}
             </div>
           )}
@@ -93,7 +93,7 @@ export function HostKeyAlertModal({ mismatch, onClose, onAccepted }: HostKeyAler
             type="button"
             disabled={busy}
             onClick={handleAccept}
-            className="rounded-xl bg-rose-500 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-60"
+            className="rounded-xl bg-danger px-4 py-2 text-xs font-semibold text-white hover-bg-danger disabled:opacity-60"
           >
             {busy ? t('hostKey.updating') : t('hostKey.acceptAndRetry')}
           </button>

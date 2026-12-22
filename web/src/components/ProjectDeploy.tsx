@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { HostDto } from '../types';
 import { BranchPicker, RepositoryPicker } from './RepositoryPicker';
+import { ConfirmModal } from '../ui';
 import {
   date,
   keyType,
@@ -570,6 +571,7 @@ export function Releases({
 }: LogProps) {
   const t = useText();
   const [expanded, expand] = useState<string | undefined>(focus);
+  const [reviewingRelease, setReviewingRelease] = useState<Release | null>(null);
   const [query, set] = useState('');
   const [filter, show] = useState('');
   const [limit, count] = useState(compact ? 5 : 20);
@@ -676,23 +678,7 @@ export function Releases({
                     </button>
                   )}
                   {r.status === 'unknown' ? (
-                    <button
-                      disabled={busy}
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            t(
-                              '已在目标主机核实此次部署？确认后允许重新预览。',
-                              'Have you verified this release on the host?',
-                            ),
-                          )
-                        )
-                          void act(async () => {
-                            await post('/' + r.id + '/review', { confirm: r.repo });
-                            tell(t('已记录人工核实', 'Review recorded'));
-                          });
-                      }}
-                    >
+                    <button disabled={busy} onClick={() => setReviewingRelease(r)}>
                       {t('标记已核实', 'Mark reviewed')}
                     </button>
                   ) : (
@@ -719,6 +705,32 @@ export function Releases({
           {t('加载更多', 'Load more')}
         </button>
       )}
+      <ConfirmModal
+        open={Boolean(reviewingRelease)}
+        busy={busy}
+        title={t('确认已在主机核实此发布', 'Confirm release verified on host')}
+        impacts={
+          reviewingRelease
+            ? [
+                `${t('仓库与提交', 'Repo & commit')}: ${reviewingRelease.repo} @ ${reviewingRelease.revision.slice(0, 12)}`,
+                t('标记核实后将解除未知状态锁定，允许重新发起部署预览', 'Clears the unknown-state lock and re-enables deployment previews'),
+              ]
+            : []
+        }
+        confirmLabel={t('确认已核实', 'Mark reviewed')}
+        onCancel={() => {
+          if (!busy) setReviewingRelease(null);
+        }}
+        onConfirm={() => {
+          if (!reviewingRelease) return;
+          const r = reviewingRelease;
+          setReviewingRelease(null);
+          void act(async () => {
+            await post('/' + r.id + '/review', { confirm: r.repo });
+            tell(t('已记录人工核实', 'Review recorded'));
+          });
+        }}
+      />
     </section>
   );
 }

@@ -30,11 +30,11 @@ pub(in crate::api) async fn verify(
         let key=current(c,&kid,generation,serial)?;
         if key.owner!=actor || key.generation!=generation || !key.host(&target)
             || !catalog::allowed(&key,tool) || at.starts_with("svc-")!=svc {return Err(denied())}
-        match mode.as_str(){
-            "direct" if key.direct=>(),
-            "approval" if !key.direct=>(),
-            "turbo" if key.turbo_until.is_some() && key.turbo_epoch.as_ref()==Some(&at)=>(),
-            _=>return Err(denied()),
+        match mode.as_str() {
+            "direct" if key.direct || key.profile.has_profile => (),
+            "approval" if !key.direct || key.profile.has_profile => (),
+            "turbo" if key.turbo_until.is_some() && key.turbo_epoch.as_ref() == Some(&at) => (),
+            _ => return Err(denied()),
         }
         Ok(kid)
     }).await?;

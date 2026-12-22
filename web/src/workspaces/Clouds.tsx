@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Cloud, Plus, Share2 } from 'lucide-react';
+import { ArrowUpRight, Cloud, Plus, RefreshCw, Share2 } from 'lucide-react';
 import {
   Form,
   Sheet,
@@ -18,7 +18,7 @@ import {
   type Space,
 } from './shared';
 import { request } from '../lib/api';
-import { Button, EmptyState, Pagination, SearchInput, Select } from '../ui';
+import { Button, EmptyState, ErrorBanner, Pagination, SearchInput, Select, useToast } from '../ui';
 
 type Provider = {
   provider: string;
@@ -138,7 +138,7 @@ function CfVerifyPanel({ result }: { result: CfVerifyResult }) {
             </p>
           )}
           {tok.detail && (
-            <p style={{ margin: '0.25rem 0 0', color: 'var(--danger, #e5534b)' }}>{tok.detail}</p>
+            <p className="ws-error-text">{tok.detail}</p>
           )}
         </div>
       )}
@@ -251,12 +251,19 @@ function Items({ account, close }: { account: Account; close: () => void }) {
   );
 }
 export function Clouds() {
-  const { url, auth, can, space, reload } = useWorkspace();
+  const { url, auth, can, space, reload, onOpenAccessCenter } = useWorkspace();
   const t = useText();
+  const toast = useToast();
   const catalog = useRead<Catalog>('/cloud');
   const data = catalog?.data;
   const [dialog, show] = useState<{ account?: Account; action: string; targetWs?: string }>();
-  const [service, delegate] = useState('');
+  const [rotateReseal, setRotateReseal] = useState<{
+    accountId: string;
+    accountName: string;
+    ownerWs: string;
+    affectedKeys: Array<{ key_kind: string; key_id: string; workspace_id: string; name: string; hint: string }>;
+  } | null>(null);
+  const [resealBusy, setResealBusy] = useState(false);
   const [vendor, select] = useState('cloudflare');
   const [cfTokenType, setCfTokenType] = useState<'user' | 'account'>('user');
   const [cfTestBusy, setCfTestBusy] = useState(false);
@@ -317,20 +324,18 @@ export function Clouds() {
     create: t('添加云账户', 'Add account'),
     test: t('测试 Token 与权限', 'Test token & permissions'),
     sync: t('验证并同步', 'Verify & sync'),
-    grant: t('开启独立调用', 'Enable unattended'),
-    revoke: t('关闭独立调用', 'Disable unattended'),
     share: t('跨空间共享', 'Share to workspace'),
     unshare: t('取消共享', 'Unshare'),
     disable: t('停用', 'Disable'),
     enable: t('启用', 'Enable'),
-    rotate: t('更新凭证', 'Rotate credentials'),
+    rotate: t('更新凭据', 'Rotate credentials'),
     rename: t('重命名', 'Rename'),
     remove: t('移除', 'Remove'),
   };
   const capabilities: Record<string, string> = {
     zones: t('区域', 'Zones'),
     dns: 'DNS',
-    scp_instances: t('SCP 服务器', 'SCP servers'),
+    scp_instances: t('SCP 主机', 'SCP servers'),
     instances: t('实例', 'Instances'),
     attached_networks: t('关联网络', 'Attached networks'),
     r2: 'R2',
@@ -346,16 +351,8 @@ export function Clouds() {
       'Verifies (1) token validity via the matching endpoint and (2) actual Zones/DNS/R2 read permissions without changing resources.',
     ),
     sync: t(
-      '使用此账户读取云端资源并更新本地清单。此操作会产生云 API 调用。',
+      '使用此云账户读取云端资源并更新本地清单。此操作会产生云 API 调用。',
       'Read provider resources and update local inventory. This makes real API calls.',
-    ),
-    grant: t(
-      '开启后，已明确授权的客户端 API Key（olk_ / ows_）在网页退出、保险库锁定及容器重启后仍可由服务端独立解密并执行云 API 调用（严格限定在授权范围内）。',
-      'Allows explicitly authorized API keys (olk_ / ows_) to execute cloud API calls after web logout, vault lock, or container restart.',
-    ),
-    revoke: t(
-      '关闭此账户的后台独立调用授权，不影响手动解锁后的操作。',
-      'Withdraw unattended delegation for this cloud account.',
     ),
     share: t(
       '仅以引用方式授权目标工作空间访问此云账户，不复制存储密钥。目标工作空间必须同时具备 cloud.manage 权限。',
@@ -366,12 +363,15 @@ export function Clouds() {
       'The target workspace will immediately lose access to this shared cloud account.',
     ),
     remove: t(
-      '将移除此账户、所有跨空间引用及相关本地缓存。云端资源不会删除。',
+      '将移除此云账户、所有跨空间引用及相关本地缓存。云端资源不会删除。',
       'Remove this account, its cross-workspace references, and local cache. Cloud resources are unchanged.',
     ),
-    disable: t('停用后此账户将无法同步或被 API 调用。', 'Disabling this account blocks sync and API calls.'),
-    enable: t('允许此账户再次被同步与调用。', 'Allow sync and API calls for this account again.'),
-    rotate: t('更新后原有独立调用授权需要重新确认。', 'Review unattended access again after rotation.'),
+    disable: t('停用后此云账户将无法同步或被 API 调用。', 'Disabling this account blocks sync and API calls.'),
+    enable: t('允许此云账户再次被同步与调用。', 'Allow sync and API calls for this account again.'),
+    rotate: t(
+      '更新凭据后，授权中心中关联的后台独立运行密钥将提示一键重新签发托付副本。',
+      'After rotating credentials, you can re-seal affected unattended keys in one click or review them in Access Center.',
+    ),
   };
   const region: Record<string, string> = {
     cloudflare: '32 位十六进制 Account ID（非 Token ID）',
@@ -396,7 +396,6 @@ export function Clouds() {
   };
   const close = () => {
     show(undefined);
-    delegate('');
     setServerPanel(false);
     setCfTokenType('user');
     setCfTestResult(null);
@@ -460,9 +459,6 @@ export function Clouds() {
           action,
           version: account.version,
           ...(action === 'rename' ? { name } : {}),
-          ...(action === 'grant' && service
-            ? { service_id: service, interval_secs: Number(f.get('interval_secs')) }
-            : {}),
           ...(action === 'rotate' ? { ...secrets, ...(isCf ? { account_id: cfAccountId } : {}) } : {}),
           ...(action === 'share'
             ? {
@@ -484,9 +480,73 @@ export function Clouds() {
           ...secrets,
         });
   }
+  async function runOneClickReseal() {
+    if (!rotateReseal || resealBusy) return;
+    setResealBusy(true);
+    try {
+      const res = await request<{ ok: boolean; resealed: number }>('/access-center/cloud-reseal', {
+        method: 'POST',
+        body: JSON.stringify({
+          owner_ws: rotateReseal.ownerWs,
+          account_id: rotateReseal.accountId,
+        }),
+      });
+      toast.push(
+        t(
+          `已为 ${res.resealed} 个后台独立运行密钥重新签发云托付`,
+          `Re-sealed unattended delegation for ${res.resealed} key(s)`,
+        ),
+        'success',
+      );
+      setRotateReseal(null);
+      reload();
+    } catch (err) {
+      toast.push(err instanceof Error ? err.message : String(err), 'danger');
+    } finally {
+      setResealBusy(false);
+    }
+  }
   return (
     <>
       <Notice snapshot={catalog} />
+      {rotateReseal && (
+        <section className="ws-card ws-reseal-banner" role="status">
+          <ErrorBanner
+            tone="warning"
+            title={t(
+              `云账户「${rotateReseal.accountName}」凭据已更新 · ${rotateReseal.affectedKeys.length} 个后台独立运行密钥待重签托付`,
+              `Rotated "${rotateReseal.accountName}" · ${rotateReseal.affectedKeys.length} unattended key(s) need re-sealing`,
+            )}
+            message={
+              t('受影响密钥：', 'Affected keys: ') +
+              rotateReseal.affectedKeys.map((k) => `${k.name}${k.hint ? ` (${k.hint}…)` : ''}`).join(' · ')
+            }
+            onDismiss={() => setRotateReseal(null)}
+          />
+          <div className="ws-row" style={{ marginTop: 10 }}>
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<RefreshCw size={14} />}
+              loading={resealBusy}
+              disabled={!auth.vault_unlocked}
+              onClick={() => void runOneClickReseal()}
+            >
+              {t('一键重新签发后台托付', 'Re-seal unattended delegation')}
+            </Button>
+            {onOpenAccessCenter && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<ArrowUpRight size={14} />}
+                onClick={() => onOpenAccessCenter(rotateReseal.affectedKeys[0]?.workspace_id || space.id)}
+              >
+                {t('前往授权中心复核', 'Review in Access Center')}
+              </Button>
+            )}
+          </div>
+        </section>
+      )}
       {data && (
         <>
           <section className="ws-card">
@@ -495,23 +555,31 @@ export function Clouds() {
                 <Cloud size={19} />
                 {t('云服务中心与 API 网关', 'Cloud service center & API gateway')}
               </h2>
-              {manage && (
-                <button
-                  className="ws-primary"
-                  disabled={!space.groups.length || !auth.vault_unlocked}
-                  onClick={() => show({ action: 'create' })}
-                >
-                  <Plus size={15} />
-                  {labels.create}
-                </button>
-              )}
+              <div className="ws-row">
+                {onOpenAccessCenter && (
+                  <button type="button" onClick={() => onOpenAccessCenter(space.id)}>
+                    <ArrowUpRight size={15} />
+                    {t('去授权中心分配调用权限', 'Manage key access')}
+                  </button>
+                )}
+                {manage && (
+                  <button
+                    className="ws-primary"
+                    disabled={!space.groups.length || !auth.vault_unlocked}
+                    onClick={() => show({ action: 'create' })}
+                  >
+                    <Plus size={15} />
+                    {labels.create}
+                  </button>
+                )}
+              </div>
             </div>
             <p>
               {manage && (!space.groups.length || !auth.vault_unlocked)
                 ? t('请先创建资源组并解锁凭据库。', 'Create a group and unlock the vault first.')
                 : t(
-                    '所有上游云厂商（Cloudflare、阿里云、腾讯云、Netcup）统一在此管理；跨工作空间共享采用引用授权不重复存储密钥，开启「独立调用」后支持无网页会话与容器重启后执行。',
-                    'Manage all cloud providers (Cloudflare, Aliyun, Tencent, Netcup) here. Cross-workspace sharing uses reference links without duplicating credentials, and unattended mode survives vault lock & restarts.',
+                    '此页面仅负责云凭据本身（添加、验活、同步、跨空间引用共享、轮换、停用与删除）。客户端 API Key 对云账户的读写/删除权限与后台独立运行托付，请在「授权中心」按密钥统一配置。',
+                    'Manage cloud credentials here (add, verify, sync, cross-workspace share, rotate, disable/remove). Configure per-key permissions and unattended delegation in the Access Center.',
                   )}
             </p>
             <div className="ws-tiles">
@@ -528,7 +596,7 @@ export function Clouds() {
               icon={<Cloud size={22} />}
               title={t('还没有接入云账户', 'No cloud accounts connected')}
               description={t(
-                '添加 Cloudflare、阿里云、腾讯云或 Netcup 账户，即可同步云资源并通过 MCP cloud_api_call 统一调用。',
+                '添加 Cloudflare、阿里云、腾讯云或 Netcup 云账户，即可同步云资源并通过 MCP cloud_api_call 统一调用。',
                 'Connect Cloudflare, Aliyun, Tencent, or Netcup accounts to sync inventory and call cloud APIs via MCP.',
               )}
               actions={
@@ -556,7 +624,6 @@ export function Clouds() {
                 if (statusFilter === 'enabled' && !a.enabled) return false;
                 if (statusFilter === 'disabled' && a.enabled) return false;
                 if (statusFilter === 'shared' && !a.shared) return false;
-                if (statusFilter === 'unattended' && !a.delegated) return false;
                 return true;
               })
               .sort((a, b) => {
@@ -584,7 +651,7 @@ export function Clouds() {
                       setProviderFilter(e.target.value);
                       setPage(1);
                     }}
-                    style={{ width: 'auto' }}
+                    className="ui-w-auto"
                   >
                     <option value="">{t('全部厂商', 'All providers')}</option>
                     {data.providers.map((p) => (
@@ -600,19 +667,18 @@ export function Clouds() {
                       setStatusFilter(e.target.value);
                       setPage(1);
                     }}
-                    style={{ width: 'auto' }}
+                    className="ui-w-auto"
                   >
                     <option value="">{t('全部状态', 'All states')}</option>
                     <option value="enabled">{t('已启用', 'Enabled')}</option>
                     <option value="disabled">{t('已停用', 'Disabled')}</option>
-                    <option value="unattended">{t('独立调用已开启', 'Unattended enabled')}</option>
                     <option value="shared">{t('跨空间共享', 'Shared references')}</option>
                   </Select>
                   <Select
                     aria-label={t('排序方式', 'Sort accounts')}
                     value={sortBy}
                     onChange={(e) => setSortBy(e.target.value as 'name' | 'provider' | 'resources')}
-                    style={{ width: 'auto' }}
+                    className="ui-w-auto"
                   >
                     <option value="name">{t('按名称排序', 'Sort by name')}</option>
                     <option value="provider">{t('按厂商排序', 'Sort by provider')}</option>
@@ -653,7 +719,7 @@ export function Clouds() {
                     ? [
                         'rename',
                         'rotate',
-                        ...(a.enabled ? [a.delegated ? 'revoke' : 'grant', 'share'] : []),
+                        ...(a.enabled ? ['share'] : []),
                         a.enabled ? 'disable' : 'enable',
                         'remove',
                       ]
@@ -693,7 +759,7 @@ export function Clouds() {
                   )}
                 </div>
                 {a.last_error && (
-                  <p role="alert" style={{ color: 'var(--danger, #e5534b)', margin: '0.35rem 0 0.5rem', fontSize: '0.88rem' }}>
+                  <p role="alert" className="ws-error-text">
                     {t('最近同步失败原因：', 'Last sync error: ')}
                     {a.last_error}
                   </p>
@@ -729,10 +795,6 @@ export function Clouds() {
                     {t('上次同步', 'Last sync')}
                     <strong>{date(a.last_sync)}</strong>
                   </div>
-                  <div>
-                    {t('独立调用（脱锁运行）', 'Unattended')}
-                    <strong>{a.delegated ? t('已开启', 'Enabled') : t('未开启', 'Off')}</strong>
-                  </div>
                   {a.interval_secs > 0 && (
                     <div>
                       {t('下次自动同步', 'Next scheduled sync')}
@@ -740,7 +802,7 @@ export function Clouds() {
                     </div>
                   )}
                   <div>
-                    {t('凭证到期', 'Expiry')}
+                    {t('凭据到期', 'Expiry')}
                     <strong>{date(a.expires)}</strong>
                   </div>
                 </div>
@@ -788,31 +850,48 @@ export function Clouds() {
             if (action === 'test' && account && res) {
               setVerifySheet({ account, result: res as unknown as CfVerifyResult });
             }
+            if (action === 'rotate' && account && res) {
+              const affected = (
+                res as unknown as {
+                  affected_unattended_keys?: Array<{
+                    key_kind: string;
+                    key_id: string;
+                    workspace_id: string;
+                    name: string;
+                    hint: string;
+                  }>;
+                }
+              ).affected_unattended_keys;
+              if (affected && affected.length > 0) {
+                setRotateReseal({
+                  accountId: account.id,
+                  accountName: account.name,
+                  ownerWs: space.id,
+                  affectedKeys: affected,
+                });
+              }
+            }
             reload();
           }}
           title={labels[action] + (account ? ' · ' + account.name : '')}
-          danger={['remove', 'grant', 'disable', 'unshare', 'revoke'].includes(action)}
+          danger={['remove', 'disable', 'unshare'].includes(action)}
           impacts={
             action === 'remove' && account
               ? [
                   t(`移除云账户：${account.name} (${account.provider})`, `Remove cloud account: ${account.name} (${account.provider})`),
                   t(`清除关联的 ${account.count} 条本地资源缓存与 ${account.shares?.length ?? 0} 条跨空间引用`, `Delete ${account.count} cached resources and ${account.shares?.length ?? 0} workspace shares`),
-                  t('不会删除云端真实资源，但所有依赖该账户的 API 调用将失效', 'Remote cloud resources remain intact, but API calls using this account will fail'),
+                  t('不会删除云端真实资源，但所有依赖该云账户的 API 调用将失效', 'Remote cloud resources remain intact, but API calls using this account will fail'),
                 ]
               : action === 'disable' && account
                 ? [
                     t(`立即停用 ${account.name}，阻止同步与 MCP / REST API 调用`, `Disable ${account.name}, blocking sync and MCP / REST calls`),
-                    t('将撤销当前账户的后台独立调用授权', 'Revokes existing unattended delegation'),
+                    t('将自动回收所有已签发给客户端密钥的独立托付副本', 'Automatically revokes sealed unattended copies across all keys'),
                   ]
                 : action === 'unshare' && dialog.targetWs
                   ? [
                       t(`工作空间 ${dialog.targetWs} 将立即失去对此云账户的访问权`, `Workspace ${dialog.targetWs} immediately loses access`),
                     ]
-                  : action === 'revoke' && account
-                    ? [
-                        t(`关闭 ${account.name} 的锁库独立调用；保险库锁定后 API 密钥将无法使用此账户`, `Disables unattended execution for ${account.name} while vault is locked`),
-                      ]
-                    : undefined
+                  : undefined
           }
         >
           {messages[action] && <p>{messages[action]}</p>}
@@ -857,41 +936,6 @@ export function Clouds() {
               {t('即将取消对工作空间的引用共享：', 'Revoking shared reference for workspace:')}{' '}
               <code>{dialog.targetWs}</code>
             </p>
-          )}
-          {action === 'grant' && account && (
-            <>
-              <label>
-                {t('自动同步', 'Scheduled sync')}
-                <select name="service_id" value={service} onChange={(e) => delegate(e.target.value)}>
-                  <option value="">{t('关闭定时同步，仅按需独立调用', 'Off · on-demand unattended calls only')}</option>
-                  {space.services
-                    .filter(
-                      (s) =>
-                        !s.disabled &&
-                        s.permissions.includes('cloud.sync') &&
-                        s.group_ids.includes(account.group_id),
-                    )
-                    .map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              {service && (
-                <label>
-                  {t('同步周期（秒）', 'Interval, seconds')}
-                  <input
-                    type="number"
-                    required
-                    min={300}
-                    max={86400}
-                    name="interval_secs"
-                    defaultValue={3600}
-                  />
-                </label>
-              )}
-            </>
           )}
           {(!account || action === 'rename') && (
             <label>
@@ -972,7 +1016,7 @@ export function Clouds() {
                       {t('接入类型', 'Connection type')}
                       <select value={scp ? 'scp' : 'ccp'} onChange={(e) => setServerPanel(e.target.value === 'scp')}>
                         <option value="ccp">CCP · DNS</option>
-                        <option value="scp">{t('SCP · 服务器', 'SCP · Servers')}</option>
+                        <option value="scp">{t('SCP · 主机', 'SCP · Servers')}</option>
                       </select>
                     </label>
                   )}
@@ -1037,7 +1081,7 @@ export function Clouds() {
                       : t('保存前测试 Token 与权限', 'Test token & permissions before saving')}
                   </button>
                   {cfTestError && (
-                    <p role="alert" style={{ color: 'var(--danger, #e5534b)', marginTop: '0.4rem' }}>
+                    <p role="alert" className="ws-error-text">
                       {cfTestError}
                     </p>
                   )}
@@ -1049,7 +1093,7 @@ export function Clouds() {
                 </div>
               )}
               <label>
-                {t('凭证到期时间（本地时间）', 'Expiry (local time)')}
+                {t('凭据到期时间（本地时间）', 'Expiry (local time)')}
                 <input type="datetime-local" name="expires" required={scp && !account} />
               </label>
             </div>

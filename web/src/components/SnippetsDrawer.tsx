@@ -1,9 +1,9 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { ClipboardPaste, Pencil, Play, Plus, Search, Trash2, X } from 'lucide-react';
+import { ClipboardPaste, Pencil, Play, Plus, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { SnippetRecord } from '../types';
-import { ConfirmModal, DirtyBadge, useDirtyGuard } from '../ui';
+import { Button, ConfirmModal, DirtyBadge, EmptyState, ErrorBanner, SearchInput, useDirtyGuard } from '../ui';
 
 interface SnippetsDrawerProps {
   snippets: SnippetRecord[];
@@ -181,47 +181,25 @@ export function SnippetsDrawer({
             placeholder={t('snip.tagsPlaceholder')}
             className="input-themed w-full rounded-xl px-3 py-2"
           />
-          {error && (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-400">
-              {error}
-            </div>
-          )}
+          {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
           <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowForm(false)}
-              className="hover-elevated rounded-lg border border-subtle px-3 py-1.5 text-secondary"
-            >
+            <Button size="sm" variant="secondary" onClick={() => setShowForm(false)}>
               {t('common.cancel')}
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="btn-accent rounded-lg px-3.5 py-1.5 font-semibold"
-            >
-              {busy ? t('common.saving') : t('common.save')}
-            </button>
+            </Button>
+            <Button type="submit" size="sm" variant="primary" loading={busy}>
+              {t('common.save')}
+            </Button>
           </div>
         </form>
       ) : (
         <>
           <div className="border-b border-subtle p-2.5">
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={t('snip.searchPlaceholder')}
-                className="input-themed w-full rounded-xl py-1.5 pr-2.5 pl-8 text-xs"
-              />
-            </div>
+            <SearchInput value={search} onChange={setSearch} placeholder={t('snip.searchPlaceholder')} />
           </div>
 
           <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
             {filtered.length === 0 ? (
-              <div className="mt-8 px-4 text-center text-xs leading-relaxed text-muted">
-                {t('snip.empty')}
-              </div>
+              <EmptyState title={t('snip.empty')} />
             ) : (
               filtered.map((s) => (
                 <div key={s.id} className="rounded-xl border border-subtle bg-card p-3">
@@ -243,7 +221,7 @@ export function SnippetsDrawer({
                       <button
                         onClick={() => handleDelete(s)}
                         title={t('common.delete')}
-                        className="hover-elevated rounded p-1 text-muted hover:text-rose-400"
+                        className="hover-elevated rounded p-1 text-muted hover-text-danger"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -264,7 +242,7 @@ export function SnippetsDrawer({
                     </button>
                     <button
                       onClick={() => onSendCommand(s.command, true)}
-                      className="flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-400 hover:bg-emerald-500/30"
+                      className="flex items-center gap-1 rounded-lg bg-success-soft px-2.5 py-1 text-[11px] font-medium text-success hover-bg-success-soft"
                     >
                       <Play className="h-3 w-3" />
                       {t('snip.run')}

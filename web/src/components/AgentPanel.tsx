@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Activity, ChevronDown, Pause, Play, Square } from 'lucide-react';
 import { request } from '../lib/api';
+import { ConfirmModal } from '../ui';
 import { states } from './TaskAndRouting';
 type Task = {
   id: string;
@@ -171,18 +172,18 @@ export function AgentPanel({
   const used = task.usage.reduce((n, u) => n + u.input + u.output, 0);
   const percent = (n: number, d: number) => (d > 0 ? ((100 * n) / d).toFixed(1) + '%' : '—');
   const ended = finished.includes(task.status);
-  async function action(a: string) {
-    if (
-      !task ||
-      busy ||
-      (a === 'cancel' &&
-        !confirm('撤销未消费的审批并停止后续步骤？已经发出的远程操作可能继续，不会自动回滚。'))
-    )
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  async function action(a: string, confirmed = false) {
+    if (!task || busy) return;
+    if (a === 'cancel' && !confirmed) {
+      setConfirmCancel(true);
       return;
+    }
     wait(true);
     note('');
     try {
       await request('/ai/tasks/' + task.id, { method: 'POST', body: JSON.stringify({ action: a }) });
+      setConfirmCancel(false);
       update((n) => n + 1);
       sync.current();
     } catch (e) {
@@ -314,6 +315,21 @@ export function AgentPanel({
           ))}
         </div>
       )}
+      <ConfirmModal
+        open={confirmCancel}
+        danger
+        busy={busy}
+        title="终止当前 AI 后台任务"
+        impacts={[
+          '将撤销尚未消费的待审批步骤并停止后续自动轮次',
+          '已经下发执行的远端主机命令可能会继续完成，不会自动回滚',
+        ]}
+        confirmLabel="确认终止"
+        onCancel={() => {
+          if (!busy) setConfirmCancel(false);
+        }}
+        onConfirm={() => void action('cancel', true)}
+      />
     </section>
   );
 }

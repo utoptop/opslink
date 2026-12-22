@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, Plus, Settings2 } from 'lucide-react';
+import { ArrowUpRight, Download, Plus, Settings2 } from 'lucide-react';
 import {
   Form,
   Status,
@@ -71,7 +71,7 @@ function Detail({ plan }: { plan: Plan }) {
     <div className="ws-stack">
       <p>
         {plan.action === 'cloud' ? t(
-          '将向云服务商提交真实变更，可能影响 DNS 解析、服务器可用性或费用。最后一票需由已解锁的平台及工作空间管理员确认。',
+          '将向云服务商提交真实变更，可能影响 DNS 解析、主机可用性或费用。最后一票需由已解锁的平台及工作空间管理员确认。',
           'This changes a live cloud resource. Check DNS, availability and billing impact. An unlocked platform and workspace administrator must cast the final vote.',
         ) : ssh
           ? t(
@@ -449,7 +449,7 @@ function Workflows() {
   );
 }
 export function Plans() {
-  const { url, space, can, auth, revision } = useWorkspace();
+  const { url, space, can, auth, revision, onOpenApprovals } = useWorkspace();
   const t = useText();
   const [modal, show] = useState<'create' | 'policy' | { plan: Plan; action: string }>();
   const [tick, poll] = useState(0);
@@ -532,12 +532,20 @@ export function Plans() {
             <option key={k}>{k}</option>
           ))}
         </select>
-        {can('plan.create') && can('inventory.read') && (
-          <button className="ws-primary" onClick={() => show('create')}>
-            <Plus size={16} />
-            {t('新建计划', 'New plan')}
-          </button>
-        )}
+        <div className="ws-row">
+          {onOpenApprovals && (
+            <button type="button" onClick={onOpenApprovals}>
+              <ArrowUpRight size={15} />
+              {t('查看全部审批', 'All approvals')}
+            </button>
+          )}
+          {can('plan.create') && can('inventory.read') && (
+            <button className="ws-primary" onClick={() => show('create')}>
+              <Plus size={16} />
+              {t('新建计划', 'New plan')}
+            </button>
+          )}
+        </div>
       </div>
       <Notice snapshot={snapshot} />
       {plans && !plans.length && <Empty>{t('暂无匹配的变更计划。', 'No matching plans.')}</Empty>}

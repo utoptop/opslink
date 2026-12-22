@@ -62,7 +62,7 @@
   background: var(--accent-soft);
   flex: 1.5;
 }
-@media (max-width: 440px) {
+@media (max-width: 639px) {
   .security-providers > div:has([data-switch='true']) {
     flex-direction: column;
   }
@@ -184,7 +184,7 @@
 .security-form label {
   min-width: 0;
 }
-@media (max-width: 550px) {
+@media (max-width: 639px) {
   .ops .security-methods {
     padding: 12px;
   }

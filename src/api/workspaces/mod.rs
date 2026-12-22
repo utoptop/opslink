@@ -19,8 +19,9 @@ use uuid::Uuid;
 mod accounts;
 mod cloud;
 pub(super) use cloud::client::{
-    CloudCallPlan, client_cloud_accounts, client_cloud_auth, execute_cloud_call,
-    prepare_cloud_call, redact_json,
+    CloudCallPlan, CloudKeyContext, client_cloud_accounts, client_cloud_accounts_v2,
+    client_cloud_auth, execute_cloud_call_v2, load_account_for_sealing, prepare_cloud_call_v2,
+    redact_json,
 };
 pub(super) use cloud::migrate_legacy_cloudflare_keys;
 pub(crate) mod failover;
@@ -336,10 +337,19 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/openapi.json",
             get(|| async {
-                (
-                    [("content-type", "application/json")],
-                    include_str!("../../../docs/3.0.2/workspaces.openapi.json"),
-                )
+                static SPEC: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                    let raw = include_str!("../../../docs/3.0.2/workspaces.openapi.json");
+                    if let Ok(mut doc) = serde_json::from_str::<Value>(raw) {
+                        if let Some(info) = doc.get_mut("info").and_then(Value::as_object_mut) {
+                            info.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+                        }
+                        if let Ok(text) = serde_json::to_string(&doc) {
+                            return text;
+                        }
+                    }
+                    raw.to_owned()
+                });
+                ([("content-type", "application/json")], SPEC.as_str())
             }),
         )
         .route("/join", post(accounts::join))

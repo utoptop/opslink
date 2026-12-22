@@ -173,6 +173,93 @@ pub(crate) fn performance() -> Value {
     serde_json::json!({"requests_since_start":total,"recent":n,"p50_ms":pct(50),"p95_ms":pct(95),"p99_ms":pct(99),"client_errors":samples.iter().filter(|(_,s)|(400..500).contains(s)).count(),"server_errors":samples.iter().filter(|(_,s)|*s>=500).count(),"scope":"server_time_to_headers"})
 }
 
+async fn attach_request_id(response: Response, id: &str, is_mcp: bool) -> Response {
+    let status = response.status();
+    let is_error_status = !status.is_success();
+    if !is_error_status && !is_mcp {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get("content-type")
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+    if !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 512 * 1024).await else {
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let mut modified = false;
+    if let Some(obj) = val.as_object_mut() {
+        let is_rpc = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+        if is_rpc {
+            if let Some(err) = obj.get_mut("error").and_then(Value::as_object_mut) {
+                if !err.get("data").is_some_and(Value::is_object) {
+                    err.insert("data".into(), serde_json::json!({}));
+                }
+                if let Some(data) = err.get_mut("data").and_then(Value::as_object_mut) {
+                    data.insert("request_id".into(), Value::String(id.to_owned()));
+                }
+                obj.insert("request_id".into(), Value::String(id.to_owned()));
+                modified = true;
+            } else if let Some(res) = obj.get_mut("result").and_then(Value::as_object_mut)
+                && res.get("isError").and_then(Value::as_bool) == Some(true)
+            {
+                let mut updated_err_text = None;
+                if let Some(err_obj) = res
+                    .get_mut("structuredContent")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|sc| sc.get_mut("error"))
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(prev) = err_obj
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != id)
+                        .map(str::to_owned)
+                    {
+                        err_obj.insert("operation_request_id".into(), Value::String(prev));
+                    }
+                    err_obj.insert("request_id".into(), Value::String(id.to_owned()));
+                    updated_err_text = Some(Value::Object(err_obj.clone()).to_string());
+                }
+                if let Some(text) = updated_err_text
+                    && let Some(first) = res
+                        .get_mut("content")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|arr| arr.first_mut())
+                        .and_then(Value::as_object_mut)
+                {
+                    first.insert("text".into(), Value::String(text));
+                }
+                res.insert("request_id".into(), Value::String(id.to_owned()));
+                obj.insert("request_id".into(), Value::String(id.to_owned()));
+                modified = true;
+            }
+        } else if is_error_status {
+            if let Some(prev) = obj
+                .get("request_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != id)
+                .map(str::to_owned)
+            {
+                obj.insert("operation_request_id".into(), Value::String(prev));
+            }
+            obj.insert("request_id".into(), Value::String(id.to_owned()));
+            modified = true;
+        }
+    }
+    if modified && let Ok(encoded) = serde_json::to_vec(&val) {
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        return Response::from_parts(parts, axum::body::Body::from(encoded));
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
 pub async fn layer(req: Request, next: Next) -> Response {
     let started = Instant::now();
     let path = req
@@ -180,8 +267,10 @@ pub async fn layer(req: Request, next: Next) -> Response {
         .get::<axum::extract::MatchedPath>()
         .cloned();
     use axum::{http::HeaderValue, response::IntoResponse};
-    let api = req.uri().path().starts_with("/api/");
-    let workspace = req.uri().path().starts_with("/api/v1/workspaces");
+    let uri_path = req.uri().path().to_owned();
+    let api = uri_path.starts_with("/api/");
+    let workspace = uri_path.starts_with("/api/v1/workspaces");
+    let is_mcp = uri_path == "/api/v1/client/mcp";
     let mut response = match authorize(&req).await {
         Ok(()) => next.run(req).await,
         Err(e) => e.into_response(),
@@ -207,6 +296,7 @@ pub async fn layer(req: Request, next: Next) -> Response {
         let id = uuid::Uuid::new_v4().to_string();
         let status = response.status().as_u16();
         let us = started.elapsed().as_micros() as u64;
+        response = attach_request_id(response, &id, is_mcp).await;
         if let Ok(h) = HeaderValue::from_str(&id) {
             response.headers_mut().insert("x-request-id", h);
         }

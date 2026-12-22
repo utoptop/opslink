@@ -15,6 +15,23 @@ import 'highlight.js/styles/github-dark.css';
 hljs.registerLanguage('dockerfile', dockerfile);
 hljs.registerLanguage('nginx', nginx);
 
+function fallbackCopy(text: string): boolean {
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function CopyButton({ text }: { text: string }) {
   const { locale } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -25,12 +42,16 @@ function CopyButton({ text }: { text: string }) {
       title={label}
       className="flex items-center gap-1 text-xs"
       onClick={async () => {
+        let ok = false;
         try {
           await navigator.clipboard.writeText(text);
+          ok = true;
+        } catch {
+          ok = fallbackCopy(text);
+        }
+        if (ok) {
           setCopied(true);
           window.setTimeout(() => setCopied(false), 1600);
-        } catch {
-          window.prompt(label, text);
         }
       }}
     >
@@ -145,7 +166,7 @@ function Diagram({ code }: { code: string }) {
       <ZoomImage src={result} alt="Mermaid" />
     </div>
   ) : (
-    <div className="p-3 text-xs text-amber-400">
+    <div className="p-3 text-xs text-warning">
       {locale === 'zh' ? '无法绘制，已保留源码' : 'Could not render. Source shown below.'}
       <pre>{code}</pre>
     </div>
@@ -194,7 +215,7 @@ function CodeBlock({
             type="button"
             title={locale === 'zh' ? '填入终端命令栏（不立即执行）' : 'Insert into terminal'}
             onClick={() => onInsertCommand(code.trim())}
-            className="flex items-center gap-1 text-xs text-sky-400 hover:text-sky-300"
+            className="flex items-center gap-1 text-xs text-info hover-text-info"
           >
             <CornerDownLeft size={13} />
             {locale === 'zh' ? '填入' : 'Insert'}
@@ -205,7 +226,7 @@ function CodeBlock({
             type="button"
             title={locale === 'zh' ? '直接发送到当前终端执行' : 'Run in terminal'}
             onClick={() => onRunCommand(code.trim())}
-            className="flex items-center gap-1 text-xs text-emerald-400 hover:text-emerald-300"
+            className="flex items-center gap-1 text-xs text-success hover-text-success"
           >
             <Play size={13} />
             {locale === 'zh' ? '执行' : 'Run'}

@@ -2,7 +2,7 @@ import { FullscreenButton } from './FullscreenButton';
 import { Maintenance } from './Maintenance';
 import { Authenticator, randomSecret } from './Authenticator';
 import { SecurityMethods } from './SecurityMethods';
-import { useEffect, useState, lazy, Suspense, type FormEvent } from 'react';
+import { Suspense, useEffect, useState, lazy, type FormEvent } from 'react';
 import {
   Activity,
   Lock,
@@ -13,7 +13,6 @@ import {
   Fingerprint,
   Bot,
   KeyRound,
-  Plug,
   Timer,
   History,
   BookOpen,
@@ -44,7 +43,6 @@ import {
   useDirtyGuard,
   useToast,
 } from '../ui';
-const ClientAccess = lazy(() => import('./ClientAccess'));
 const Rich = lazy(() => import('./RichMessage'));
 type Metric = Pick<Host, 'cpu' | 'ram' | 'disk'> & { time: number };
 type Job = {
@@ -70,6 +68,8 @@ type Review = {
 type Props = {
   mode: 'users' | 'compose' | 'ops';
   openClients?: boolean;
+  onOpenAccessCenter?: () => void;
+  onOpenApprovals?: () => void;
   onProjects: (hostId: string) => void;
   onDiagnose: (id: string, prompt: string) => void;
   hosts: HostDto[];
@@ -139,7 +139,7 @@ export function Duty({
     </main>
   );
 }
-function ReviewPanel() {
+function ReviewPanel({ onOpenApprovals }: { onOpenApprovals?: () => void }) {
   const [items, set] = useState<Review[]>([]),
     [error, fail] = useState(''),
     [pending, setPending] = useState<{ item: Review; decision: 'accept' | 'reject' } | null>(null),
@@ -159,6 +159,11 @@ function ReviewPanel() {
       <h3>
         独立审批 · AI 提案{' '}
         <Button size="sm" variant="ghost" onClick={reload} aria-label="刷新审批列表" icon={<RefreshCw size={13} />} />
+        {onOpenApprovals && (
+          <Button size="sm" variant="secondary" onClick={onOpenApprovals}>
+            查看全部审批
+          </Button>
+        )}
       </h3>
       <p>审批后仍需管理员在 AI 助手确认执行。拒绝后该提案不能执行。</p>
       {error && <ErrorBanner message={error} onRetry={reload} />}
@@ -275,7 +280,7 @@ function Overview({ locked = false }: { locked?: boolean }) {
     <>
       {locked && (
         <p className="duty-label">
-          Web 已登录 · 凭据库已锁定 · 仅展示摘要。独立 API 密钥和已授权的无人值守服务继续生效。
+          Web 已登录 · 凭据库已锁定 · 仅展示摘要。独立 API 密钥和已授权的后台独立运行服务继续生效。
         </p>
       )}
       {error && <p role="alert">{error}</p>}
@@ -465,7 +470,7 @@ export function Operations(props: Props) {
             ) : tab === 'books' ? (
               <Books />
             ) : (
-              <Settings done={() => set('history')} />
+              <Settings done={() => set('history')} onOpenApprovals={props.onOpenApprovals} />
             )}
           </>
         )}
@@ -521,7 +526,7 @@ function Tasks() {
             setStatusFilter(e.target.value);
             setPage(1);
           }}
-          style={{ width: 'auto' }}
+          className="ui-w-auto"
         >
           <option value="">{zh ? '全部状态' : 'All statuses'}</option>
           <option value="running">{zh ? '运行中' : 'Running'}</option>
@@ -532,7 +537,7 @@ function Tasks() {
           aria-label={zh ? '排序方式' : 'Sort jobs'}
           value={sortBy}
           onChange={(e) => setSortBy(e.target.value as 'newest' | 'oldest' | 'kind')}
-          style={{ width: 'auto' }}
+          className="ui-w-auto"
         >
           <option value="newest">{zh ? '最新优先' : 'Newest first'}</option>
           <option value="oldest">{zh ? '最早优先' : 'Oldest first'}</option>
@@ -540,7 +545,7 @@ function Tasks() {
         </Select>
       </div>
       {error && (
-        <div style={{ marginBottom: 12 }}>
+        <div className="ui-mb-3">
           <ErrorBanner message={error} onRetry={() => setRetrySeq((n) => n + 1)} />
         </div>
       )}
@@ -606,7 +611,7 @@ function Tasks() {
     </div>
   );
 }
-function Settings({ done }: { done: () => void }) {
+function Settings({ done, onOpenApprovals }: { done: () => void; onOpenApprovals?: () => void }) {
   const toast = useToast();
   const [cfg, set] = useState<Config>(),
     [savedPolicy, setSavedPolicy] = useState(''),
@@ -644,7 +649,7 @@ function Settings({ done }: { done: () => void }) {
   return (
     <>
       <header className="ops-heading">
-        <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+        <h2 className="ui-inline-md">
           自动化策略
           <DirtyBadge dirty={dirty} />
         </h2>
@@ -678,7 +683,7 @@ function Settings({ done }: { done: () => void }) {
         </Button>
       </header>
       {feedback && (
-        <div style={{ marginBottom: 12 }}>
+        <div className="ui-mb-3">
           <ErrorBanner
             tone={feedback === '设置已保存' ? 'success' : 'danger'}
             message={feedback}
@@ -737,23 +742,24 @@ function Settings({ done }: { done: () => void }) {
           <p>审批员只审阅提案。通过后管理员在 AI 助手中确认执行。</p>
         </section>
       </div>
-      <ReviewPanel />
+      <ReviewPanel onOpenApprovals={onOpenApprovals} />
     </>
   );
 }
 
-function Users({ auth, hosts, refresh, openClients }: Props) {
+function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props) {
   const zh = useI18n().locale === 'zh';
-  const isAdmin = auth.role === 'admin';
-  const [section, showSection] = useState<'signin' | 'users' | 'policy' | 'clients'>(
-    isAdmin && openClients ? 'clients' : 'signin',
-  );
+  const [section, showSection] = useState<'signin' | 'users' | 'policy'>('signin');
   const pages = [
     ['signin', Fingerprint, zh ? '登录与恢复' : 'Sign-in & recovery'],
     ['users', MemberIcon, zh ? '团队成员' : 'Members'],
     ['policy', Bot, zh ? 'AI 权限' : 'AI permissions'],
-    ['clients', Plug, zh ? 'API 与客户端' : 'API & clients'],
   ] as const;
+  useEffect(() => {
+    if (openClients && onOpenAccessCenter) {
+      onOpenAccessCenter();
+    }
+  }, [openClients, onOpenAccessCenter]);
 
   const [items, set] = useState<User[]>([]),
     [error, fail] = useState(''),
@@ -814,7 +820,7 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
         body: JSON.stringify({ username: permUser, host_id: hostId, mode }),
       });
       loadPerms((v) => v + 1);
-      setPermMsg('已更新 AI 服务器权限并记录审计日志');
+      setPermMsg('已更新 AI 主机权限并记录审计日志');
     } catch (e) {
       setPermMsg(msg(e));
     } finally {
@@ -831,10 +837,9 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
     request<User[]>('/auth/users')
       .then(set)
       .catch((e) => fail(msg(e)));
-  const showAccounts = section !== 'clients';
   useEffect(() => {
-    if (showAccounts) void load();
-  }, [showAccounts]);
+    void load();
+  }, []);
   const [current, oldPass] = useState(''),
     [currentOTP, oldCode] = useState(''),
     [repeat, confirmPass] = useState('');
@@ -910,34 +915,27 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
   return (
     <>
       <nav className="ops-tabs identity-nav" aria-label={zh ? '账号管理' : 'Account settings'}>
-        {pages
-          .filter(([id]) => id !== 'clients' || isAdmin)
-          .map(([id, I, label]) => (
-            <button
-              key={id}
-              type="button"
-              data-on={section === id}
-              aria-current={section === id ? 'page' : undefined}
-              disabled={busy || permBusy}
-              onClick={() => {
-                if (section !== id) {
-                  setPermRows([]);
-                  setPermMsg('');
-                  reset();
-                  showSection(id);
-                }
-              }}
-            >
-              <I size={16} />
-              {label}
-            </button>
-          ))}
+        {pages.map(([id, I, label]) => (
+          <button
+            key={id}
+            type="button"
+            data-on={section === id}
+            aria-current={section === id ? 'page' : undefined}
+            disabled={busy || permBusy}
+            onClick={() => {
+              if (section !== id) {
+                setPermRows([]);
+                setPermMsg('');
+                reset();
+                showSection(id);
+              }
+            }}
+          >
+            <I size={16} />
+            {label}
+          </button>
+        ))}
       </nav>
-      {section === 'clients' && isAdmin && (
-        <Suspense fallback={<p role="status">{zh ? '加载客户端设置…' : 'Loading client settings…'}</p>}>
-          <ClientAccess hosts={hosts} />
-        </Suspense>
-      )}
       {section === 'signin' && (
         <div className="identity-overview">
           <section className="ops-panel profile-summary">
@@ -1150,7 +1148,7 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
         <section className="ops-panel" style={{ marginTop: 18 }}>
           <div className="ops-heading" style={{ margin: '0 0 10px' }}>
             <div>
-              <h3 style={{ margin: 0 }}>{zh ? '主机授权' : 'Host permissions'}</h3>
+              <h3 className="ui-m-0">{zh ? '主机授权' : 'Host permissions'}</h3>
               <p style={{ margin: '4px 0 0' }}>
                 {zh
                   ? '为所选账号分配各主机上的 AI 权限。Turbo 模式允许免审批执行，请只授予可信目标。'
@@ -1229,7 +1227,11 @@ function Users({ auth, hosts, refresh, openClients }: Props) {
     </>
   );
 }
-function Compose({ hosts, selected, onProjects }: Props) {
+export function Compose({
+  hosts,
+  selected,
+  onProjects,
+}: Pick<Props, 'hosts' | 'selected' | 'onProjects'>) {
   const zh = useI18n().locale === 'zh';
   const toast = useToast();
   const [host, pick] = useState(selected || hosts[0]?.id || ''),
@@ -1365,7 +1367,7 @@ function Compose({ hosts, selected, onProjects }: Props) {
         </button>
       </header>
       {error && (
-        <div style={{ marginBottom: 12 }}>
+        <div className="ui-mb-3">
           <ErrorBanner
             message={error}
             onRetry={target ? () => void exec('list') : undefined}
@@ -1374,7 +1376,7 @@ function Compose({ hosts, selected, onProjects }: Props) {
         </div>
       )}
       {busy && (
-        <div style={{ marginBottom: 12 }}>
+        <div className="ui-mb-3">
           <TaskProgress
             label={
               busyAction === 'list'
@@ -1435,7 +1437,7 @@ function Compose({ hosts, selected, onProjects }: Props) {
                 aria-label={zh ? '按状态筛选项目' : 'Filter by Compose state'}
                 value={stateFilter}
                 onChange={(e) => setStateFilter(e.target.value)}
-                style={{ width: 'auto' }}
+                className="ui-w-auto"
               >
                 <option value="">{zh ? '全部' : 'All'}</option>
                 <option value="running">{zh ? '运行中' : 'Running'}</option>
@@ -1683,7 +1685,7 @@ function Books() {
         <SearchInput value={query} onChange={find} placeholder="搜索故障或操作手册" />
       </header>
       {error && (
-        <div style={{ marginBottom: 12 }}>
+        <div className="ui-mb-3">
           <ErrorBanner message={error} onRetry={load} onDismiss={() => fail('')} />
         </div>
       )}
@@ -1713,7 +1715,7 @@ function Books() {
             void save();
           }}
         >
-          <h3 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <h3 className="ui-inline-md">
             添加文档
             <DirtyBadge dirty={dirty} />
           </h3>

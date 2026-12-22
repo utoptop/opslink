@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ChevronLeft, Loader2, RotateCw, X } from 'lucide-react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { ChevronLeft, Loader2 } from 'lucide-react';
 import { ApiError } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { Button, ErrorBanner, Modal as UiModal, Skeleton } from '../ui';
 
 export type Toast = (message: string) => void;
 export const useZh = () => useI18n().locale === 'zh';
@@ -44,23 +45,8 @@ export function Data<T>({
       current = false;
     };
   }, [load, revision, zh]);
-  if (error)
-    return (
-      <div className="ac-notice" role="alert">
-        {error}
-        <button onClick={reload}>
-          <RotateCw />
-          {zh ? '重试' : 'Retry'}
-        </button>
-      </div>
-    );
-  if (data === undefined)
-    return (
-      <div className="ac-blank" role="status">
-        <Loader2 className="animate-spin" />
-        {zh ? '加载中' : 'Loading'}
-      </div>
-    );
+  if (error) return <ErrorBanner message={error} onRetry={reload} />;
+  if (data === undefined) return <Skeleton rows={3} label={zh ? '正在加载…' : 'Loading…'} />;
   return children(data, reload);
 }
 
@@ -73,42 +59,20 @@ export function Modal({
   close: () => void;
   children: ReactNode;
 }) {
-  const zh = useZh();
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const node = ref.current!;
-    node.showModal();
-    return () => node.close();
-  }, []);
   return (
-    <dialog
-      className="ac-dialog"
-      ref={ref}
-      aria-label={title}
-      onCancel={(e) => {
-        e.preventDefault();
-        close();
-      }}
-    >
-      <header className="ac-heading">
-        <h2>{title}</h2>
-        <button type="button" onClick={close} aria-label={zh ? '关闭' : 'Close'}>
-          <X />
-        </button>
-      </header>
-      <div className="ac-body">{children}</div>
-    </dialog>
+    <UiModal open title={title} onClose={close} size="lg">
+      <div className="aia-body">{children}</div>
+    </UiModal>
   );
 }
 
 export function Back({ title, onBack }: { title: string; onBack: () => void }) {
   const zh = useZh();
   return (
-    <div className="ac-heading">
-      <button type="button" onClick={onBack}>
-        <ChevronLeft />
+    <div className="aia-heading">
+      <Button size="sm" variant="secondary" icon={<ChevronLeft size={15} />} onClick={onBack}>
         {zh ? '返回' : 'Back'}
-      </button>
+      </Button>
       <h2>{title}</h2>
     </div>
   );
@@ -147,13 +111,12 @@ export function Editor({
   return (
     <form onSubmit={run} autoComplete="off">
       <fieldset disabled={busy}>{children}</fieldset>
-      {error && <p role="alert">{error}</p>}
+      {error && <ErrorBanner message={error} onDismiss={() => report('')} />}
       <footer>
         {footer}
-        <button type="submit" className="ac-primary" disabled={busy || disabled}>
-          {busy && <Loader2 className="animate-spin" />}
+        <Button type="submit" variant="primary" loading={busy} disabled={disabled}>
           {submit || (zh ? '保存' : 'Save')}
-        </button>
+        </Button>
       </footer>
     </form>
   );
@@ -181,7 +144,7 @@ export function Action({
         type="button"
         title={label}
         aria-label={label}
-        className={danger ? 'ac-danger' : ''}
+        className={danger ? 'aia-danger' : ''}
         disabled={busy || disabled}
         onClick={async () => {
           report('');

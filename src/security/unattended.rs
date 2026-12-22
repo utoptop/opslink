@@ -35,6 +35,29 @@ const COLLECTION: &str = "@collector";
 fn locked() -> AppError {
     AppError::VaultLocked
 }
+pub(crate) fn manual_mode_locked() -> AppError {
+    AppError::Structured {
+        status: StatusCode::LOCKED,
+        code: "VAULT_LOCKED".into(),
+        message: "Vault is locked and this key is configured for manual-unlock mode only.".into(),
+        details: json!({"reason": "manual_mode_vault_locked", "run_mode": "manual"}),
+    }
+}
+pub(crate) fn readiness_detail(configured: bool, ready: bool) -> Option<String> {
+    if ready {
+        None
+    } else if configured {
+        Some("Server [unattended] is enabled, but key_file is missing, inside /data, not 32 random bytes, or lacks 0400/0600 permissions.".into())
+    } else {
+        Some("Server [unattended] mode is not enabled in opslink.toml.".into())
+    }
+}
+pub(crate) async fn check_readiness(st: &AppState) -> (bool, bool, Option<String>) {
+    let cfg = configured();
+    let ready = cfg && root(st).await.is_ok();
+    let reason = readiness_detail(cfg, ready);
+    (cfg, ready, reason)
+}
 fn denied() -> AppError {
     AppError::Structured {
         status: StatusCode::FORBIDDEN,
@@ -48,8 +71,28 @@ fn stale() -> AppError {
 }
 #[cfg(test)]
 static TEST_KEY_FILE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+#[cfg(test)]
+static TEST_KEY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
+pub(crate) struct TestKeyFileGuard(#[allow(dead_code)] tokio::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestKeyFileGuard {
+    fn drop(&mut self) {
+        *TEST_KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_test_key_file(path: PathBuf) -> TestKeyFileGuard {
+    let guard = TEST_KEY_LOCK.lock().await;
+    *TEST_KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    TestKeyFileGuard(guard)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_test_key_file(path: Option<PathBuf>) {
     *TEST_KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = path;
 }
@@ -135,6 +178,122 @@ fn derive(root: &Secret, info: &str) -> AppResult<Secret> {
         .fill(&mut *out)
         .map_err(|_| locked())?;
     Ok(out)
+}
+
+pub(crate) fn host_binding(key: &str, h: &HostRecord, fp: &str) -> String {
+    binding(key, h, fp)
+}
+
+pub(crate) struct SealedGrant {
+    pub generation: String,
+    pub epoch: String,
+    pub binding: String,
+    pub sealed: String,
+}
+
+pub(crate) async fn seal_host_grant(
+    st: &AppState,
+    kid: &str,
+    h: &HostRecord,
+    fp: &str,
+) -> AppResult<SealedGrant> {
+    let s = seal(st, kid, h, fp).await?;
+    Ok(SealedGrant {
+        generation: s.generation,
+        epoch: s.epoch,
+        binding: s.binding,
+        sealed: s.sealed,
+    })
+}
+
+pub(crate) fn cloud_grant_binding(
+    key_kind: &str,
+    key_id: &str,
+    workspace_id: &str,
+    owner_ws: &str,
+    account_id: &str,
+    aad: &str,
+    encrypted: &str,
+) -> String {
+    let raw = json!([
+        "opslink-cloud-key-grant-v1",
+        key_kind,
+        key_id,
+        workspace_id,
+        owner_ws,
+        account_id,
+        aad,
+        encrypted
+    ]);
+    blake3::hash(raw.to_string().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+pub(crate) async fn seal_cloud_grant(
+    st: &AppState,
+    key_kind: &str,
+    key_id: &str,
+    workspace_id: &str,
+    owner_ws: &str,
+    account_id: &str,
+    aad: &str,
+    encrypted: &str,
+    plain_json: &str,
+) -> AppResult<SealedGrant> {
+    let b = cloud_grant_binding(
+        key_kind,
+        key_id,
+        workspace_id,
+        owner_ws,
+        account_id,
+        aad,
+        encrypted,
+    );
+    let generation = Uuid::new_v4().to_string();
+    let info = format!("cloud-key-grant:{key_kind}:{key_id}:{owner_ws}:{account_id}:{b}:{generation}");
+    let secret = derive(&root(st).await?, &info)?;
+    let sealed = VaultManager::service(secret)
+        .encrypt(aad.as_bytes(), plain_json)
+        .await?;
+    Ok(SealedGrant {
+        generation,
+        epoch: format!("svc-cloud-{}", Uuid::new_v4()),
+        binding: b,
+        sealed,
+    })
+}
+
+pub(crate) async fn open_cloud_grant(
+    st: &AppState,
+    key_kind: &str,
+    key_id: &str,
+    workspace_id: &str,
+    owner_ws: &str,
+    account_id: &str,
+    aad: &str,
+    encrypted: &str,
+    generation: &str,
+    saved_binding: &str,
+    sealed: &str,
+) -> AppResult<Zeroizing<String>> {
+    let expected = cloud_grant_binding(
+        key_kind,
+        key_id,
+        workspace_id,
+        owner_ws,
+        account_id,
+        aad,
+        encrypted,
+    );
+    if expected != saved_binding {
+        return Err(locked());
+    }
+    let info = format!(
+        "cloud-key-grant:{key_kind}:{key_id}:{owner_ws}:{account_id}:{expected}:{generation}"
+    );
+    let secret = derive(&root(st).await?, &info)?;
+    decrypt_with_key(&secret, aad.as_bytes(), sealed).map_err(|_| locked())
 }
 
 fn binding(key: &str, h: &HostRecord, fp: &str) -> String {
@@ -393,10 +552,37 @@ fn open_grant(
 /// in the server's shared state or authenticate browser/admin operations with it.
 pub(crate) async fn scope(st: &AppState, kid: &str, h: &str) -> AppResult<AppState> {
     let (id, host) = (kid.to_owned(), h.to_owned());
-    let (pin, saved) = st.db.with_conn(move |c| load(c, &id, &host, None)).await?;
+    let (pin, saved, explicit_manual) = st
+        .db
+        .with_conn(move |c| {
+            let (pin, saved) = load(c, &id, &host, None)?;
+            let explicit_manual = if id == COLLECTION {
+                false
+            } else {
+                c.query_row(
+                    "SELECT run_mode='manual' FROM access_key_profiles WHERE key_kind='client' AND key_id=?",
+                    [&id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false)
+            };
+            Ok((pin, saved, explicit_manual))
+        })
+        .await?;
     let mut scoped = st.clone();
     if kid == COLLECTION && saved.is_none() {
         return Err(locked());
+    }
+    if explicit_manual {
+        if st.vault.grant.is_some() {
+            return Err(manual_mode_locked());
+        }
+        let Some(epoch) = scoped.vault.epoch().await else {
+            return Err(manual_mode_locked());
+        };
+        scoped.ssh_pool = st.unattended.get(kid, h, &epoch).await?;
+        return Ok(scoped);
     }
     if let Some(saved) = saved {
         if saved.locked {
@@ -485,7 +671,7 @@ pub(crate) async fn verify_cloud(
 async fn verify_cloud_db(st: &AppState, kid: &str, account_id: &str) -> AppResult<()> {
     let key_id = kid.to_owned();
     let aid = account_id.to_owned();
-    let ok: bool = st
+    let (ok, manual_locked): (bool, bool) = st
         .db
         .with_conn(move |c| {
             let key_ok: bool = c.query_row(
@@ -497,8 +683,37 @@ async fn verify_cloud_db(st: &AppState, kid: &str, account_id: &str) -> AppResul
                 |r| r.get(0),
             )?;
             if !key_ok {
-                return Ok(false);
+                return Ok((false, false));
             }
+            let profile: Option<(String, String, String)> = c
+                .query_row(
+                    "SELECT workspace_id, run_mode, cloud_scope_mode FROM access_key_profiles WHERE key_kind='client' AND key_id=?1",
+                    [&key_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((ws_id, run_mode, scope_mode)) = profile {
+                if run_mode != "unattended" {
+                    return Ok((false, true));
+                }
+                if scope_mode == "explicit" {
+                    let grant_ok: bool = c.query_row(
+                        "SELECT EXISTS( \
+                            SELECT 1 FROM access_key_cloud_grants g \
+                            JOIN ws_cloud_accounts a ON a.ws=g.owner_ws AND a.id=g.account_id \
+                            WHERE g.key_kind='client' AND g.key_id=?1 AND g.account_id=?2 \
+                            AND g.sealed IS NOT NULL AND a.enabled=1 AND (a.expires IS NULL OR a.expires>unixepoch()) \
+                            AND (a.ws=?3 OR EXISTS( \
+                                SELECT 1 FROM ws_cloud_shares s WHERE s.owner_ws=a.ws AND s.account_id=a.id AND s.target_ws=?3 \
+                            )) \
+                        )",
+                        params![key_id, aid, ws_id],
+                        |r| r.get(0),
+                    )?;
+                    return Ok((grant_ok, false));
+                }
+            }
+            // Legacy pre-3.1.0 key without an Access Center profile: retain compatibility.
             let acct_ok: bool = c.query_row(
                 "SELECT EXISTS( \
                     SELECT 1 FROM ws_cloud_accounts a \
@@ -512,10 +727,16 @@ async fn verify_cloud_db(st: &AppState, kid: &str, account_id: &str) -> AppResul
                 [&aid],
                 |r| r.get(0),
             )?;
-            Ok(acct_ok)
+            Ok((acct_ok, false))
         })
         .await?;
-    if ok { Ok(()) } else { Err(locked()) }
+    if manual_locked {
+        Err(manual_mode_locked())
+    } else if ok {
+        Ok(())
+    } else {
+        Err(locked())
+    }
 }
 
 pub(crate) async fn collection_session(

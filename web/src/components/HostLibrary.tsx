@@ -82,7 +82,7 @@ export function HostLibrary(p: HostsProps) {
   const search = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (document.querySelector('dialog[open]')) return;
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
         e.preventDefault();
         search.current?.focus();
@@ -424,7 +424,7 @@ export function HostLibrary(p: HostsProps) {
                           {t('sidebar.disconnect')}
                         </button>
                       )}
-                      <button className="text-rose-400" onClick={() => p.onDeleteHost(h)}>
+                      <button className="text-danger" onClick={() => p.onDeleteHost(h)}>
                         <Trash2 size={15} />
                         {t('common.delete')}
                       </button>

@@ -431,7 +431,7 @@ export function SourceCards({
             </p>
             <small>BLAKE3　{active.hash}</small>
             {!active.ok && active.result.admin_hint && (
-              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning">
                 <span>{active.result.admin_hint}</span>
                 {onOpenAiAdmin && (
                   <button
@@ -447,7 +447,7 @@ export function SourceCards({
                             : 'routing';
                       onOpenAiAdmin(targetTab);
                     }}
-                    className="shrink-0 rounded-md border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 text-[10.5px] font-semibold text-amber-100 hover:bg-amber-500/35"
+                    className="shrink-0 rounded-md border border-warning bg-warning-soft px-2 py-0.5 text-[10.5px] font-semibold text-warning hover-bg-warning-soft"
                   >
                     {zh ? '前往模型路由配置' : 'Configure Routing'}
                   </button>

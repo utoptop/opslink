@@ -217,7 +217,7 @@
   filter: brightness(1.1);
   color: var(--bg-canvas);
 }
-@media (max-width: 540px) {
+@media (max-width: 639px) {
   .agent-deploy {
     padding: 16px;
   }

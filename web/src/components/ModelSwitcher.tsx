@@ -41,13 +41,13 @@ export function formatContextWindow(tokens?: number | null): string | null {
 }
 
 const CAP_BADGES: Array<{ key: string; label: string; icon: typeof Eye; cls: string }> = [
-  { key: 'vision', label: 'Vision', icon: Eye, cls: 'text-sky-400 bg-sky-500/12 border-sky-500/25' },
-  { key: 'function_calling', label: 'Tools', icon: Wrench, cls: 'text-emerald-400 bg-emerald-500/12 border-emerald-500/25' },
-  { key: 'reasoning', label: 'Think', icon: Brain, cls: 'text-purple-400 bg-purple-500/12 border-purple-500/25' },
-  { key: 'text_to_image', label: 'ImgGen', icon: ImageIcon, cls: 'text-pink-400 bg-pink-500/12 border-pink-500/25' },
-  { key: 'pdf_input', label: 'PDF', icon: FileText, cls: 'text-amber-400 bg-amber-500/12 border-amber-500/25' },
-  { key: 'web_search', label: 'Search', icon: Globe, cls: 'text-cyan-400 bg-cyan-500/12 border-cyan-500/25' },
-  { key: 'prompt_caching', label: 'Cache', icon: Layers, cls: 'text-teal-400 bg-teal-500/12 border-teal-500/25' },
+  { key: 'vision', label: 'Vision', icon: Eye, cls: 'text-info bg-info-soft border-info' },
+  { key: 'function_calling', label: 'Tools', icon: Wrench, cls: 'text-success bg-success-soft border-success' },
+  { key: 'reasoning', label: 'Think', icon: Brain, cls: 'text-purple bg-purple-soft border-purple' },
+  { key: 'text_to_image', label: 'ImgGen', icon: ImageIcon, cls: 'text-accent bg-accent-soft border-accent' },
+  { key: 'pdf_input', label: 'PDF', icon: FileText, cls: 'text-warning bg-warning-soft border-warning' },
+  { key: 'web_search', label: 'Search', icon: Globe, cls: 'text-info bg-info-soft border-info' },
+  { key: 'prompt_caching', label: 'Cache', icon: Layers, cls: 'text-success bg-success-soft border-success' },
 ];
 
 export function ModelSwitcher({
@@ -287,7 +287,7 @@ export function ModelSwitcher({
                 onClick={() => setOnlyStarred((v) => !v)}
                 className={`flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
                   onlyStarred
-                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                    ? 'border-warning bg-warning-soft text-warning'
                     : 'border-subtle bg-card text-muted hover:text-primary'
                 }`}
               >
@@ -418,11 +418,11 @@ export function ModelSwitcher({
                                 type="button"
                                 onClick={(e) => void toggleStar(m, e)}
                                 title={zh ? '收藏模型' : 'Star model'}
-                                className="rounded p-0.5 text-muted hover:text-amber-400"
+                                className="rounded p-0.5 text-muted hover-text-warning"
                               >
                                 <Star
                                   className={`h-3 w-3 ${
-                                    m.starred ? 'fill-amber-400 text-amber-400' : ''
+                                    m.starred ? 'fill-amber-400 text-warning' : ''
                                   }`}
                                 />
                               </button>

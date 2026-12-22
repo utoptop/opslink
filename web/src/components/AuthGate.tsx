@@ -546,7 +546,7 @@ export function AuthGate({ monitor, status, onStatusChange }: AuthGateProps) {
           {error && (
             <div
               role="alert"
-              className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400"
+              className="rounded-xl border border-danger bg-danger-soft px-3.5 py-2.5 text-xs text-danger"
             >
               {error}
             </div>

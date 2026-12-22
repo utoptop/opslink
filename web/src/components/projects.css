@@ -590,32 +590,37 @@
 .proj-key-list header input {
   max-width: 300px;
 }
-.proj-dialog {
-  position: fixed;
-  inset: 0;
-  margin: auto;
-  color: var(--text-primary);
-  z-index: 12;
-  width: min(450px, 94vw);
-  max-height: 92dvh;
+.proj-modal-form fieldset {
+  display: grid;
+  gap: 12px;
   border: 0;
   padding: 0;
-  background: var(--bg-panel);
-  border-radius: 14px;
-  box-shadow: 0 22px 80px #0004;
-}
-.proj-dialog::backdrop {
-  background: #060d17a3;
-  backdrop-filter: blur(4px);
-}
-.proj-dialog .proj-actions {
-  justify-content: space-between;
-}
-.proj-dialog .proj-primary {
-  margin-left: auto;
-}
-.proj-dialog fieldset .proj-primary {
   margin: 0;
+}
+.proj-modal-form label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.proj-modal-form :where(input, select) {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-primary);
+}
+.proj-modal-form p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.proj-compose-pane {
+  display: grid;
+  gap: 14px;
 }
 .proj-repos {
   display: grid;

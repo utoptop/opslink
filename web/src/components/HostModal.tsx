@@ -288,7 +288,7 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
                   {t('hostModal.passwordLabel')} {!editing?.has_password && '*'}
                 </span>
                 {editing?.has_password && (
-                  <span className="text-[11px] font-normal text-emerald-400">
+                  <span className="text-[11px] font-normal text-success">
                     {t('hostModal.vaultKeepHint')}
                   </span>
                 )}
@@ -315,7 +315,7 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
                   </label>
                   <div className="flex items-center gap-2">
                     {editing?.has_private_key && !uploadedKeyInfo && (
-                      <span className="text-[11px] font-normal text-emerald-400">
+                      <span className="text-[11px] font-normal text-success">
                         {t('hostModal.vaultKeepHint')}
                       </span>
                     )}
@@ -338,7 +338,7 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
                 </div>
 
                 {uploadedKeyInfo && (
-                  <div className="mb-1.5 flex items-center justify-between rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-400">
+                  <div className="mb-1.5 flex items-center justify-between rounded-lg border border-success bg-success-soft px-2.5 py-1 text-[11px] text-success">
                     <span className="flex items-center gap-1.5 truncate">
                       <FileKey2 className="h-3.5 w-3.5 shrink-0" />
                       {t('hostModal.keyFileLoaded', {
@@ -389,7 +389,7 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
                 <label className="mb-1 flex items-center justify-between font-medium text-secondary">
                   <span>{t('hostModal.passphraseLabel')}</span>
                   {editing?.has_passphrase && !clearPassphrase && (
-                    <span className="text-[11px] font-normal text-emerald-400">
+                    <span className="text-[11px] font-normal text-success">
                       {t('hostModal.vaultKeepHint')}
                     </span>
                   )}
@@ -461,7 +461,7 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
           {editing?.known_host && !knownHostCleared && (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-subtle bg-panel p-3">
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-success">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   {t('hostModal.trustedTofu', { algo: editing.known_host.algorithm })}
                 </div>
@@ -515,7 +515,7 @@ export function HostModal({ hosts, editing, onClose, onSaved }: HostModalProps) 
         description={editing ? `${editing.name} (${editing.hostname}:${editing.port})` : undefined}
         impacts={[
           zh ? '清除已记录的 TOFU 主机公钥指纹' : 'Clears stored TOFU host key fingerprint',
-          zh ? '下次连接将重新校验并锁定新指纹，无人值守 SSH 授权需重新确认' : 'Next connection re-pins the host key; unattended SSH grants must be re-verified',
+          zh ? '下次连接将重新校验并锁定新指纹，后台独立运行 SSH 授权需重新确认' : 'Next connection re-pins the host key; unattended SSH grants must be re-verified',
         ]}
         confirmLabel={zh ? '确认重置' : 'Reset fingerprint'}
         busy={busy}

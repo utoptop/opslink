@@ -318,3 +318,55 @@ async fn authenticate_handle(
         }
     }
 }
+
+struct ProbeKeyHandler {
+    presented: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl client::Handler for ProbeKeyHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key = server_public_key.public_key();
+        let algo = key.algorithm().as_str().to_owned();
+        let fp = key.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+        if let Ok(mut guard) = self.presented.lock() {
+            *guard = Some((algo, fp));
+        }
+        // Abort immediately after capturing the host key; never send credentials.
+        Ok(false)
+    }
+}
+
+/// Probe an SSH host's presented public key `(algorithm, SHA256:...)` without authenticating.
+pub(crate) async fn probe_host_key(hostname: &str, port: u16) -> AppResult<(String, String)> {
+    let presented = Arc::new(Mutex::new(None));
+    let handler = ProbeKeyHandler {
+        presented: presented.clone(),
+    };
+    let addr = if hostname.contains(':') && !hostname.starts_with('[') {
+        format!("[{hostname}]:{port}")
+    } else {
+        format!("{hostname}:{port}")
+    };
+    let config = default_client_config();
+    let connect_fut = async {
+        let stream = TcpStream::connect(&addr)
+            .await
+            .map_err(|e| AppError::Ssh(format!("TCP connect to {addr} failed: {e}")))?;
+        let _ = client::connect_stream(config, stream, handler).await;
+        Ok::<_, AppError>(())
+    };
+    timeout(Duration::from_secs(5), connect_fut)
+        .await
+        .map_err(|_| AppError::Ssh(format!("SSH host key probe timed out for {addr}")))??;
+    let found = presented
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .ok_or_else(|| AppError::Ssh(format!("SSH server {addr} did not present a host key")))?;
+    Ok(found)
+}

@@ -43,7 +43,7 @@ export function Usage({
         <Back title={zh ? '最近 100 次请求' : 'Last 100 requests'} onBack={back} />
         <Data load={logs}>
           {({ logs }) => (
-            <section className="ac-list">
+            <section className="aia-list">
               {!logs.length && <p>{zh ? '暂无请求' : 'No requests'}</p>}
               {logs.map((l) => (
                 <details key={l.id}>
@@ -71,13 +71,13 @@ export function Usage({
         <Data load={api.listBudgetPolicies}>
           {({ policies }, reload) => (
             <>
-              <button className="ac-primary" onClick={() => set('new')}>
+              <button className="aia-primary" onClick={() => set('new')}>
                 <Plus />
                 {zh ? '添加预算' : 'Add budget'}
               </button>
-              <section className="ac-list">
+              <section className="aia-list">
                 {policies.map((p) => (
-                  <button key={p.id} className="ac-nav" onClick={() => set(p)}>
+                  <button key={p.id} className="aia-nav" onClick={() => set(p)}>
                     <strong>
                       {p.scope} · {p.scope_id}
                     </strong>
@@ -118,7 +118,7 @@ export function Usage({
                     }}
                   >
                     {edit === 'new' ? (
-                      <div className="ac-grid">
+                      <div className="aia-grid">
                         <label>
                           {zh ? '范围' : 'Scope'}
                           <select name="scope">
@@ -144,7 +144,7 @@ export function Usage({
                         ? '留空取消对应限制。轮次、工具与活动时长仅用于任务预算。'
                         : 'Blank removes a limit. Rounds, tools and time are task limits.'}
                     </p>
-                    <div className="ac-grid">
+                    <div className="aia-grid">
                       {fields.map((k, i) => (
                         <label key={k}>
                           {zh ? names[i] : k.replaceAll('_', ' ')}{' '}
@@ -177,16 +177,16 @@ export function Usage({
     );
   return (
     <>
-      <div className="ac-heading">
+      <div className="aia-heading">
         <h2>{zh ? '我的对话用量' : 'My chat usage'} · UTC</h2>
-        <div className="ac-actions">
+        <div className="aia-actions">
           <button onClick={() => select('budgets')}>{zh ? '预算' : 'Budgets'}</button>
           <button onClick={() => select('logs')}>{zh ? '请求记录' : 'Requests'}</button>
         </div>
       </div>
       <Data load={totals}>
         {(d) => (
-          <div className="ac-totals">
+          <div className="aia-totals">
             {['today', 'week', 'month'].map((k, i) => {
               const v = d[k]?.[0];
               return (

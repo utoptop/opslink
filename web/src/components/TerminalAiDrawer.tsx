@@ -18,6 +18,7 @@ import type { AiProviderDto, HostDto, PersistedToolTrace, StructuredGatewayError
 import { ModelSwitcher } from './ModelSwitcher';
 import RichMessage from './RichMessage';
 import type { TerminalLiveMeta } from './TerminalPane';
+import { ConfirmModal } from '../ui';
 
 interface DrawerMessage {
   id: string;
@@ -80,6 +81,7 @@ export function TerminalAiDrawer({
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [selectedModelId, setSelectedModelId] = useState<string>('');
   const [enableThinking, setEnableThinking] = useState(false);
+  const [confirmControl, setConfirmControl] = useState(false);
 
   const [chatsByTab, setChatsByTab] = useState<Record<string, TabChatState>>({});
   const [drafts, update] = useState<Record<string, string>>({});
@@ -404,17 +406,8 @@ export function TerminalAiDrawer({
             className="pty-danger"
             aria-pressed={controlled}
             onClick={() => {
-              if (
-                controlled ||
-                confirm(
-                  (zh
-                    ? '允许 AI 直接向当前终端输入和执行命令？切换标签或关闭助手后撤销。'
-                    : 'Allow AI to execute commands directly in this terminal?') +
-                    ' ' +
-                    host?.name,
-                )
-              )
-                onToggleAiControl(!controlled);
+              if (controlled) onToggleAiControl(false);
+              else setConfirmControl(true);
             }}
           >
             <ShieldAlert />
@@ -537,6 +530,21 @@ export function TerminalAiDrawer({
           )}
         </footer>
       </form>
+      <ConfirmModal
+        open={confirmControl}
+        danger
+        title={zh ? `允许 AI 接管终端「${host?.name || ''}」` : `Allow AI control on "${host?.name || ''}"`}
+        impacts={[
+          zh ? 'AI 将可直接向当前 SSH 终端输入并执行命令' : 'AI can type and execute commands directly in this SSH terminal',
+          zh ? '切换标签页、断开终端或关闭终端助手后将自动撤销接管权限' : 'Automatically revoked on tab switch, disconnect, or closing the assistant',
+        ]}
+        confirmLabel={zh ? '允许接管' : 'Allow control'}
+        onCancel={() => setConfirmControl(false)}
+        onConfirm={() => {
+          setConfirmControl(false);
+          onToggleAiControl(true);
+        }}
+      />
     </aside>
   );
 }

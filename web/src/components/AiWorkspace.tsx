@@ -86,8 +86,8 @@ import type {
 import RichMessage, { ZoomImage } from './RichMessage';
 import { FileButtons, FileList, readFiles, fileUrl } from './Attachments';
 import type { ChatFile } from '../types';
-import { AiSettingsModal } from './AiSettingsModal';
 import { ModelSwitcher } from './ModelSwitcher';
+import { ConfirmModal } from '../ui';
 
 interface AiWorkspaceProps {
   hosts: HostDto[];
@@ -95,6 +95,7 @@ interface AiWorkspaceProps {
   visible: boolean;
   onToast: (msg: string) => void;
   onOpenAiAdmin?: (tab?: string) => void;
+  onOpenApprovals?: () => void;
 }
 
 type ImageMode = 'auto' | 'square' | 'landscape' | 'portrait';
@@ -216,7 +217,7 @@ function CopilotMark({ creating }: { creating: boolean }) {
   );
 }
 
-export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }: AiWorkspaceProps) {
+export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin, onOpenApprovals }: AiWorkspaceProps) {
   const { t, locale } = useI18n();
   const zh = locale === 'zh';
   const { data: live } = useLive(visible);
@@ -234,7 +235,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
   }, [visible]);
 
   // Provider & model selection
-  const [settings, setSettings] = useState<AiSettingsResponse>({
+  const [, setSettings] = useState<AiSettingsResponse>({
     has_global_proxy: false,
     global_proxy_masked: null,
     updated_at: null,
@@ -244,12 +245,19 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
   const [modelErrors, setModelErrors] = useState<Record<string, string>>({});
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, DiscoveredModel[]>>({});
   const [selectedModelOverride, setSelectedModelOverride] = useState<string>('');
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [confirmDlg, setConfirmDlg] = useState<{
+    title: string;
+    impacts: string[];
+    danger?: boolean;
+    confirmLabel: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [immersive, expand] = useState(false),
     [route, setRoute] = useState(false),
     [routing, setRouting] = useState('');
   useEffect(() => {
-    if (!visible || settingsOpen) return;
+    if (!visible) return;
     let live = true;
     loadData<Routing>('/ai/routes')
       .then(({ policy }) => {
@@ -267,21 +275,21 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
     return () => {
       live = false;
     };
-  }, [visible, settingsOpen]);
+  }, [visible]);
   useEffect(() => {
     if (!immersive || !visible) return;
     const leave = (e: KeyboardEvent) => {
       if (
         e.key === 'Escape' &&
         !e.defaultPrevented &&
-        !settingsOpen &&
-        !document.querySelector('dialog[open]')
+        !document.querySelector('dialog[open]') &&
+        !document.querySelector('[role="dialog"]')
       )
         expand(false);
     };
     window.addEventListener('keydown', leave);
     return () => window.removeEventListener('keydown', leave);
-  }, [immersive, visible, settingsOpen]);
+  }, [immersive, visible]);
 
   // Multi-host / fleet scope selection
   const [allHostsMode, setAllHostsMode] = useState(false);
@@ -650,25 +658,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
     copilotStatus.hosts.every((h) => h.permission_mode === 'turbo'),
   );
 
-  const handleToggleTurboScope = async () => {
-    const targets = effectiveHostIds;
-    if (targets.length === 0) {
-      onToast(zh ? '请先选择至少一台目标主机再开启 Turbo 模式' : 'Select a target host first');
-      setSideTab('control');
-      toggleSide(true);
-      return;
-    }
-    const nextMode: AiPermissionMode = allTargetsTurbo ? 'deep_diagnostic' : 'turbo';
-    if (
-      nextMode === 'turbo' &&
-      !window.confirm(
-        (zh
-          ? '开启后 AI 可以直接修改并重启以下主机上的服务，此权限持续有效。确认开启？\n'
-          : 'Allow persistent autonomous changes on these hosts?\n') +
-          targets.map((id) => hostNameMap.get(id)).join(', '),
-      )
-    )
-      return;
+  const commitToggleTurboScope = async (targets: string[], nextMode: AiPermissionMode) => {
     setPermBusyHost('__turbo_batch__');
     setLiveDenial(null);
     try {
@@ -688,6 +678,32 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
     } finally {
       setPermBusyHost(null);
     }
+  };
+
+  const handleToggleTurboScope = async () => {
+    const targets = effectiveHostIds;
+    if (targets.length === 0) {
+      onToast(zh ? '请先选择至少一台目标主机再开启 Turbo 模式' : 'Select a target host first');
+      setSideTab('control');
+      toggleSide(true);
+      return;
+    }
+    const nextMode: AiPermissionMode = allTargetsTurbo ? 'deep_diagnostic' : 'turbo';
+    if (nextMode === 'turbo') {
+      const names = targets.map((id) => hostNameMap.get(id) || id).join('、');
+      setConfirmDlg({
+        title: zh ? `为 ${targets.length} 台主机开启免审批 Turbo 模式` : `Enable Turbo mode for ${targets.length} host(s)`,
+        impacts: [
+          zh ? `受影响主机：${names}` : `Affected hosts: ${names}`,
+          zh ? '开启后 AI 可直接修改并重启以下主机上的服务，无需逐次审批，此权限持续有效' : 'AI may modify and restart services autonomously without approval until disabled',
+        ],
+        danger: true,
+        confirmLabel: zh ? '确认开启 Turbo' : 'Enable Turbo',
+        onConfirm: () => commitToggleTurboScope(targets, nextMode),
+      });
+      return;
+    }
+    await commitToggleTurboScope(targets, nextMode);
   };
 
   const handleCloseDiagSession = async (sessionId: string) => {
@@ -1011,31 +1027,41 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
     }
   }
 
-  async function handleDeleteSession(sess: AiChatSessionRecord) {
+  function handleDeleteSession(sess: AiChatSessionRecord) {
     if (sessionRuntimes[sess.id]?.streaming || running.includes(sess.id)) {
       onToast(zh ? '请先停止生成' : 'Stop this reply first');
       return;
     }
-    if (!window.confirm(t('ai.deleteSessionConfirm', { title: sess.title }))) return;
-    try {
-      await api.deleteAiSession(sess.id);
-      const nextList = sessions.filter((s) => s.id !== sess.id);
-      setSessions(nextList);
-      setSessionRuntimes((prev) => {
-        const copy = { ...prev };
-        delete copy[sess.id];
-        return copy;
-      });
-      if (activeKey === sess.id) {
-        if (nextList.length > 0) {
-          void openSession(nextList[0].id);
-        } else {
-          startNewSession();
+    setConfirmDlg({
+      title: zh ? `删除会话「${sess.title}」` : `Delete session "${sess.title}"`,
+      impacts: [
+        zh ? '该会话的历史对话记录将被永久移除，无法恢复' : 'Conversation history in this session will be permanently deleted',
+        zh ? '已执行的审计记录仍会保留' : 'Audit history remains preserved',
+      ],
+      danger: true,
+      confirmLabel: zh ? '确认删除' : 'Delete',
+      onConfirm: async () => {
+        try {
+          await api.deleteAiSession(sess.id);
+          const nextList = sessions.filter((s) => s.id !== sess.id);
+          setSessions(nextList);
+          setSessionRuntimes((prev) => {
+            const copy = { ...prev };
+            delete copy[sess.id];
+            return copy;
+          });
+          if (activeKey === sess.id) {
+            if (nextList.length > 0) {
+              void openSession(nextList[0].id);
+            } else {
+              startNewSession();
+            }
+          }
+        } catch (err) {
+          onToast(err instanceof ApiError ? err.message : 'Failed to delete session.');
         }
-      }
-    } catch (err) {
-      onToast(err instanceof ApiError ? err.message : 'Failed to delete session.');
-    }
+      },
+    });
   }
 
   function toggleHostInScope(hostId: string) {
@@ -1115,7 +1141,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
     follow.current = true;
     sessionEpoch.current++;
     if (!selectedProviderId) {
-      setSettingsOpen(true);
+      onOpenAiAdmin?.('providers');
       onToast(t('ai.configureFirstToast'));
       return;
     }
@@ -1441,20 +1467,23 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
     void sendPrompt(input);
   }
 
-  async function handleApproveProposal(proposal: ActionProposalRecord) {
+  async function handleApproveProposal(proposal: ActionProposalRecord, confirmed = false) {
     if (executingProposalIds.has(proposal.id)) return;
-    if (
-      ['high', 'critical'].includes(proposal.risk_level) &&
-      !confirm(
-        '再次确认在 ' +
-          hostNameMap.get(proposal.host_id) +
-          ' 执行以下高风险操作？\n\n' +
-          proposal.command +
-          '\n\n回滚方案\n' +
-          proposal.rollback_plan,
-      )
-    )
+    if (['high', 'critical'].includes(proposal.risk_level) && !confirmed) {
+      const targetName = hostNameMap.get(proposal.host_id) || proposal.host_id;
+      setConfirmDlg({
+        title: zh ? `确认执行高风险提案 · ${proposal.title}` : `Confirm high-risk proposal · ${proposal.title}`,
+        impacts: [
+          zh ? `目标主机：${targetName}（风险等级：${proposal.risk_level}）` : `Target host: ${targetName} (risk: ${proposal.risk_level})`,
+          zh ? `待执行命令：${proposal.command}` : `Command: ${proposal.command}`,
+          zh ? `回滚方案：${proposal.rollback_plan || '无自动回滚，请人工核实'}` : `Rollback: ${proposal.rollback_plan || 'Manual verification required'}`,
+        ],
+        danger: true,
+        confirmLabel: zh ? '确认执行' : 'Execute',
+        onConfirm: () => handleApproveProposal(proposal, true),
+      });
       return;
+    }
     setExecutingProposalIds((prev) => new Set(prev).add(proposal.id));
 
     try {
@@ -1544,7 +1573,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
           icon: Box,
           title: zh ? '等距插画' : 'Isometric',
           prompt: zh
-            ? '为云服务控制台绘制等距插画，青蓝色服务器集群悬浮在深色背景上，光线柔和。'
+            ? '为云服务控制台绘制等距插画，青蓝色主机集群悬浮在深色背景上，光线柔和。'
             : 'An isometric cloud console illustration with teal servers and soft lighting on a dark background.',
         },
         {
@@ -1580,7 +1609,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
             : 'Review the attached configuration changes for risk, verification and rollback.',
         },
       ];
-  const activeIncidents = live?.hosts.reduce((a, h) => a + h.alerts, 0) ?? 0;
+  const activeIncidents = live?.hosts?.reduce((a, h) => a + h.alerts, 0) ?? 0;
   const sendLabel = imageMode ? (zh ? '生成' : 'Create') : t('ai.send');
 
   return (
@@ -1734,7 +1763,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                           type="button"
                           onClick={() => void handleDeleteSession(sess)}
                           title={t('common.delete')}
-                          className="shrink-0 rounded p-1 text-muted opacity-0 transition group-hover:opacity-100 focus:opacity-100 hover:text-rose-400"
+                          className="shrink-0 rounded p-1 text-muted opacity-0 transition group-hover:opacity-100 focus:opacity-100 hover-text-danger"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -1859,12 +1888,12 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                         }
                         className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition disabled:opacity-50 ${
                           allTargetsTurbo
-                            ? 'border-amber-500/60 bg-amber-500/20 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.22)] hover:bg-amber-500/30'
-                            : 'hover-elevated border-subtle bg-card text-secondary hover:text-amber-300'
+                            ? 'border-warning bg-warning-soft text-warning shadow-[0_0_12px_rgba(245,158,11,0.22)] hover-bg-warning-soft'
+                            : 'hover-elevated border-subtle bg-card text-secondary hover-text-warning'
                         }`}
                       >
                         <Zap
-                          className={`h-3.5 w-3.5 ${allTargetsTurbo ? 'fill-amber-400 text-amber-400' : ''}`}
+                          className={`h-3.5 w-3.5 ${allTargetsTurbo ? 'fill-amber-400 text-warning' : ''}`}
                         />
                         <span>{allTargetsTurbo ? (zh ? 'Turbo 开启' : 'Turbo ON') : 'Turbo'}</span>
                       </button>
@@ -1899,9 +1928,13 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
               <button
                 className="copilot-icon"
                 type="button"
-                aria-label={zh ? '模型设置' : 'Model settings'}
-                title={zh ? '模型设置' : 'Model settings'}
-                onClick={() => setSettingsOpen(true)}
+                aria-label={zh ? 'AI 管理中心' : 'AI Admin'}
+                title={zh ? 'AI 管理中心' : 'AI Admin'}
+                onClick={() =>
+                  onOpenAiAdmin
+                    ? onOpenAiAdmin('providers')
+                    : onToast(zh ? '请前往「设置 → AI 管理中心」配置模型' : 'Open Settings → AI Admin')
+                }
               >
                 <Settings2 size={16} />
               </button>
@@ -1915,7 +1948,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                   aria-label={
                     zh ? `${pendingProposalsCount} 项待审批` : `${pendingProposalsCount} awaiting review`
                   }
-                  className="pending-action flex h-7 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 text-[11px] font-medium text-amber-400 hover:bg-amber-500/25"
+                  className="pending-action flex h-7 items-center gap-1 rounded-lg border border-warning bg-warning-soft px-2 text-[11px] font-medium text-warning hover-bg-warning-soft"
                 >
                   <ClipboardList className="h-3.5 w-3.5" />
                   <span>{pendingProposalsCount}</span>
@@ -1977,9 +2010,9 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                     <div
                       className={`h-full rounded-full transition-all ${
                         contextUsage.used / contextUsage.window >= 0.85
-                          ? 'bg-rose-400'
+                          ? 'bg-danger'
                           : contextUsage.used / contextUsage.window >= 0.65
-                            ? 'bg-amber-400'
+                            ? 'bg-warning'
                             : 'bg-[var(--accent)]'
                       }`}
                       style={{
@@ -1997,7 +2030,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                 </div>
               )}
               {budgetAlert && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/12 px-2.5 py-1 text-amber-300">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-warning bg-warning-soft px-2.5 py-1 text-warning">
                   <span className="flex items-center gap-1.5">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                     {zh
@@ -2009,7 +2042,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                       <button
                         type="button"
                         onClick={() => onOpenAiAdmin('budgets')}
-                        className="rounded bg-amber-500/20 px-1.5 py-0.5 font-semibold text-amber-200 hover:bg-amber-500/30"
+                        className="rounded bg-warning-soft px-1.5 py-0.5 font-semibold text-warning hover-bg-warning-soft"
                       >
                         {zh ? '调整预算' : 'Adjust'}
                       </button>
@@ -2017,7 +2050,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                     <button
                       type="button"
                       onClick={() => setBudgetAlert(null)}
-                      className="text-amber-300 hover:text-amber-100"
+                      className="text-warning hover-text-warning"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -2043,7 +2076,11 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                 {!activeProvider ? (
                   <button
                     type="button"
-                    onClick={() => setSettingsOpen(true)}
+                    onClick={() =>
+                      onOpenAiAdmin
+                        ? onOpenAiAdmin('providers')
+                        : onToast(t('ai.configureFirstToast'))
+                    }
                     className="btn-accent rounded-xl px-4 py-1.5 text-xs font-semibold"
                   >
                     {t('ai.configureFirstBtn')}
@@ -2129,12 +2166,30 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                   title={zh ? '复制全文' : 'Copy response'}
                                   aria-label={zh ? '复制全文' : 'Copy response'}
                                   onClick={async () => {
+                                    let ok = false;
                                     try {
                                       await navigator.clipboard.writeText(m.content);
+                                      ok = true;
+                                    } catch {
+                                      try {
+                                        const ta = document.createElement('textarea');
+                                        ta.value = m.content;
+                                        ta.setAttribute('readonly', '');
+                                        ta.style.position = 'fixed';
+                                        ta.style.opacity = '0';
+                                        document.body.appendChild(ta);
+                                        ta.select();
+                                        ok = document.execCommand('copy');
+                                        document.body.removeChild(ta);
+                                      } catch {
+                                        ok = false;
+                                      }
+                                    }
+                                    if (ok) {
                                       markCopied(m.id);
                                       setTimeout(() => markCopied(''), 1800);
-                                    } catch {
-                                      window.prompt('Copy', m.content);
+                                    } else {
+                                      onToast(zh ? '复制失败，请手动选中复制' : 'Clipboard unavailable');
                                     }
                                   }}
                                 >
@@ -2164,13 +2219,13 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                         {tr.status === 'running' ? (
                                           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
                                         ) : tr.status === 'pending' ? (
-                                          <span className="shrink-0 text-amber-400">
+                                          <span className="shrink-0 text-warning">
                                             {zh ? '待审批' : 'Pending'}
                                           </span>
                                         ) : tr.status === 'ok' ? (
-                                          <Wrench className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                          <Wrench className="h-3.5 w-3.5 shrink-0 text-success" />
                                         ) : (
-                                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warning" />
                                         )}
                                         <span className="font-mono-code font-semibold text-primary truncate shrink-0 max-w-[55%]">
                                           {tr.name}
@@ -2182,7 +2237,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                       <span
                                         className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] ${
                                           tr.name === 'propose_action'
-                                            ? 'bg-amber-500/15 text-amber-400'
+                                            ? 'bg-warning-soft text-warning'
                                             : 'bg-elevated text-muted'
                                         }`}
                                       >
@@ -2196,8 +2251,8 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                             )}
 
                             {m.reasoning && (
-                              <details className="rounded-xl border border-purple-500/30 bg-purple-500/8 px-3 py-2 text-[11.5px] text-secondary">
-                                <summary className="flex cursor-pointer select-none items-center gap-1.5 font-medium text-purple-300">
+                              <details className="rounded-xl border border-purple bg-purple-soft px-3 py-2 text-[11.5px] text-secondary">
+                                <summary className="flex cursor-pointer select-none items-center gap-1.5 font-medium text-purple">
                                   <Brain className="h-3.5 w-3.5" />
                                   {zh ? '思考摘要 (Reasoning Summary)' : 'Reasoning Summary'}
                                 </summary>
@@ -2278,9 +2333,9 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                             })}
 
                             {m.error && (
-                              <div className="space-y-2 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+                              <div className="space-y-2 rounded-xl border border-danger bg-danger-soft p-3 text-xs text-danger">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex items-center gap-1.5 font-semibold text-rose-400">
+                                  <div className="flex items-center gap-1.5 font-semibold text-danger">
                                     <AlertTriangle className="h-4 w-4 shrink-0" />
                                     <span>
                                       {m.errorCode ?? m.errorDetails?.code ?? (zh ? '执行错误' : 'Error')}
@@ -2302,7 +2357,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                                 : 'budgets';
                                         onOpenAiAdmin(targetTab);
                                       }}
-                                      className="rounded-lg border border-rose-400/40 bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                                      className="rounded-lg border border-danger bg-danger-soft px-2.5 py-0.5 text-[11px] font-semibold text-danger hover-bg-danger-soft"
                                     >
                                       {zh ? '前往 AI 管理中心调整' : 'Open AI Admin'}
                                     </button>
@@ -2310,7 +2365,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 </div>
                                 <div className="leading-relaxed">{m.error}</div>
                                 {m.errorDetails && (
-                                  <div className="font-mono-code flex flex-wrap gap-x-4 gap-y-1 rounded-lg bg-black/20 px-2.5 py-1.5 text-[10.5px] text-rose-200/90">
+                                  <div className="font-mono-code flex flex-wrap gap-x-4 gap-y-1 rounded-lg bg-black/20 px-2.5 py-1.5 text-[10.5px] text-danger">
                                     {m.errorDetails.scope && <span>scope: {m.errorDetails.scope}</span>}
                                     {m.errorDetails.metric && (
                                       <span>metric: {m.errorDetails.metric}</span>
@@ -2416,7 +2471,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                         type="button"
                         aria-label={zh ? `移除 ${a.name}` : `Remove ${a.name}`}
                         onClick={() => setAttachedAssets((prev) => prev.filter((x) => x.id !== a.id))}
-                        className="text-muted hover:text-rose-400"
+                        className="text-muted hover-text-danger"
                       >
                         <X className="h-3 w-3" />
                       </button>
@@ -2601,7 +2656,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                     onClick={stopCurrentSession}
                     aria-label={t('ai.stopGen')}
                     title={t('ai.stopGen')}
-                    className="copilot-stop text-rose-400"
+                    className="copilot-stop text-danger"
                   >
                     <Square size={13} fill="currentColor" />
                   </button>
@@ -2671,7 +2726,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                   onClick={() => setSideTab('proposals')}
                   className={`flex items-center justify-center gap-1 rounded-md py-1 font-medium transition ${
                     sideTab === 'proposals'
-                      ? 'bg-amber-500/20 text-amber-400'
+                      ? 'bg-warning-soft text-warning'
                       : 'text-muted hover:text-primary'
                   }`}
                 >
@@ -2680,7 +2735,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                     <span
                       className={`rounded px-1 text-[9.5px] tabular-nums ${
                         pendingProposalsCount > 0
-                          ? 'bg-amber-500/25 text-amber-300'
+                          ? 'bg-warning-soft text-warning'
                           : 'bg-elevated text-muted'
                       }`}
                     >
@@ -2724,7 +2779,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                       activeProvider?.provider_type === 'nexus' &&
                       modelErrors[activeProvider.id] && (
                         <p
-                          className="break-words text-[10.5px] text-rose-400"
+                          className="break-words text-[10.5px] text-danger"
                           role="alert"
                           title={modelErrors[activeProvider.id]}
                         >
@@ -2741,7 +2796,11 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                       />
                       <button
                         type="button"
-                        onClick={() => (onOpenAiAdmin ? onOpenAiAdmin('budgets') : setSettingsOpen(true))}
+                        onClick={() =>
+                          onOpenAiAdmin
+                            ? onOpenAiAdmin('budgets')
+                            : onToast(zh ? '请前往「设置 → AI 管理中心」' : 'Open Settings → AI Admin')
+                        }
                         className="hover-elevated flex items-center justify-center gap-1 rounded-lg border border-subtle bg-panel px-2 py-1 text-[11px] font-medium text-secondary hover:text-primary"
                       >
                         <Settings2 className="h-3 w-3 text-accent" />
@@ -2821,7 +2880,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 >
                                   <span
                                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                      h.connected ? 'bg-emerald-400' : 'bg-slate-500/70'
+                                      h.connected ? 'bg-success' : 'bg-muted-dot'
                                     }`}
                                   />
                                   <span className="truncate">{h.name}</span>
@@ -2851,7 +2910,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                       {copilotStatus.hosts.length === 0 ? (
                         <p className="text-[10.5px] text-muted">
                           {zh
-                            ? '当前为仅对话模式；选择目标服务器后启用对应主机诊断工具。'
+                            ? '当前为仅对话模式；选择目标主机后启用对应主机诊断工具。'
                             : 'Chat-only mode; select a target server to authorize host tools.'}
                         </p>
                       ) : (
@@ -2865,7 +2924,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 <span className="flex min-w-0 items-center gap-1 font-semibold text-primary">
                                   <span
                                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                      hs.ssh_connected ? 'bg-emerald-400' : 'bg-slate-500'
+                                      hs.ssh_connected ? 'bg-success' : 'bg-muted-dot'
                                     }`}
                                   />
                                   <span className="truncate">{hs.host_name}</span>
@@ -2906,7 +2965,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 </option>
                               </select>
                               {hs.permission_mode === 'turbo' && (
-                                <div className="flex items-center gap-1 text-[10px] font-medium text-amber-400">
+                                <div className="flex items-center gap-1 text-[10px] font-medium text-warning">
                                   <Zap className="h-2.5 w-2.5 fill-amber-400" />
                                   {zh
                                     ? 'Turbo 已启用：免审批直执行所有操作'
@@ -2914,7 +2973,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 </div>
                               )}
                               {hs.shared_terminals_count > 0 && (
-                                <div className="flex items-center gap-1 text-[10px] text-emerald-400">
+                                <div className="flex items-center gap-1 text-[10px] text-success">
                                   <Eye className="h-2.5 w-2.5" />
                                   {zh
                                     ? `已共享 ${hs.shared_terminals_count} 个只读协同终端`
@@ -2955,7 +3014,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                               type="button"
                               onClick={() => void handleCloseDiagSession(ds.session_id)}
                               title={zh ? '立即关闭并释放会话' : 'Close diagnostic session'}
-                              className="hover-elevated shrink-0 rounded p-1 text-muted hover:text-rose-400"
+                              className="hover-elevated shrink-0 rounded p-1 text-muted hover-text-danger"
                             >
                               <X className="h-3 w-3" />
                             </button>
@@ -3006,7 +3065,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                         <button
                           type="button"
                           onClick={() => setSideTab('proposals')}
-                          className="flex w-full items-center justify-between rounded-lg border border-amber-500/40 bg-amber-500/12 px-2 py-1 text-[10.5px] font-medium text-amber-400 hover:bg-amber-500/20"
+                          className="flex w-full items-center justify-between rounded-lg border border-warning bg-warning-soft px-2 py-1 text-[10.5px] font-medium text-warning hover-bg-warning-soft"
                         >
                           <span className="flex items-center gap-1">
                             <Lock className="h-3 w-3" />
@@ -3020,8 +3079,8 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
 
                       {/* Permission Denial Reason Alert */}
                       {(liveDenial || copilotStatus.recent_denials.length > 0) && (
-                        <div className="space-y-1 rounded-lg border border-rose-500/35 bg-rose-500/10 p-2 text-[10px] text-rose-300">
-                          <div className="flex items-center justify-between gap-1 font-semibold text-rose-400">
+                        <div className="space-y-1 rounded-lg border border-danger bg-danger-soft p-2 text-[10px] text-danger">
+                          <div className="flex items-center justify-between gap-1 font-semibold text-danger">
                             <span className="flex items-center gap-1">
                               <ShieldAlert className="h-3 w-3 shrink-0" />
                               {zh ? '最近权限拦截' : 'Permission Denied'}
@@ -3030,7 +3089,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                               <button
                                 type="button"
                                 onClick={() => setLiveDenial(null)}
-                                className="text-rose-300 hover:text-rose-100"
+                                className="text-danger hover-text-danger"
                               >
                                 <X className="h-2.5 w-2.5" />
                               </button>
@@ -3075,7 +3134,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                       <span className="ai-card-title flex items-center gap-1.5">
                         <Radio
                           className={`h-3.5 w-3.5 ${
-                            watchEnabled ? 'animate-pulse text-emerald-400' : 'text-accent'
+                            watchEnabled ? 'animate-pulse text-success' : 'text-accent'
                           }`}
                         />
                         {t('ai.fleetPanelBtn')}
@@ -3102,7 +3161,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                               onClick={() => void toggleWatch()}
                               className={`flex flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 py-1 text-[10.5px] font-medium transition ${
                                 watchEnabled
-                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                                  ? 'border-success bg-success-soft text-success'
                                   : 'hover-elevated border-subtle bg-panel text-secondary'
                               }`}
                             >
@@ -3169,7 +3228,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 </div>
                                 <div className="rounded-lg border border-subtle bg-panel px-2 py-1.5">
                                   <div className="flex items-center gap-1 text-[9.5px] text-muted">
-                                    <MemoryStick className="h-2.5 w-2.5 text-purple-400" />
+                                    <MemoryStick className="h-2.5 w-2.5 text-purple" />
                                     RAM
                                   </div>
                                   <div className="font-mono-code text-xs font-bold text-primary">
@@ -3182,13 +3241,13 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 </div>
                                 <div className="rounded-lg border border-subtle bg-panel px-2 py-1.5">
                                   <div className="flex items-center gap-1 text-[9.5px] text-muted">
-                                    <HardDrive className="h-2.5 w-2.5 text-amber-400" />
+                                    <HardDrive className="h-2.5 w-2.5 text-warning" />
                                     {zh ? '峰值磁盘' : 'Disk'}
                                   </div>
                                   <div
                                     className={`font-mono-code text-xs font-bold ${
                                       fleetSummary.max_disk_percent >= 85
-                                        ? 'text-rose-400'
+                                        ? 'text-danger'
                                         : 'text-primary'
                                     }`}
                                   >
@@ -3197,7 +3256,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 </div>
                                 <div className="rounded-lg border border-subtle bg-panel px-2 py-1.5">
                                   <div className="flex items-center gap-1 text-[9.5px] text-muted">
-                                    <Box className="h-2.5 w-2.5 text-emerald-400" />
+                                    <Box className="h-2.5 w-2.5 text-success" />
                                     Docker
                                   </div>
                                   <div className="font-mono-code text-xs font-bold text-primary">
@@ -3207,16 +3266,16 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                 <div
                                   className={`rounded-lg border px-2 py-1.5 ${
                                     fleetSummary.alerts.length > 0
-                                      ? 'border-amber-500/40 bg-amber-500/10'
-                                      : 'border-emerald-500/30 bg-emerald-500/10'
+                                      ? 'border-warning bg-warning-soft'
+                                      : 'border-success bg-success-soft'
                                   }`}
                                 >
                                   <div className="text-[9.5px] text-muted">{zh ? '状态' : 'Health'}</div>
                                   <div
                                     className={`truncate text-[11px] font-semibold ${
                                       fleetSummary.alerts.length > 0
-                                        ? 'text-amber-400'
-                                        : 'text-emerald-400'
+                                        ? 'text-warning'
+                                        : 'text-success'
                                     }`}
                                   >
                                     {fleetSummary.alerts.length > 0
@@ -3242,10 +3301,10 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                           <span
                                             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                               snap
-                                                ? 'bg-emerald-400'
+                                                ? 'bg-success'
                                                 : fh.error
-                                                  ? 'bg-rose-400'
-                                                  : 'bg-slate-500'
+                                                  ? 'bg-danger'
+                                                  : 'bg-muted-dot'
                                             }`}
                                           />
                                           <span className="truncate font-semibold text-primary">
@@ -3262,7 +3321,7 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                             {maxDisk !== null ? `${maxDisk.toFixed(0)}%` : '—'}
                                           </div>
                                         ) : (
-                                          <div className="mt-0.5 truncate text-[9.5px] text-rose-400">
+                                          <div className="mt-0.5 truncate text-[9.5px] text-danger">
                                             {fh.error ?? 'Not sampled'}
                                           </div>
                                         )}
@@ -3279,8 +3338,8 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                                       key={`${al.host_id}-${idx}`}
                                       className={`flex items-start gap-1 rounded-lg px-2 py-1 text-[10px] ${
                                         al.severity === 'critical'
-                                          ? 'bg-rose-500/15 text-rose-400'
-                                          : 'bg-amber-500/15 text-amber-400'
+                                          ? 'bg-danger-soft text-danger'
+                                          : 'bg-warning-soft text-warning'
                                       }`}
                                     >
                                       <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
@@ -3324,28 +3383,46 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                   )}
 
                   {/* Compact Safety Guarantee Badge */}
-                  <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[10.5px] text-emerald-400">
+                  <div className="flex items-center gap-1.5 rounded-lg border border-success bg-success-soft px-2.5 py-1.5 text-[10.5px] text-success">
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                     <span className="leading-snug">{t('ai.safetyBadge')}</span>
                   </div>
                 </>
               ) : sideTab === 'proposals' ? (
-                proposalList.length === 0 ? (
-                  <div className="mt-8 px-3 text-center text-[11px] leading-relaxed text-muted">
-                    {t('ai.noProposals')}
-                  </div>
-                ) : (
-                  proposalList.map((prop) => (
-                    <ProposalCard
-                      key={prop.id}
-                      proposal={prop}
-                      hostName={hostNameMap.get(prop.host_id)}
-                      busy={executingProposalIds.has(prop.id)}
-                      onApprove={() => void handleApproveProposal(prop)}
-                      onReject={() => void handleRejectProposal(prop)}
-                    />
-                  ))
-                )
+                <div className="space-y-2">
+                  {onOpenApprovals && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-subtle bg-panel px-2.5 py-1.5 text-[11px]">
+                      <span className="text-muted">
+                        {zh
+                          ? `${pendingProposalsCount} 项待审批`
+                          : `${pendingProposalsCount} pending`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenApprovals()}
+                        className="font-semibold text-accent hover:underline"
+                      >
+                        {zh ? '查看全部审批' : 'All Approvals'}
+                      </button>
+                    </div>
+                  )}
+                  {proposalList.length === 0 ? (
+                    <div className="mt-6 px-3 text-center text-[11px] leading-relaxed text-muted">
+                      {t('ai.noProposals')}
+                    </div>
+                  ) : (
+                    proposalList.map((prop) => (
+                      <ProposalCard
+                        key={prop.id}
+                        proposal={prop}
+                        hostName={hostNameMap.get(prop.host_id)}
+                        busy={executingProposalIds.has(prop.id)}
+                        onApprove={() => void handleApproveProposal(prop)}
+                        onReject={() => void handleRejectProposal(prop)}
+                      />
+                    ))
+                  )}
+                </div>
               ) : auditLogs.length === 0 ? (
                 <div className="mt-8 text-center text-[11px] text-muted">{t('ai.noAudit')}</div>
               ) : (
@@ -3358,10 +3435,10 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
                       <span
                         className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] ${
                           log.status === 'ok'
-                            ? 'bg-emerald-500/15 text-emerald-400'
+                            ? 'bg-success-soft text-success'
                             : log.status === 'blocked' || log.status === 'failed'
-                              ? 'bg-rose-500/15 text-rose-400'
-                              : 'bg-amber-500/15 text-amber-400'
+                              ? 'bg-danger-soft text-danger'
+                              : 'bg-warning-soft text-warning'
                         }`}
                       >
                         {log.status}
@@ -3382,23 +3459,27 @@ export function AiWorkspace({ hosts, request, visible, onToast, onOpenAiAdmin }:
         )}
       </div>
 
-      {settingsOpen && (
-        <AiSettingsModal
-          settings={settings}
-          providers={providers}
-          onSelect={(p) => {
-            setRoute(false);
-            setSelectedProviderId(p.id);
-            setSelectedModelOverride('');
-          }}
-          onClose={() => setSettingsOpen(false)}
-          onRefresh={async () => {
-            fetchedProvidersRef.current.clear();
-            setModelsByProvider({});
-            await loadConfig();
-          }}
-        />
-      )}
+      <ConfirmModal
+        open={Boolean(confirmDlg)}
+        title={confirmDlg?.title || ''}
+        impacts={confirmDlg?.impacts || []}
+        danger={confirmDlg?.danger}
+        confirmLabel={confirmDlg?.confirmLabel}
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setConfirmDlg(null);
+        }}
+        onConfirm={async () => {
+          if (!confirmDlg) return;
+          setConfirmBusy(true);
+          try {
+            await confirmDlg.onConfirm();
+            setConfirmDlg(null);
+          } finally {
+            setConfirmBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }
@@ -3415,15 +3496,15 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
   const { t } = useI18n();
   const riskBadge =
     proposal.risk_level === 'critical'
-      ? 'bg-rose-500/20 text-rose-400 ring-rose-500/40'
+      ? 'bg-danger-soft text-danger ring-danger'
       : proposal.risk_level === 'high'
-        ? 'bg-orange-500/20 text-orange-400 ring-orange-500/40'
+        ? 'bg-warning-soft text-warning ring-warning'
         : proposal.risk_level === 'medium'
-          ? 'bg-amber-500/20 text-amber-400 ring-amber-500/40'
-          : 'bg-emerald-500/20 text-emerald-400 ring-emerald-500/40';
+          ? 'bg-warning-soft text-warning ring-warning'
+          : 'bg-success-soft text-success ring-success';
 
   return (
-    <div className="rounded-xl border border-amber-500/35 bg-card p-3.5 text-xs">
+    <div className="rounded-xl border border-warning bg-card p-3.5 text-xs">
       <div className="flex flex-wrap items-center gap-1.5">
         {hostName && (
           <span className="badge-accent rounded-md px-1.5 py-0.5 text-[10px] font-semibold">
@@ -3441,14 +3522,14 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
         <span
           className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium uppercase ${
             proposal.status === 'succeeded'
-              ? 'bg-emerald-500/15 text-emerald-400'
+              ? 'bg-success-soft text-success'
               : proposal.status === 'failed'
-                ? 'bg-rose-500/15 text-rose-400'
+                ? 'bg-danger-soft text-danger'
                 : proposal.status === 'rejected'
                   ? 'bg-elevated text-muted'
                   : proposal.status === 'executing'
                     ? 'badge-accent'
-                    : 'bg-amber-500/20 text-amber-400'
+                    : 'bg-warning-soft text-warning'
           }`}
         >
           {proposal.status}
@@ -3470,7 +3551,7 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
         </details>
       )}
       {proposal.status === 'unknown' && (
-        <p role="alert" className="mt-2 text-amber-400">
+        <p role="alert" className="mt-2 text-warning">
           执行结果未知。请先核对目标状态，禁止直接重发。
         </p>
       )}
@@ -3485,7 +3566,7 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
         <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted">
           {t('ai.command')}
         </div>
-        <pre className="font-mono-code overflow-x-auto rounded-lg bg-terminal px-2.5 py-2 text-[11px] text-amber-300">
+        <pre className="font-mono-code overflow-x-auto rounded-lg bg-terminal px-2.5 py-2 text-[11px] text-warning">
           {proposal.command}
         </pre>
       </div>
@@ -3495,7 +3576,7 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
           <div className="mb-1 text-[10px] font-medium uppercase tracking-wider text-muted">
             {t('ai.configDiff')}
           </div>
-          <pre className="font-mono-code max-h-40 overflow-auto rounded-lg bg-terminal px-2.5 py-2 text-[11px] text-slate-200">
+          <pre className="font-mono-code max-h-40 overflow-auto rounded-lg bg-terminal px-2.5 py-2 text-[11px] text-secondary">
             {proposal.config_diff}
           </pre>
         </div>
@@ -3512,7 +3593,7 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
             <span>{t('ai.execOutput')}</span>
             {proposal.exit_code !== null && <span>exit {proposal.exit_code}</span>}
           </div>
-          <pre className="font-mono-code max-h-44 overflow-auto rounded-lg bg-terminal px-2.5 py-2 text-[11px] text-emerald-300">
+          <pre className="font-mono-code max-h-44 overflow-auto rounded-lg bg-terminal px-2.5 py-2 text-[11px] text-success">
             {proposal.output_log}
           </pre>
         </div>
@@ -3524,7 +3605,7 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
           <button
             onClick={onReject}
             disabled={busy}
-            className="hover-elevated flex items-center gap-1 rounded-lg border border-subtle bg-panel px-3 py-1.5 text-[11px] font-medium text-secondary hover:border-rose-500/40 hover:text-rose-400"
+            className="hover-elevated flex items-center gap-1 rounded-lg border border-subtle bg-panel px-3 py-1.5 text-[11px] font-medium text-secondary hover-border-danger hover-text-danger"
           >
             <XCircle className="h-3.5 w-3.5" />
             {t('ai.reject')}
@@ -3532,7 +3613,7 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
           <button
             onClick={onApprove}
             disabled={busy}
-            className="flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+            className="flex items-center gap-1 rounded-lg bg-success px-3 py-1.5 text-[11px] font-semibold text-on-solid hover-bg-success disabled:opacity-50"
           >
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
             {t('ai.approveExec')}
@@ -3541,7 +3622,7 @@ function ProposalCard({ proposal, hostName, busy, onApprove, onReject }: Proposa
       )}
 
       {proposal.status === 'succeeded' && (
-        <div className="mt-2 flex items-center gap-1 text-[11px] text-emerald-400">
+        <div className="mt-2 flex items-center gap-1 text-[11px] text-success">
           <CheckCircle2 className="h-3.5 w-3.5" />
           {t('ai.executedOk')} · 业务核验见任务面板
         </div>

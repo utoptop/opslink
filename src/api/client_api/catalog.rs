@@ -526,6 +526,19 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
                 return Err(bad("command: do not include credentials"));
             }
             "host_id" | "target_id" if !k.permits(name, s) => return Err(host_denied(s)),
+            "host_id" if !k.profile.permits_tool_on_host(name, s) => {
+                let req = required_scope_for_tool(name);
+                return Err(AppError::Structured {
+                    status: StatusCode::FORBIDDEN,
+                    code: "CLIENT_SCOPE".into(),
+                    message: format!("Host '{s}' role does not permit tool '{name}'"),
+                    details: json!({
+                        "denied_host": s,
+                        "denied_tool": name,
+                        "missing_scope": (!req.is_empty()).then_some(req),
+                    }),
+                });
+            }
             "request_id"
                 if !public_id(s)
                     || !s
@@ -648,6 +661,12 @@ pub(super) fn validate(k: &Key, name: &str, args: &Value) -> AppResult<&'static 
             }
         }
     }
+    if k.profile.has_profile
+        && let Some((guardrail, access_center::GuardrailPolicy::Deny)) =
+            access_center::match_host_guardrail(&k.profile.guardrails, name, args)
+    {
+        return Err(access_center::guardrail_denied_error(guardrail, name));
+    }
     Ok(t)
 }
 pub(super) fn uses_ssh(name: &str) -> bool {
@@ -715,31 +734,29 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
     let serial = k.serial;
     if op == "cloud_accounts_list" {
         let proof = k.workspace_proof.clone();
+        let ws_ctx = k.cloud_context();
         return st
             .db
             .with_conn(move |c| {
                 if let Some(proof) = proof {
-                    let (_, can_read, can_write) =
+                    let (wk_id, can_read, can_write) =
                         crate::api::workspaces::client_cloud_auth(c, &proof)?;
                     if !can_read {
                         return Err(missing_cloud_scope("cloud.read"));
                     }
-                    return crate::api::workspaces::client_cloud_accounts(
-                        c, &proof, true, can_write, &args,
-                    );
+                    let mut ctx = ws_ctx;
+                    ctx.key_id = wk_id;
+                    ctx.can_read = can_read;
+                    ctx.can_write = can_write;
+                    return crate::api::workspaces::client_cloud_accounts_v2(c, &ctx, &args);
                 }
                 let key = current(c, &kid, generation, serial)?;
                 if !allowed(&key, op) {
                     return Err(denied());
                 }
                 audit(c, &kid, &key.owner, op, None, "requested")?;
-                crate::api::workspaces::client_cloud_accounts(
-                    c,
-                    &key.owner,
-                    false,
-                    key.allows("cloud.write"),
-                    &args,
-                )
+                let ctx = key.cloud_context();
+                crate::api::workspaces::client_cloud_accounts_v2(c, &ctx, &args)
             })
             .await;
     }
@@ -751,9 +768,20 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
             let key = current(c, &kid, generation, serial)?;
             if !allowed(&key, op)
                 || (!target.is_empty() && !key.permits(op, &target))
+                || (!target.is_empty() && !key.profile.permits_tool_on_host(op, &target))
                 || (!checked_peer.is_empty() && !key.host(&checked_peer))
             {
                 return Err(denied());
+            }
+            if !target.is_empty() {
+                access_center::verify_runtime_host_workspace(c, &key.profile.workspace_id, &target)?;
+            }
+            if !checked_peer.is_empty() {
+                access_center::verify_runtime_host_workspace(
+                    c,
+                    &key.profile.workspace_id,
+                    &checked_peer,
+                )?;
             }
             audit(
                 c,
@@ -1153,12 +1181,18 @@ async fn dispatch_cloud_api(st: &AppState, k: &Key, mut args: Value) -> AppResul
     let generation = k.generation;
     let serial = k.serial;
     let args_plan = args.clone();
-    let (principal, service, plan, fresh_key) = st
+    let ws_ctx_base = k.cloud_context();
+    let (ctx, service, plan, fresh_key) = st
         .db
         .with_conn(move |c| {
-            let (principal, service, key_opt, can_read, can_write) = if let Some(proof) = proof {
-                let (_, r, w) = crate::api::workspaces::client_cloud_auth(c, &proof)?;
-                (proof, true, None, r, w)
+            let (ctx, service, key_opt, can_read, can_write) = if let Some(proof) = proof {
+                let (wk_id, r, w) = crate::api::workspaces::client_cloud_auth(c, &proof)?;
+                let mut ctx = ws_ctx_base;
+                ctx.key_id = wk_id;
+                ctx.principal = proof;
+                ctx.can_read = r;
+                ctx.can_write = w;
+                (ctx, true, None, r, w)
             } else {
                 let key = current(c, &kid, generation, serial)?;
                 if !allowed(&key, "cloud_api_call") {
@@ -1166,10 +1200,10 @@ async fn dispatch_cloud_api(st: &AppState, k: &Key, mut args: Value) -> AppResul
                 }
                 let r = key.allows("cloud.read");
                 let w = key.allows("cloud.write");
-                (key.owner.clone(), false, Some(key), r, w)
+                let ctx = key.cloud_context();
+                (ctx, false, Some(key), r, w)
             };
-            let plan =
-                crate::api::workspaces::prepare_cloud_call(c, &principal, service, &args_plan)?;
+            let plan = crate::api::workspaces::prepare_cloud_call_v2(c, &ctx, &args_plan)?;
             if plan.is_write {
                 if !can_write {
                     return Err(missing_cloud_scope("cloud.write"));
@@ -1190,7 +1224,7 @@ async fn dispatch_cloud_api(st: &AppState, k: &Key, mut args: Value) -> AppResul
                     plan.audit_details.clone(),
                 )?;
             }
-            Ok((principal, service, plan, key_opt))
+            Ok((ctx, service, plan, key_opt))
         })
         .await?;
 
@@ -1199,10 +1233,9 @@ async fn dispatch_cloud_api(st: &AppState, k: &Key, mut args: Value) -> AppResul
             .allow(format!("cloud:{}:{}", k.id, plan.account_id), 60)?;
         let result = tokio::time::timeout(
             Duration::from_secs(22),
-            crate::api::workspaces::execute_cloud_call(
+            crate::api::workspaces::execute_cloud_call_v2(
                 st,
-                &principal,
-                service,
+                &ctx,
                 &args,
                 Some(&plan.stamp),
             ),
@@ -1229,16 +1262,27 @@ async fn dispatch_cloud_api(st: &AppState, k: &Key, mut args: Value) -> AppResul
         return Ok(result);
     }
 
-    // Workspace service keys (`ows_`) with `cloud.write` execute directly and record redacted audits.
+    // Workspace service keys (`ows_`) with `cloud.write` enforce guardrails and record redacted audits.
     if service {
+        if plan.is_high_risk && ctx.has_profile && plan.delete_policy == "approval" {
+            return Err(AppError::Structured {
+                status: StatusCode::FORBIDDEN,
+                code: "APPROVAL_REQUIRED".into(),
+                message: "High-risk cloud deletion requires OpsLink panel approval (use an olk_ Access Key or Workspace Change Plan)".into(),
+                details: json!({
+                    "account_id": plan.account_id,
+                    "guardrail": "delete_cloud",
+                    "policy": "approval"
+                }),
+            });
+        }
         st.client_traffic
             .allow(format!("cloud-write:{}:{}", k.id, plan.account_id), 60)?;
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            crate::api::workspaces::execute_cloud_call(
+            crate::api::workspaces::execute_cloud_call_v2(
                 st,
-                &principal,
-                true,
+                &ctx,
                 &args,
                 Some(&plan.stamp),
             ),

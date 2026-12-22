@@ -22,6 +22,7 @@ import type { HostDto } from '../types';
 import { request } from '../lib/api';
 import { GitSources, SecretLibrary } from './ProjectConnections';
 import { Deployment, Releases, ReleaseState, type Draft } from './ProjectDeploy';
+import { Compose } from './Operations';
 import PostgresService from './PostgresService';
 import {
   Button,
@@ -49,19 +50,32 @@ import {
 } from './projectModel';
 import './projects.css';
 
-type Props = { hosts: HostDto[]; selected: string | null; onCompose: (id: string) => void; quick?: boolean };
-type Page = 'projects' | 'sources' | 'history' | 'secrets';
+type Props = {
+  hosts: HostDto[];
+  selected: string | null;
+  onCompose: (id: string) => void;
+  quick?: boolean;
+  initialTab?: Page;
+};
+type Page = 'projects' | 'compose' | 'sources' | 'history' | 'secrets';
 type Editor = { kind: 'projects'; item?: Project } | { kind: 'environments'; item?: Environment };
 type Entry = Project | Environment | Service;
 
-export default function Projects({ hosts, selected, onCompose, quick = false }: Props) {
+export default function Projects({ hosts, selected, onCompose, quick = false, initialTab }: Props) {
   const t = useText();
   const { catalog, data, loading, busy, loadError, problem, notice, act, fail, tell, clear, refresh } =
     useProjects();
   const [callback] = useState(() => new URLSearchParams(location.hash.slice(1)).get('github'));
   const [host] = useState(() => (callback ? sessionStorage.getItem('opslink.github.host') : null));
+  const [composeHost, setComposeHost] = useState<string>(selected || hosts[0]?.id || '');
   const hostId = host || selected || hosts[0]?.id || '';
-  const [page, setPage] = useState<Page>(callback ? 'sources' : 'projects');
+  const [page, setPage] = useState<Page>(callback ? 'sources' : initialTab || 'projects');
+  useEffect(() => {
+    if (initialTab) setPage(initialTab);
+  }, [initialTab]);
+  useEffect(() => {
+    if (selected) setComposeHost(selected);
+  }, [selected]);
   const [projectId, setProject] = useState('');
   const [envId, setEnv] = useState('');
   const [database, setDatabase] = useState(false);
@@ -117,9 +131,17 @@ export default function Projects({ hosts, selected, onCompose, quick = false }: 
     : data.releases;
   const mutation = { busy, act, tell };
   const controls = { ...mutation, data, useKey: (keyId: string) => start({ keyId }) };
-  const historyProps = { ...mutation, pin, hosts, catalog, onCompose };
+  const openComposeTab = (hid: string) => {
+    if (hid) setComposeHost(hid);
+    onCompose(hid);
+    open(undefined);
+    clear();
+    setPage('compose');
+  };
+  const historyProps = { ...mutation, pin, hosts, catalog, onCompose: openComposeTab };
   const tabs = [
     ['projects', FolderKanban, t('项目', 'Projects')],
+    ['compose', Layers3, 'Compose'],
     ['sources', GitBranch, t('Git 来源', 'Git sources')],
     ['history', History, t('发布历史', 'Deployments')],
     ['secrets', KeyRound, t('部署凭据', 'Deploy credentials')],
@@ -334,6 +356,18 @@ export default function Projects({ hosts, selected, onCompose, quick = false }: 
                 : tabs.find((v) => v[0] === page)?.[2]
             }
           />
+        ) : page === 'compose' ? (
+          <div className="proj-compose-pane">
+            <Compose
+              hosts={hosts}
+              selected={composeHost || hostId}
+              onProjects={(hid) => {
+                if (hid) setComposeHost(hid);
+                navigate('projects');
+                start({});
+              }}
+            />
+          </div>
         ) : page === 'sources' ? (
           <GitSources
             {...controls}

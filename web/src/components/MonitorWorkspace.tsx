@@ -34,11 +34,11 @@ import {
   ScrollText,
   Server,
   Square,
-  X,
 } from 'lucide-react';
 import { api, ApiError, buildDockerLogsWsUrl, buildMonitorWsUrl } from '../lib/api';
 import { useTheme } from '../lib/themes';
 import { useI18n } from '../lib/i18n';
+import { Button, ConfirmModal, Input, Modal } from '../ui';
 import type {
   ContainerInfo,
   DockerAction,
@@ -1083,7 +1083,7 @@ export function MonitorWorkspace({
                               <td className="px-3 py-2">
                                 <span
                                   className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                    running ? 'bg-emerald-500/15 text-emerald-400' : 'bg-elevated text-muted'
+                                    running ? 'bg-success-soft text-success' : 'bg-elevated text-muted'
                                   }`}
                                 >
                                   {c.state}
@@ -1141,7 +1141,7 @@ export function MonitorWorkspace({
                                       <button
                                         title={(zh ? '启动' : 'Start') + ' · ' + c.name}
                                         onClick={() => setConfirmAction({ container: c, action: 'start' })}
-                                        className="rounded-lg bg-emerald-500/20 p-1.5 text-emerald-400 hover:bg-emerald-500/30"
+                                        className="rounded-lg bg-success-soft p-1.5 text-success hover-bg-success-soft"
                                       >
                                         <Play className="h-3 w-3" />
                                       </button>
@@ -1152,14 +1152,14 @@ export function MonitorWorkspace({
                                           onClick={() =>
                                             setConfirmAction({ container: c, action: 'restart' })
                                           }
-                                          className="rounded-lg bg-amber-500/20 p-1.5 text-amber-400 hover:bg-amber-500/30"
+                                          className="rounded-lg bg-warning-soft p-1.5 text-warning hover-bg-warning-soft"
                                         >
                                           <RotateCw className="h-3 w-3" />
                                         </button>
                                         <button
                                           title={(zh ? '停止' : 'Stop') + ' · ' + c.name}
                                           onClick={() => setConfirmAction({ container: c, action: 'stop' })}
-                                          className="rounded-lg bg-rose-500/20 p-1.5 text-rose-400 hover:bg-rose-500/30"
+                                          className="rounded-lg bg-danger-soft p-1.5 text-danger hover-bg-danger-soft"
                                         >
                                           <Square className="h-3 w-3" />
                                         </button>
@@ -1217,26 +1217,24 @@ export function MonitorWorkspace({
         </button>
       )}
       {/* Docker Inspect Modal */}
-      {inspectTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="surface-modal flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl">
-            <div className="flex items-center justify-between border-b border-subtle px-5 py-3">
-              <div className="text-sm font-semibold text-primary">
-                docker inspect · <span className="font-mono-code text-accent">{inspectTarget.name}</span>
-              </div>
-              <button
-                onClick={() => setInspectTarget(null)}
-                className="hover-elevated rounded-lg p-1 text-muted hover:text-primary"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <pre className="font-mono-code flex-1 overflow-auto bg-terminal p-4 text-[11px] leading-relaxed text-slate-200">
-              {JSON.stringify(inspectTarget.data, null, 2)}
-            </pre>
-          </div>
-        </div>
-      )}
+      <Modal
+        open={Boolean(inspectTarget)}
+        size="lg"
+        title={
+          inspectTarget ? (
+            <span>
+              docker inspect · <span className="font-mono-code text-accent">{inspectTarget.name}</span>
+            </span>
+          ) : (
+            ''
+          )
+        }
+        onClose={() => setInspectTarget(null)}
+      >
+        <pre className="font-mono-code bg-code max-h-[68vh] overflow-auto rounded-lg border p-4 text-[11px] leading-relaxed">
+          {inspectTarget ? JSON.stringify(inspectTarget.data, null, 2) : ''}
+        </pre>
+      </Modal>
 
       {/* Streaming Docker Logs Modal */}
       {logsContainer && activeHostId && (
@@ -1248,51 +1246,65 @@ export function MonitorWorkspace({
       )}
 
       {/* Confirmed Container Action Modal */}
-      {confirmAction && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-          <div className="surface-modal w-full max-w-md rounded-2xl border-amber-500/40 p-6">
-            <h3 className="text-base font-semibold text-amber-400">
-              {t('mon.confirmActionTitle', { action: confirmAction.action.toUpperCase() })}
-            </h3>
-            <p className="mt-2 text-xs leading-relaxed text-secondary">
-              {t('mon.confirmActionBody', {
+      <ConfirmModal
+        open={Boolean(confirmAction)}
+        danger={confirmAction?.action !== 'start'}
+        busy={actionBusy}
+        title={
+          confirmAction
+            ? t('mon.confirmActionTitle', { action: confirmAction.action.toUpperCase() })
+            : ''
+        }
+        description={
+          confirmAction
+            ? t('mon.confirmActionBody', {
                 host: activeHost?.name ?? '',
                 name: confirmAction.container.name,
                 id: confirmAction.container.short_id,
                 action: confirmAction.action,
-              })}
-            </p>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                onClick={() => setConfirmAction(null)}
-                disabled={actionBusy}
-                className="hover-elevated rounded-xl border border-subtle bg-panel px-4 py-2 text-xs text-secondary"
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                onClick={() => void executeConfirmedAction()}
-                disabled={
-                  actionBusy ||
-                  timeRange !== 'live' ||
-                  wsState !== 'live' ||
-                  staleNow(Date.now()) ||
-                  !latest?.containers.some((c) => c.id === confirmAction.container.id)
-                }
-                className={`rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60 ${
-                  confirmAction.action === 'stop'
-                    ? 'bg-rose-500 text-white hover:bg-rose-400'
-                    : confirmAction.action === 'restart'
-                      ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
-                      : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
-                }`}
-              >
-                {actionBusy ? t('mon.executing') : t('mon.confirmBtn', { action: confirmAction.action })}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+              })
+            : undefined
+        }
+        impacts={
+          confirmAction
+            ? [
+                `${zh ? '目标主机与容器' : 'Target'}: ${activeHost?.name ?? ''} / ${confirmAction.container.name} (${confirmAction.container.short_id})`,
+                confirmAction.action === 'stop'
+                  ? zh
+                    ? '将停止该容器并中断其对外提供服务'
+                    : 'Stops this container and interrupts traffic'
+                  : confirmAction.action === 'restart'
+                    ? zh
+                      ? '将重启该容器，期间连接会短暂断开'
+                      : 'Restarts this container with brief connection drop'
+                    : zh
+                      ? '将启动该容器并恢复其进程'
+                      : 'Starts this container process',
+              ]
+            : []
+        }
+        confirmLabel={
+          confirmAction
+            ? actionBusy
+              ? t('mon.executing')
+              : t('mon.confirmBtn', { action: confirmAction.action })
+            : undefined
+        }
+        onCancel={() => {
+          if (!actionBusy) setConfirmAction(null);
+        }}
+        onConfirm={() => {
+          if (
+            confirmAction &&
+            timeRange === 'live' &&
+            wsState === 'live' &&
+            !staleNow(Date.now()) &&
+            latest?.containers.some((c) => c.id === confirmAction.container.id)
+          ) {
+            void executeConfirmedAction();
+          }
+        }}
+      />
     </div>
   );
 }
@@ -1384,62 +1396,62 @@ function DockerLogsModal({ hostId, container, onClose }: DockerLogsModalProps) {
   }, [lines, filter]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="surface-modal flex h-[82vh] w-full max-w-4xl flex-col rounded-2xl">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle px-5 py-3 text-xs">
-          <div className="flex items-center gap-2">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                status === 'streaming'
-                  ? 'animate-pulse bg-emerald-400'
-                  : status === 'error'
-                    ? 'bg-rose-400'
-                    : 'bg-amber-400'
-              }`}
-            />
-            <span className="font-semibold text-primary">
-              docker logs -f · <span className="font-mono-code text-accent">{container.name}</span>
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder={t('mon.filterLogs')}
-              className="input-themed w-44 rounded-lg px-2.5 py-1 text-[11px]"
-            />
-            <label className="flex items-center gap-1 text-[11px] text-secondary">
-              <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
-              {t('mon.autoScroll')}
-            </label>
-            <button
-              onClick={() => {
-                log.clear();
-                setLines([]);
-              }}
-              className="hover-elevated rounded-lg border border-subtle px-2.5 py-1 text-[11px] text-secondary"
-            >
-              {t('common.clear')}
-            </button>
-            <button onClick={onClose} className="hover-elevated rounded-lg p-1 text-muted hover:text-primary">
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+    <Modal
+      open
+      size="lg"
+      onClose={onClose}
+      title={
+        <div className="flex items-center gap-2">
+          <span
+            className={`h-2 w-2 rounded-full ${
+              status === 'streaming'
+                ? 'animate-pulse bg-success'
+                : status === 'error'
+                  ? 'bg-danger'
+                  : 'bg-warning'
+            }`}
+          />
+          <span>
+            docker logs -f · <span className="font-mono-code text-accent">{container.name}</span>
+          </span>
+        </div>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            inputSize="sm"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder={t('mon.filterLogs')}
+            style={{ width: 200 }}
+          />
+          <label className="flex items-center gap-1.5 text-xs text-secondary">
+            <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} />
+            {t('mon.autoScroll')}
+          </label>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              log.clear();
+              setLines([]);
+            }}
+          >
+            {t('common.clear')}
+          </Button>
         </div>
 
-        <div className="font-mono-code flex-1 overflow-auto bg-terminal p-3 text-[11px] leading-relaxed whitespace-pre-wrap">
-          {log.trimmed && <div className="text-amber-300">{t('mon.logTrimmed')}</div>}
+        <div className="font-mono-code bg-code h-[60vh] overflow-auto rounded-lg border p-3 text-[11px] leading-relaxed whitespace-pre-wrap">
+          {log.trimmed && <div className="text-warning">{t('mon.logTrimmed')}</div>}
           {visibleLines.map((chunk) => (
-            <span
-              key={chunk.id}
-              className={chunk.stream === 'stderr' ? 'text-amber-300/90' : 'text-slate-200'}
-            >
+            <span key={chunk.id} className={chunk.stream === 'stderr' ? 'text-warning' : ''}>
               {chunk.text}
             </span>
           ))}
           <div ref={endRef} />
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

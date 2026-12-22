@@ -1,0 +1,2724 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ClipboardCopy,
+  Cloud,
+  Copy,
+  Eye,
+  EyeOff,
+  History,
+  KeyRound,
+  Lock,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  Save,
+  Server,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Trash2,
+  Unlock,
+  XCircle,
+} from 'lucide-react';
+import { ApiError, request } from '../lib/api';
+import { useI18n } from '../lib/i18n';
+import type { HostDto } from '../types';
+import { Approvals, Calls, type Change } from './ClientActivity';
+import { modes, template, type Mode } from './clientTemplates';
+import {
+  Button,
+  ConfirmModal,
+  DirtyBadge,
+  Drawer,
+  EmptyState,
+  ErrorBanner,
+  FormField,
+  Input,
+  Modal,
+  SearchInput,
+  Select,
+  Skeleton,
+  StatusBadge,
+  useDirtyGuard,
+  useToast,
+} from '../ui';
+import './access-center.css';
+
+type GuardrailVal = 'allow' | 'approval' | 'deny';
+type Guardrails = {
+  delete_cloud: GuardrailVal;
+  force_container: GuardrailVal;
+  dangerous_shell: GuardrailVal;
+};
+type HostPreset = 'readonly' | 'standard' | 'full' | 'custom';
+type HostRoleConfig = { preset: HostPreset; tools: string[] };
+type CloudPreset = 'read' | 'read_write' | 'delete_approval' | 'custom';
+
+type CloudGrantItem = {
+  account_id: string;
+  owner_ws?: string;
+  permission_preset: CloudPreset;
+  allow_read: boolean;
+  allow_write: boolean;
+  allow_delete: GuardrailVal;
+  unattended_ready?: boolean;
+};
+
+type WorkspaceItem = {
+  id: string;
+  name: string;
+  kind: 'personal' | 'team';
+  organization: string;
+  groups: { id: string; name: string; project: string; environment: string }[];
+};
+
+type HostItem = {
+  id: string;
+  name: string;
+  hostname: string;
+  port: number;
+  username: string;
+  tags: string[];
+  jump_host_id: string | null;
+  workspace_ids: string[];
+  workspace_groups: Record<string, string>;
+  known_host_algorithm: string | null;
+  known_host_fingerprint: string | null;
+  fingerprint_status: 'verified' | 'unverified' | 'changed';
+};
+
+type CloudAccountItem = {
+  account_id: string;
+  name: string;
+  provider: string;
+  region: string;
+  provider_account_id: string;
+  owner_ws: string;
+  owner_ws_name: string;
+  visible_in_workspaces: {
+    workspace_id: string;
+    shared: boolean;
+    allow_write: boolean;
+    group_id: string;
+  }[];
+  enabled: boolean;
+  status: string;
+  last_sync: number | null;
+  resource_count: number;
+};
+
+type ToolMeta = {
+  name: string;
+  scope: string;
+  category: 'host' | 'cloud' | 'status';
+  uses_ssh: boolean;
+  mutating: boolean;
+  description: string;
+};
+
+type HostGrantState = {
+  ssh_status: string;
+  result_status: string;
+  fingerprint: string | null;
+  fingerprint_status: 'verified' | 'unverified' | 'changed';
+};
+
+type AccessKeyItem = {
+  kind: 'client' | 'workspace';
+  id: string;
+  name: string;
+  note: string;
+  hint: string;
+  workspace_id: string;
+  workspace_name: string;
+  service_id: string | null;
+  service_name: string | null;
+  run_mode: 'unattended' | 'manual';
+  has_profile: boolean;
+  status: 'active' | 'disabled' | 'revoked' | 'expired';
+  disabled: boolean;
+  revoked: number | null;
+  created: number | null;
+  expires: number;
+  last_used: number | null;
+  version: number;
+  previous_until: number | null;
+  previous_hint: string | null;
+  turbo_until: number | null;
+  direct: boolean;
+  priority: number;
+  scopes: string[];
+  host_ids: string[];
+  host_tags: string[];
+  tools: string[];
+  actions: Record<string, string[]>;
+  effective_tools: string[];
+  host_preset: HostPreset;
+  host_roles: Record<string, HostRoleConfig>;
+  host_grants: Record<string, HostGrantState>;
+  cloud_scope_mode: 'explicit' | 'inherit';
+  cloud_grants: CloudGrantItem[];
+  guardrails: Guardrails;
+  workspace_permissions: string[];
+  workspace_group_ids: string[];
+  authorized_host_count: number;
+  authorized_cloud_count: number;
+};
+
+type OverviewPayload = {
+  version: string;
+  origin: string;
+  server_time: number;
+  vault_unlocked: boolean;
+  unattended: {
+    configured: boolean;
+    ready: boolean;
+    reason: string | null;
+  };
+  workspaces: WorkspaceItem[];
+  hosts: HostItem[];
+  cloud_accounts: CloudAccountItem[];
+  tool_catalog: ToolMeta[];
+  host_presets: Record<'readonly' | 'standard' | 'full', { label_zh: string; label_en: string; tools: string[] }>;
+  keys: AccessKeyItem[];
+  requests: Change[];
+};
+
+type FormDraft = {
+  kind: 'client' | 'workspace';
+  id: string | null;
+  version?: number;
+  name: string;
+  note: string;
+  workspace_id: string;
+  days: string;
+  run_mode: 'unattended' | 'manual';
+  direct: boolean;
+  priority: number;
+  host_ids: string[];
+  host_tags: string;
+  host_preset: HostPreset;
+  host_roles: Record<string, HostRoleConfig>;
+  cloud_grants: Record<string, CloudGrantItem>;
+  guardrails: Guardrails;
+  workspace_permissions: string[];
+  workspace_group_ids: string[];
+};
+
+type DryRunResult = {
+  decision: 'allow' | 'approval' | 'deny';
+  reason_code: string;
+  reason: string;
+  missing_scope: string | null;
+  guardrail: string | null;
+  vault_locked_simulated: boolean;
+  run_mode: string;
+  effective_mode: string;
+  checks: { step: string; ok: boolean; detail: string }[];
+};
+
+type ProbeHostResult = {
+  host_id: string;
+  name: string;
+  hostname: string;
+  port: number;
+  status: string;
+  known_algorithm: string | null;
+  known_fingerprint: string | null;
+  presented_algorithm: string | null;
+  presented_fingerprint: string | null;
+  error: string | null;
+};
+
+const DEFAULT_GUARDRAILS: Guardrails = {
+  delete_cloud: 'approval',
+  force_container: 'approval',
+  dangerous_shell: 'approval',
+};
+
+const fmtDate = (ts?: number | null) =>
+  ts
+    ? new Date(ts * 1000).toLocaleString(undefined, {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+    : '—';
+
+function makeEmptyDraft(workspaceId: string, unattendedReady: boolean): FormDraft {
+  return {
+    kind: 'client',
+    id: null,
+    name: '',
+    note: '',
+    workspace_id: workspaceId || 'personal',
+    days: '30',
+    run_mode: unattendedReady ? 'unattended' : 'manual',
+    direct: true,
+    priority: 1,
+    host_ids: [],
+    host_tags: '',
+    host_preset: 'standard',
+    host_roles: {},
+    cloud_grants: {},
+    guardrails: { ...DEFAULT_GUARDRAILS },
+    workspace_permissions: [],
+    workspace_group_ids: [],
+  };
+}
+
+function keyToDraft(item: AccessKeyItem, allClouds: CloudAccountItem[]): FormDraft {
+  const cloudMap: Record<string, CloudGrantItem> = {};
+  if (item.cloud_scope_mode === 'explicit') {
+    for (const g of item.cloud_grants) {
+      cloudMap[g.account_id] = { ...g };
+    }
+  } else if (item.scopes.includes('cloud.read') || item.scopes.includes('cloud.write')) {
+    const canWrite = item.scopes.includes('cloud.write');
+    for (const c of allClouds) {
+      const vis = c.visible_in_workspaces.find((v) => v.workspace_id === item.workspace_id);
+      if (!vis) continue;
+      const effWrite = canWrite && vis.allow_write;
+      cloudMap[c.account_id] = {
+        account_id: c.account_id,
+        owner_ws: c.owner_ws,
+        permission_preset: effWrite ? 'delete_approval' : 'read',
+        allow_read: true,
+        allow_write: effWrite,
+        allow_delete: effWrite ? 'approval' : 'deny',
+      };
+    }
+  }
+  const hostRoles: Record<string, HostRoleConfig> = {};
+  for (const hid of item.host_ids) {
+    if (item.host_roles[hid]) {
+      hostRoles[hid] = {
+        preset: item.host_roles[hid].preset,
+        tools: [...(item.host_roles[hid].tools || [])],
+      };
+    } else {
+      const inferredPreset: HostPreset = item.tools.length
+        ? 'custom'
+        : item.scopes.includes('shell') || item.scopes.includes('operate')
+          ? 'full'
+          : item.scopes.includes('containers') || item.scopes.includes('files')
+            ? 'standard'
+            : 'readonly';
+      hostRoles[hid] = {
+        preset: inferredPreset,
+        tools: inferredPreset === 'custom' ? [...item.tools] : [],
+      };
+    }
+  }
+  return {
+    kind: item.kind,
+    id: item.id,
+    version: item.version,
+    name: item.name,
+    note: item.note || '',
+    workspace_id: item.workspace_id || 'personal',
+    days: '',
+    run_mode: item.run_mode,
+    direct: item.direct,
+    priority: item.priority ?? 1,
+    host_ids: [...item.host_ids],
+    host_tags: (item.host_tags || []).join(', '),
+    host_preset: item.host_preset || 'custom',
+    host_roles: hostRoles,
+    cloud_grants: cloudMap,
+    guardrails: {
+      delete_cloud: item.guardrails?.delete_cloud || 'approval',
+      force_container: item.guardrails?.force_container || 'approval',
+      dangerous_shell: item.guardrails?.dangerous_shell || 'approval',
+    },
+    workspace_permissions: [...(item.workspace_permissions || [])],
+    workspace_group_ids: [...(item.workspace_group_ids || [])],
+  };
+}
+
+function serializeDraft(d: FormDraft): string {
+  return JSON.stringify({
+    ...d,
+    host_ids: [...d.host_ids].sort(),
+    host_roles: Object.fromEntries(
+      Object.entries(d.host_roles)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => [k, { preset: v.preset, tools: [...v.tools].sort() }]),
+    ),
+    cloud_grants: Object.fromEntries(
+      Object.entries(d.cloud_grants).sort(([a], [b]) => a.localeCompare(b)),
+    ),
+  });
+}
+
+function cloudPresetToFlags(preset: CloudPreset, shareAllowsWrite: boolean): CloudGrantItem {
+  if (!shareAllowsWrite || preset === 'read') {
+    return { account_id: '', permission_preset: 'read', allow_read: true, allow_write: false, allow_delete: 'deny' };
+  }
+  if (preset === 'read_write') {
+    return { account_id: '', permission_preset: 'read_write', allow_read: true, allow_write: true, allow_delete: 'allow' };
+  }
+  if (preset === 'delete_approval') {
+    return { account_id: '', permission_preset: 'delete_approval', allow_read: true, allow_write: true, allow_delete: 'approval' };
+  }
+  return { account_id: '', permission_preset: 'custom', allow_read: true, allow_write: true, allow_delete: 'approval' };
+}
+
+export default function AccessCenter({
+  hosts: fallbackHosts,
+  initialWorkspaceId = '',
+  onOpenApprovals,
+}: {
+  hosts?: HostDto[];
+  initialWorkspaceId?: string;
+  onOpenApprovals?: () => void;
+}) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh';
+  const t = useCallback((a: string, b: string) => (zh ? a : b), [zh]);
+  const toast = useToast();
+
+  const [data, setData] = useState<OverviewPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [topTab, setTopTab] = useState<'keys' | 'approvals' | 'calls'>('keys');
+
+  // List filters
+  const [search, setSearch] = useState('');
+  const [wsFilter, setWsFilter] = useState(initialWorkspaceId);
+  const [statusFilter, setStatusFilter] = useState('');
+
+  // Selection & draft state
+  const [selectedRef, setSelectedRef] = useState<{ kind: 'client' | 'workspace'; id: string } | 'new' | null>(null);
+  const [draft, setDraft] = useState<FormDraft>(() => makeEmptyDraft(initialWorkspaceId || 'personal', false));
+  const [baseline, setBaseline] = useState<string>(() => serializeDraft(makeEmptyDraft(initialWorkspaceId || 'personal', false)));
+  const [resourceTab, setResourceTab] = useState<'hosts' | 'clouds'>('hosts');
+  const [expandedHost, setExpandedHost] = useState<string | null>(null);
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
+
+  // Mobile / tablet responsive view states
+  const [mobileView, setMobileView] = useState<'list' | 'detail'>('list');
+  const [mobilePane, setMobilePane] = useState<'editor' | 'preview'>('editor');
+  const [tabletPreviewOpen, setTabletPreviewOpen] = useState(false);
+
+  // Save / token / modals
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [issuedToken, setIssuedToken] = useState<{ token: string; name: string } | null>(null);
+  const [copiedId, setCopiedId] = useState('');
+  const [cfgMode, setCfgMode] = useState<Mode>('MCP');
+  const [embedTokenInCopy, setEmbedTokenInCopy] = useState(false);
+
+  // Lifecycle modals
+  const [rotateModal, setRotateModal] = useState<{ item: AccessKeyItem; grace: number } | null>(null);
+  const [confirmDlg, setConfirmDlg] = useState<{
+    title: string;
+    description?: string;
+    impacts: string[];
+    confirmLabel?: string;
+    danger?: boolean;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  // Batch TOFU confirmation modal
+  const [tofuModal, setTofuModal] = useState<{
+    hosts: ProbeHostResult[];
+    probing: boolean;
+    edits: Record<string, { algorithm: string; fingerprint: string }>;
+  } | null>(null);
+
+  // Dry-run state
+  const [dryLocked, setDryLocked] = useState(true);
+  const [dryTool, setDryTool] = useState('server_exec');
+  const [dryHostId, setDryHostId] = useState('');
+  const [dryAccountId, setDryAccountId] = useState('');
+  const [dryCommand, setDryCommand] = useState('uptime');
+  const [dryContainerAction, setDryContainerAction] = useState('stop');
+  const [dryCloudMethod, setDryCloudMethod] = useState('DELETE');
+  const [dryCloudPath, setDryCloudPath] = useState('/zones/z1/dns_records/r1');
+  const [dryBusy, setDryBusy] = useState(false);
+  const [dryResult, setDryResult] = useState<DryRunResult | null>(null);
+  const [dryError, setDryError] = useState('');
+
+  const isDirty = useMemo(() => serializeDraft(draft) !== baseline, [draft, baseline]);
+  useDirtyGuard(isDirty);
+
+  useEffect(() => {
+    if (initialWorkspaceId !== undefined) {
+      setWsFilter(initialWorkspaceId);
+    }
+  }, [initialWorkspaceId]);
+
+  const loadRev = useRef(0);
+  const fetchOverview = useCallback(async (keepSelection = true) => {
+    const rev = ++loadRev.current;
+    try {
+      const payload = await request<OverviewPayload>('/access-center/overview', {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(12000),
+      });
+      if (rev !== loadRev.current) return;
+      setData(payload);
+      setLoadError('');
+      setLoading(false);
+      if (!keepSelection) return;
+      setSelectedRef((prev) => {
+        if (prev === 'new') return prev;
+        if (prev && payload.keys.some((k) => k.kind === prev.kind && k.id === prev.id)) {
+          return prev;
+        }
+        const first = payload.keys[0];
+        if (first) {
+          const d = keyToDraft(first, payload.cloud_accounts);
+          setDraft(d);
+          setBaseline(serializeDraft(d));
+          return { kind: first.kind, id: first.id };
+        }
+        const empty = makeEmptyDraft(initialWorkspaceId || 'personal', payload.unattended.ready);
+        setDraft(empty);
+        setBaseline(serializeDraft(empty));
+        return 'new';
+      });
+    } catch (err) {
+      if (rev !== loadRev.current) return;
+      setLoadError(err instanceof Error ? err.message : String(err));
+      setLoading(false);
+    }
+  }, [initialWorkspaceId]);
+
+  useEffect(() => {
+    void fetchOverview(true);
+  }, [fetchOverview]);
+
+  // Auto-hide one-time issued token after 120s or tab hide
+  useEffect(() => {
+    if (!issuedToken) return;
+    const timer = window.setTimeout(() => setIssuedToken(null), 120000);
+    const onVis = () => {
+      if (document.hidden) setIssuedToken(null);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [issuedToken]);
+
+  useEffect(() => {
+    if (!copiedId) return;
+    const timer = window.setTimeout(() => setCopiedId(''), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedId]);
+
+  const selectedKey = useMemo(() => {
+    if (!data || !selectedRef || selectedRef === 'new') return null;
+    return data.keys.find((k) => k.kind === selectedRef.kind && k.id === selectedRef.id) || null;
+  }, [data, selectedRef]);
+
+  const selectWithGuard = (action: () => void) => {
+    if (!isDirty) {
+      action();
+      return;
+    }
+    setConfirmDlg({
+      title: t('放弃未保存的授权更改？', 'Discard unsaved authorization changes?'),
+      impacts: [
+        t('当前表单中尚未保存的权限、运行模式或资源勾选将会丢失', 'Unsaved mode, resource matrix, or guardrail edits will be discarded'),
+      ],
+      confirmLabel: t('放弃并切换', 'Discard & switch'),
+      danger: true,
+      onConfirm: () => {
+        action();
+      },
+    });
+  };
+
+  const openExistingKey = (item: AccessKeyItem) => {
+    selectWithGuard(() => {
+      const d = keyToDraft(item, data?.cloud_accounts || []);
+      setSelectedRef({ kind: item.kind, id: item.id });
+      setDraft(d);
+      setBaseline(serializeDraft(d));
+      setSaveError('');
+      setDryResult(null);
+      setExpandedHost(null);
+      setMobileView('detail');
+      setMobilePane('editor');
+    });
+  };
+
+  const openNewKey = () => {
+    selectWithGuard(() => {
+      const targetWs = wsFilter || 'personal';
+      const d = makeEmptyDraft(targetWs, Boolean(data?.unattended.ready));
+      setSelectedRef('new');
+      setDraft(d);
+      setBaseline(serializeDraft(d));
+      setSaveError('');
+      setDryResult(null);
+      setExpandedHost(null);
+      setMobileView('detail');
+      setMobilePane('editor');
+    });
+  };
+
+  const filteredKeys = useMemo(() => {
+    if (!data) return [];
+    const q = search.trim().toLowerCase();
+    return data.keys.filter((k) => {
+      if (wsFilter && k.workspace_id !== wsFilter) return false;
+      if (statusFilter && k.status !== statusFilter) return false;
+      if (q) {
+        const hay = [k.name, k.note, k.hint, k.workspace_name, k.run_mode, ...k.scopes].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [data, search, wsFilter, statusFilter]);
+
+  // Hosts & Cloud Accounts available in the draft's selected workspace
+  const workspaceHosts = useMemo(() => {
+    if (!data) return [];
+    return data.hosts.filter(
+      (h) => draft.workspace_id === 'personal' || h.workspace_ids.includes(draft.workspace_id),
+    );
+  }, [data, draft.workspace_id]);
+
+  const workspaceClouds = useMemo(() => {
+    if (!data) return [];
+    return data.cloud_accounts
+      .map((c) => {
+        const vis = c.visible_in_workspaces.find((v) => v.workspace_id === draft.workspace_id);
+        return vis ? { ...c, vis } : null;
+      })
+      .filter((x): x is CloudAccountItem & { vis: CloudAccountItem['visible_in_workspaces'][number] } => Boolean(x));
+  }, [data, draft.workspace_id]);
+
+  const hostToolsCatalog = useMemo(
+    () => (data?.tool_catalog || []).filter((tool) => tool.category === 'host'),
+    [data],
+  );
+
+  // Compute live effective tools & summary for right column (updates immediately on every checkbox!)
+  const effectivePreview = useMemo(() => {
+    const presetMap = data?.host_presets;
+    const toolsSet = new Set<string>();
+    const tags = draft.host_tags
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (draft.kind === 'client') {
+      for (const hid of draft.host_ids) {
+        const role = draft.host_roles[hid] || { preset: draft.host_preset, tools: [] };
+        const list =
+          role.preset === 'custom'
+            ? role.tools
+            : presetMap?.[role.preset]?.tools || [];
+        for (const tn of list) toolsSet.add(tn);
+        if (list.length > 0) toolsSet.add('hosts_list');
+      }
+      if (tags.length > 0) {
+        for (const tn of ['hosts_list', 'fleet_status', 'host_metrics', 'metrics_history', 'incidents_list', 'containers_list', 'jobs_list']) {
+          toolsSet.add(tn);
+        }
+      }
+    }
+    const cloudList = Object.values(draft.cloud_grants);
+    const hasCloudRead = cloudList.some((g) => g.allow_read);
+    const hasCloudWrite = cloudList.some((g) => g.allow_write);
+    if (hasCloudRead || hasCloudWrite) {
+      toolsSet.add('cloud_accounts_list');
+      toolsSet.add('cloud_api_call');
+    }
+    const mutatingNames = new Set([
+      'terminal_send',
+      'server_exec',
+      'container_action',
+      'file_read',
+      'file_list',
+      'compose_action',
+      'postgres_action',
+      'service_deploy',
+    ]);
+    const hasQueued =
+      hasCloudWrite || Array.from(toolsSet).some((n) => mutatingNames.has(n));
+    if (hasQueued && draft.kind === 'client') {
+      toolsSet.add('request_status');
+      toolsSet.add('request_wait');
+    }
+    const effectiveTools = Array.from(toolsSet).sort();
+    const checkedHostItems = workspaceHosts.filter((h) => draft.host_ids.includes(h.id));
+    const checkedCloudItems = workspaceClouds.filter((c) => Boolean(draft.cloud_grants[c.account_id]));
+    return {
+      effectiveTools,
+      checkedHostItems,
+      checkedCloudItems,
+    };
+  }, [data, draft, workspaceHosts, workspaceClouds]);
+
+  // Keep Dry-Run target defaults valid
+  useEffect(() => {
+    if (!data) return;
+    if (!dryHostId && data.hosts[0]) setDryHostId(data.hosts[0].id);
+    if (!dryAccountId && data.cloud_accounts[0]) setDryAccountId(data.cloud_accounts[0].account_id);
+  }, [data, dryHostId, dryAccountId]);
+
+  const toggleHost = (hostId: string) => {
+    setDraft((prev) => {
+      const exists = prev.host_ids.includes(hostId);
+      if (exists) {
+        const nextRoles = { ...prev.host_roles };
+        delete nextRoles[hostId];
+        return { ...prev, host_ids: prev.host_ids.filter((id) => id !== hostId), host_roles: nextRoles };
+      }
+      const preset: HostPreset = prev.host_preset === 'custom' ? 'standard' : prev.host_preset;
+      return {
+        ...prev,
+        host_ids: [...prev.host_ids, hostId],
+        host_roles: { ...prev.host_roles, [hostId]: { preset, tools: [] } },
+      };
+    });
+  };
+
+  const setHostRolePreset = (hostId: string, preset: HostPreset) => {
+    setDraft((prev) => {
+      const currentTools =
+        preset === 'custom'
+          ? prev.host_roles[hostId]?.tools?.length
+            ? prev.host_roles[hostId].tools
+            : data?.host_presets.readonly.tools || ['hosts_list', 'host_metrics']
+          : [];
+      return {
+        ...prev,
+        host_ids: prev.host_ids.includes(hostId) ? prev.host_ids : [...prev.host_ids, hostId],
+        host_roles: { ...prev.host_roles, [hostId]: { preset, tools: [...currentTools] } },
+      };
+    });
+    if (preset === 'custom') setExpandedHost(hostId);
+  };
+
+  const toggleHostCustomTool = (hostId: string, toolName: string) => {
+    setDraft((prev) => {
+      const cur = prev.host_roles[hostId] || { preset: 'custom' as HostPreset, tools: [] };
+      const has = cur.tools.includes(toolName);
+      const nextTools = has ? cur.tools.filter((x) => x !== toolName) : [...cur.tools, toolName];
+      return {
+        ...prev,
+        host_roles: {
+          ...prev.host_roles,
+          [hostId]: { preset: 'custom', tools: nextTools },
+        },
+      };
+    });
+  };
+
+  const batchApplyHostPreset = (preset: 'readonly' | 'standard' | 'full') => {
+    setDraft((prev) => {
+      const ids = prev.host_ids.length ? prev.host_ids : workspaceHosts.map((h) => h.id);
+      const nextRoles = { ...prev.host_roles };
+      for (const id of ids) {
+        nextRoles[id] = { preset, tools: [] };
+      }
+      return { ...prev, host_ids: ids, host_preset: preset, host_roles: nextRoles };
+    });
+  };
+
+  const selectHostsByTag = (tag: string) => {
+    const matching = workspaceHosts.filter((h) => h.tags.includes(tag)).map((h) => h.id);
+    setDraft((prev) => {
+      const allSelected = matching.every((id) => prev.host_ids.includes(id));
+      const nextIds = allSelected
+        ? prev.host_ids.filter((id) => !matching.includes(id))
+        : Array.from(new Set([...prev.host_ids, ...matching]));
+      const nextRoles = { ...prev.host_roles };
+      for (const id of nextIds) {
+        if (!nextRoles[id]) {
+          nextRoles[id] = {
+            preset: prev.host_preset === 'custom' ? 'standard' : prev.host_preset,
+            tools: [],
+          };
+        }
+      }
+      return { ...prev, host_ids: nextIds, host_roles: nextRoles };
+    });
+  };
+
+  const toggleCloud = (acct: CloudAccountItem & { vis: CloudAccountItem['visible_in_workspaces'][number] }) => {
+    setDraft((prev) => {
+      const next = { ...prev.cloud_grants };
+      if (next[acct.account_id]) {
+        delete next[acct.account_id];
+      } else {
+        const base = cloudPresetToFlags(acct.vis.allow_write ? 'delete_approval' : 'read', acct.vis.allow_write);
+        next[acct.account_id] = { ...base, account_id: acct.account_id, owner_ws: acct.owner_ws };
+      }
+      return { ...prev, cloud_grants: next };
+    });
+  };
+
+  const setCloudPreset = (
+    acct: CloudAccountItem & { vis: CloudAccountItem['visible_in_workspaces'][number] },
+    preset: CloudPreset,
+  ) => {
+    setDraft((prev) => {
+      const base = cloudPresetToFlags(preset, acct.vis.allow_write);
+      return {
+        ...prev,
+        cloud_grants: {
+          ...prev.cloud_grants,
+          [acct.account_id]: { ...base, account_id: acct.account_id, owner_ws: acct.owner_ws },
+        },
+      };
+    });
+  };
+
+  const hostFingerprintStatus = (h: HostItem): 'verified' | 'unverified' | 'changed' => {
+    const grantState = selectedKey?.host_grants?.[h.id];
+    if (grantState?.fingerprint_status === 'changed') return 'changed';
+    return h.fingerprint_status;
+  };
+
+  const buildSavePayload = (
+    confirmFingerprints: { host_id: string; algorithm: string; fingerprint: string }[] = [],
+  ) => {
+    const tags = draft.host_tags
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      version: draft.version,
+      name: draft.name.trim(),
+      note: draft.note.trim(),
+      workspace_id: draft.workspace_id,
+      days: draft.days ? Number(draft.days) : undefined,
+      run_mode: draft.run_mode,
+      direct: draft.direct,
+      priority: draft.priority,
+      host_ids: draft.host_ids,
+      host_tags: tags,
+      host_preset: draft.host_preset,
+      host_roles: draft.host_roles,
+      cloud_grants: Object.values(draft.cloud_grants).map((g) => ({
+        account_id: g.account_id,
+        permission_preset: g.permission_preset,
+        allow_read: g.allow_read,
+        allow_write: g.allow_write,
+        allow_delete: g.allow_delete,
+      })),
+      guardrails: draft.guardrails,
+      workspace_permissions: draft.workspace_permissions,
+      workspace_group_ids: draft.workspace_group_ids,
+      confirm_fingerprints: confirmFingerprints,
+    };
+  };
+
+  const openBatchTofuModal = async (hostIds: string[]) => {
+    const initialRows: ProbeHostResult[] = hostIds.map((hid) => {
+      const h = data?.hosts.find((x) => x.id === hid);
+      return {
+        host_id: hid,
+        name: h?.name || hid,
+        hostname: h?.hostname || '',
+        port: h?.port || 22,
+        status: h?.known_host_fingerprint ? 'changed' : 'unverified',
+        known_algorithm: h?.known_host_algorithm || null,
+        known_fingerprint: h?.known_host_fingerprint || null,
+        presented_algorithm: null,
+        presented_fingerprint: null,
+        error: null,
+      };
+    });
+    setTofuModal({ hosts: initialRows, probing: true, edits: {} });
+    try {
+      const res = await request<{ hosts: ProbeHostResult[] }>('/access-center/hosts/probe-fingerprints', {
+        method: 'POST',
+        body: JSON.stringify({ host_ids: hostIds, live: true }),
+      });
+      const edits: Record<string, { algorithm: string; fingerprint: string }> = {};
+      for (const row of res.hosts) {
+        edits[row.host_id] = {
+          algorithm: row.presented_algorithm || row.known_algorithm || 'ssh-ed25519',
+          fingerprint: row.presented_fingerprint || row.known_fingerprint || '',
+        };
+      }
+      setTofuModal({ hosts: res.hosts, probing: false, edits });
+    } catch {
+      setTofuModal((prev) => (prev ? { ...prev, probing: false } : null));
+    }
+  };
+
+  const executeAtomicSave = async (
+    confirmFingerprints: { host_id: string; algorithm: string; fingerprint: string }[] = [],
+  ) => {
+    if (saving) return;
+    if (!draft.name.trim()) {
+      setSaveError(t('请填写客户端密钥名称', 'Please enter a key name'));
+      return;
+    }
+    // Pre-check unverified/changed SSH fingerprints before atomic unattended save
+    if (
+      draft.kind === 'client' &&
+      draft.run_mode === 'unattended' &&
+      confirmFingerprints.length === 0 &&
+      data
+    ) {
+      const needsConfirm = draft.host_ids.filter((hid) => {
+        const h = data.hosts.find((x) => x.id === hid);
+        if (!h || h.jump_host_id) return false;
+        const role = draft.host_roles[hid] || { preset: draft.host_preset, tools: [] };
+        const roleTools =
+          role.preset === 'custom'
+            ? role.tools
+            : data.host_presets[role.preset]?.tools || [];
+        const usesSsh = roleTools.some((tn) =>
+          data.tool_catalog.find((tc) => tc.name === tn)?.uses_ssh,
+        );
+        if (!usesSsh) return false;
+        const st = hostFingerprintStatus(h);
+        return st === 'unverified' || st === 'changed';
+      });
+      if (needsConfirm.length > 0) {
+        void openBatchTofuModal(needsConfirm);
+        return;
+      }
+    }
+
+    setSaving(true);
+    setSaveError('');
+    try {
+      const isCreate = !draft.id;
+      const endpoint = isCreate
+        ? '/access-center/keys'
+        : `/access-center/keys/${draft.kind}/${encodeURIComponent(draft.id!)}`;
+      const res = await request<{
+        ok: boolean;
+        kind: 'client' | 'workspace';
+        id: string;
+        token?: string;
+        version: number;
+        ssh_grants_count: number;
+        cloud_grants_count: number;
+      }>(endpoint, {
+        method: isCreate ? 'POST' : 'PUT',
+        body: JSON.stringify(buildSavePayload(confirmFingerprints)),
+      });
+      setTofuModal(null);
+      if (res.token) {
+        setIssuedToken({ token: res.token, name: draft.name.trim() });
+      }
+      toast.push(
+        isCreate
+          ? t(
+              `已签发「${draft.name.trim()}」并完成原子托付（${res.ssh_grants_count} 主机 / ${res.cloud_grants_count} 云账户）`,
+              `Issued "${draft.name.trim()}" (${res.ssh_grants_count} host / ${res.cloud_grants_count} cloud grants)`,
+            )
+          : t(
+              `授权配置已原子保存并立即生效（${res.ssh_grants_count} 主机 / ${res.cloud_grants_count} 云账户）`,
+              `Saved & applied atomically (${res.ssh_grants_count} host / ${res.cloud_grants_count} cloud grants)`,
+            ),
+        'success',
+      );
+      const updatedOverview = await request<OverviewPayload>('/access-center/overview', { cache: 'no-store' });
+      setData(updatedOverview);
+      const fresh = updatedOverview.keys.find((k) => k.kind === res.kind && k.id === res.id);
+      if (fresh) {
+        const nextDraft = keyToDraft(fresh, updatedOverview.cloud_accounts);
+        setSelectedRef({ kind: fresh.kind, id: fresh.id });
+        setDraft(nextDraft);
+        setBaseline(serializeDraft(nextDraft));
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'FINGERPRINT_CONFIRMATION_REQUIRED') {
+        const hostList = ((err.details as { hosts?: { host_id: string }[] })?.hosts || []).map((x) => x.host_id);
+        if (hostList.length) {
+          void openBatchTofuModal(hostList);
+          return;
+        }
+      }
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const runLifecycle = async (
+    item: AccessKeyItem,
+    action: 'rotate' | 'end_overlap' | 'disable' | 'enable' | 'revoke' | 'delete',
+    graceSeconds = 0,
+  ) => {
+    setSaving(true);
+    setSaveError('');
+    try {
+      const res = await request<{ token?: string }>(`/access-center/keys/${item.kind}/${encodeURIComponent(item.id)}/action`, {
+        method: 'POST',
+        body: JSON.stringify({ action, version: item.version, grace_seconds: graceSeconds }),
+      });
+      if (res.token) {
+        setIssuedToken({ token: res.token, name: item.name });
+      }
+      const msgMap: Record<typeof action, string> = {
+        rotate: t('密钥已完成轮换，请尽快复制新令牌', 'Key rotated — copy the new token now'),
+        end_overlap: t('已立即结束旧令牌并行期', 'Previous token overlap ended'),
+        disable: t(`已停用「${item.name}」`, `Disabled "${item.name}"`),
+        enable: t(`已重新启用「${item.name}」`, `Re-enabled "${item.name}"`),
+        revoke: t(`已永久撤销「${item.name}」`, `Revoked "${item.name}"`),
+        delete: t(`已删除「${item.name}」`, `Deleted "${item.name}"`),
+      };
+      toast.push(msgMap[action], 'success');
+      if (action === 'delete') {
+        setSelectedRef(null);
+        setMobileView('list');
+      }
+      await fetchOverview(true);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const runDryRun = async () => {
+    if (dryBusy) return;
+    setDryBusy(true);
+    setDryError('');
+    try {
+      const isCloudTool = dryTool === 'cloud_api_call' || dryTool === 'cloud_accounts_list';
+      const args: Record<string, unknown> = {};
+      if (dryTool === 'server_exec' || dryTool === 'terminal_send') {
+        args.command = dryCommand;
+      } else if (dryTool === 'container_action') {
+        args.action = dryContainerAction;
+      } else if (dryTool === 'compose_action') {
+        args.compose_action = 'stop';
+      } else if (dryTool === 'cloud_api_call') {
+        args.method = dryCloudMethod;
+        args.path = dryCloudPath;
+        args.account_id = dryAccountId;
+      }
+      const payload = {
+        key_kind: draft.kind,
+        key_id: draft.id,
+        draft: buildSavePayload(),
+        simulate_vault_locked: dryLocked,
+        tool: dryTool,
+        host_id: !isCloudTool ? dryHostId || undefined : undefined,
+        account_id: isCloudTool ? dryAccountId || undefined : undefined,
+        arguments: args,
+      };
+      const res = await request<DryRunResult>('/access-center/dry-run', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setDryResult(res);
+    } catch (err) {
+      setDryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDryBusy(false);
+    }
+  };
+
+  const copyText = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      toast.push(t('已复制到剪贴板', 'Copied to clipboard'), 'success');
+    } catch {
+      toast.push(t('无法访问剪贴板，请手动复制', 'Clipboard unavailable'), 'warning');
+    }
+  };
+
+  const uniqueHostTags = useMemo(() => {
+    const s = new Set<string>();
+    for (const h of workspaceHosts) {
+      for (const tag of h.tags) s.add(tag);
+    }
+    return Array.from(s).sort();
+  }, [workspaceHosts]);
+
+  const pendingApprovalsCount = useMemo(
+    () => (data?.requests || []).filter((r) => r.status === 'pending').length,
+    [data],
+  );
+
+  const origin = data?.origin || location.origin;
+  const snippet = useMemo(() => template(cfgMode, origin, t), [cfgMode, origin, t]);
+  const copyableSnippet =
+    embedTokenInCopy && issuedToken
+      ? snippet.text.replace('Bearer YOUR_OPSLINK_KEY', `Bearer ${issuedToken.token}`)
+      : snippet.text;
+
+  const hostNameLookup = (id: string) =>
+    data?.hosts.find((h) => h.id === id)?.name ||
+    fallbackHosts?.find((h) => h.id === id)?.name ||
+    id;
+
+  const renderPreviewPanel = () => (
+    <div className="ac-scroll">
+      {/* Live Effective Access Preview */}
+      <section className="ac-preview-section">
+        <h3 className="ac-preview-title">
+          <span className="ui-inline">
+            <Eye size={15} />
+            {t('实时生效预览', 'Effective Access')}
+          </span>
+          <StatusBadge
+            tone={draft.run_mode === 'unattended' ? 'info' : 'neutral'}
+            label={draft.run_mode === 'unattended' ? t('后台独立', 'Unattended') : t('仅解锁', 'Manual')}
+          />
+        </h3>
+
+        <div className="ac-stat-grid">
+          <div className="ac-stat-box">
+            <strong>{effectivePreview.checkedHostItems.length}</strong>
+            <small>{t('授权主机', 'Hosts')}</small>
+          </div>
+          <div className="ac-stat-box">
+            <strong>{effectivePreview.checkedCloudItems.length}</strong>
+            <small>{t('云账户', 'Clouds')}</small>
+          </div>
+          <div className="ac-stat-box">
+            <strong>{effectivePreview.effectiveTools.length}</strong>
+            <small>{t('MCP 工具', 'MCP tools')}</small>
+          </div>
+        </div>
+
+        <div style={{ fontSize: 'var(--font-xs)', color: 'var(--text-secondary)', display: 'grid', gap: 6 }}>
+          <div>
+            <strong>{t('作用域：', 'Workspace: ')}</strong>
+            <code>{data?.workspaces.find((w) => w.id === draft.workspace_id)?.name || draft.workspace_id}</code>
+          </div>
+          {effectivePreview.checkedHostItems.length > 0 && (
+            <div>
+              <strong>{t('可访问主机：', 'Hosts: ')}</strong>
+              <span>{effectivePreview.checkedHostItems.map((h) => h.name).join('、')}</span>
+            </div>
+          )}
+          {effectivePreview.checkedCloudItems.length > 0 && (
+            <div>
+              <strong>{t('可访问云账户：', 'Cloud accounts: ')}</strong>
+              <span>
+                {effectivePreview.checkedCloudItems
+                  .map((c) => {
+                    const g = draft.cloud_grants[c.account_id];
+                    const lvl = g?.allow_write ? t('读写', 'R/W') : t('只读', 'RO');
+                    return `${c.name}(${lvl})`;
+                  })
+                  .join('、')}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div>
+          <small style={{ color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>
+            {t('暴露的 MCP / REST 工具清单', 'Exposed MCP / REST tools')} ({effectivePreview.effectiveTools.length})
+          </small>
+          <div className="ac-tool-chips">
+            {effectivePreview.effectiveTools.length ? (
+              effectivePreview.effectiveTools.map((tn) => (
+                <span key={tn} className="ac-mono-chip">
+                  {tn}
+                </span>
+              ))
+            ) : (
+              <small className="ui-text-muted">
+                {t('请在左侧勾选主机或云账户', 'Select at least one host or cloud account')}
+              </small>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* One-click Client Config Snippet */}
+      <section className="ac-preview-section">
+        <div className="ac-preview-title">
+          <span className="ui-inline">
+            <ClipboardCopy size={15} />
+            {t('客户端接入配置', 'Client config')}
+          </span>
+          <Select
+            selectSize="sm"
+            aria-label={t('配置格式', 'Client config format')}
+            value={cfgMode}
+            onChange={(e) => setCfgMode(e.target.value as Mode)}
+            className="ui-w-auto"
+          >
+            {modes.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </Select>
+        </div>
+        <pre className="ac-code-pre" dir="ltr">
+          {copyableSnippet}
+        </pre>
+        {issuedToken && snippet.text.includes('Bearer YOUR_OPSLINK_KEY') && (
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--font-xs)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={embedTokenInCopy}
+              onChange={(e) => setEmbedTokenInCopy(e.target.checked)}
+            />
+            {t('复制时自动嵌入刚签发的明文密钥', 'Embed newly issued key in copy')}
+          </label>
+        )}
+        <Button
+          size="sm"
+          variant="secondary"
+          icon={copiedId === 'cfg' ? <Check size={13} /> : <Copy size={13} />}
+          onClick={() => void copyText('cfg', copyableSnippet)}
+        >
+          {copiedId === 'cfg' ? t('已复制配置', 'Copied') : t('一键复制配置片段', 'Copy config snippet')}
+        </Button>
+      </section>
+
+      {/* Built-in Permission Simulator (Dry-Run) */}
+      <section className="ac-preview-section">
+        <h3 className="ac-preview-title">
+          <span className="ui-inline">
+            <Play size={15} />
+            {t('权限模拟测试 (Dry-Run)', 'Permission Dry-Run')}
+          </span>
+        </h3>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 'var(--font-xs)',
+            color: 'var(--text-secondary)',
+            cursor: 'pointer',
+          }}
+        >
+          <input type="checkbox" checked={dryLocked} onChange={(e) => setDryLocked(e.target.checked)} />
+          <Lock size={13} />
+          {t('模拟凭据库已锁定 / 容器重启后', 'Simulate locked vault / post-restart')}
+        </label>
+
+        <FormField label={t('测试工具', 'Tool')}>
+          <Select
+            selectSize="sm"
+            value={dryTool}
+            onChange={(e) => {
+              setDryTool(e.target.value);
+              setDryResult(null);
+            }}
+          >
+            {(data?.tool_catalog || [])
+              .filter((tc) => tc.category !== 'status')
+              .map((tc) => (
+                <option key={tc.name} value={tc.name}>
+                  {tc.name} ({tc.scope || 'host'})
+                </option>
+              ))}
+          </Select>
+        </FormField>
+
+        {dryTool === 'cloud_api_call' ? (
+          <>
+            <FormField label={t('目标云账户', 'Target cloud account')}>
+              <Select selectSize="sm" value={dryAccountId} onChange={(e) => setDryAccountId(e.target.value)}>
+                {(data?.cloud_accounts || []).map((c) => (
+                  <option key={c.account_id} value={c.account_id}>
+                    {c.name} ({c.provider} · {c.owner_ws_name})
+                  </option>
+                ))}
+              </Select>
+            </FormField>
+            <div className="ac-list-filters">
+              <FormField label="Method">
+                <Select selectSize="sm" value={dryCloudMethod} onChange={(e) => setDryCloudMethod(e.target.value)}>
+                  {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </Select>
+              </FormField>
+              <FormField label="Path">
+                <Input
+                  inputSize="sm"
+                  value={dryCloudPath}
+                  onChange={(e) => setDryCloudPath(e.target.value)}
+                  placeholder="/zones"
+                />
+              </FormField>
+            </div>
+          </>
+        ) : dryTool !== 'cloud_accounts_list' && dryTool !== 'hosts_list' && dryTool !== 'fleet_status' ? (
+          <FormField label={t('目标主机', 'Target host')}>
+            <Select selectSize="sm" value={dryHostId} onChange={(e) => setDryHostId(e.target.value)}>
+              {(data?.hosts || []).map((h) => (
+                <option key={h.id} value={h.id}>
+                  {h.name} ({h.hostname})
+                </option>
+              ))}
+            </Select>
+          </FormField>
+        ) : null}
+
+        {(dryTool === 'server_exec' || dryTool === 'terminal_send') && (
+          <FormField label={t('模拟命令', 'Sample command')}>
+            <Input
+              inputSize="sm"
+              value={dryCommand}
+              onChange={(e) => setDryCommand(e.target.value)}
+              placeholder="uptime / rm -rf /tmp/x"
+            />
+            <div className="ui-flex-row ui-mt-2">
+              {['uptime', 'rm -rf /tmp/x', 'docker rm -f web'].map((cmd) => (
+                <button
+                  key={cmd}
+                  type="button"
+                  className="ac-mono-chip"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setDryCommand(cmd)}
+                >
+                  {cmd}
+                </button>
+              ))}
+            </div>
+          </FormField>
+        )}
+
+        {dryTool === 'container_action' && (
+          <FormField label={t('容器动作', 'Container action')}>
+            <Select selectSize="sm" value={dryContainerAction} onChange={(e) => setDryContainerAction(e.target.value)}>
+              <option value="restart">restart</option>
+              <option value="start">start</option>
+              <option value="stop">stop</option>
+            </Select>
+          </FormField>
+        )}
+
+        <Button
+          variant="primary"
+          size="sm"
+          loading={dryBusy}
+          icon={<Play size={13} />}
+          onClick={() => void runDryRun()}
+        >
+          {t('运行权限模拟', 'Run Dry-Run')}
+        </Button>
+
+        {dryError && <ErrorBanner message={dryError} onDismiss={() => setDryError('')} />}
+
+        {dryResult && (
+          <div className="ac-dryrun-result" data-verdict={dryResult.decision} role="status">
+            <div className="ui-flex-between">
+              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--font-md)' }}>
+                {dryResult.decision === 'allow' ? (
+                  <CheckCircle2 size={16} className="ui-text-success" />
+                ) : dryResult.decision === 'approval' ? (
+                  <AlertTriangle size={16} className="ui-text-warning" />
+                ) : (
+                  <XCircle size={16} className="ui-text-danger" />
+                )}
+                {dryResult.decision === 'allow'
+                  ? t('放行 (Allow)', 'Allow')
+                  : dryResult.decision === 'approval'
+                    ? t('需面板审批 (Approval)', 'Approval Required')
+                    : t('拒绝 (Deny)', 'Denied')}
+              </strong>
+              <span className="ac-mono-chip">{dryResult.reason_code}</span>
+            </div>
+            <div style={{ fontSize: 'var(--font-xs)', color: 'var(--text-primary)', lineHeight: 1.5 }}>
+              {dryResult.reason}
+            </div>
+            {(dryResult.missing_scope || dryResult.guardrail) && (
+              <div className="ui-flex-row">
+                {dryResult.missing_scope && (
+                  <span className="ac-mono-chip">missing_scope: {dryResult.missing_scope}</span>
+                )}
+                {dryResult.guardrail && (
+                  <span className="ac-mono-chip">guardrail: {dryResult.guardrail}</span>
+                )}
+              </div>
+            )}
+            <ul className="ac-check-list">
+              {dryResult.checks.map((ck, idx) => (
+                <li key={idx}>
+                  {ck.ok ? (
+                    <Check size={13} style={{ color: 'var(--color-success)', flexShrink: 0, marginTop: 2 }} />
+                  ) : (
+                    <XCircle size={13} style={{ color: 'var(--color-danger)', flexShrink: 0, marginTop: 2 }} />
+                  )}
+                  <span>{ck.detail}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+
+  return (
+    <div className="ac-shell">
+      {/* Compact Page Toolbar (Workbar already displays the page title) */}
+      <header className="ac-topbar">
+        <div className="ac-topbar-left">
+          <p className="ac-subtitle">
+            {t(
+              '统一管理个人与工作空间客户端密钥、后台独立运行托付、资源权限矩阵与安全护栏',
+              'Unified personal & workspace access keys, unattended delegation, resource matrix & guardrails',
+            )}
+          </p>
+        </div>
+
+        <div className="ac-topbar-actions">
+          <div className="ac-segmented" role="tablist" aria-label={t('授权中心视图', 'Access Center views')}>
+            <button
+              type="button"
+              aria-pressed={topTab === 'keys'}
+              onClick={() => setTopTab('keys')}
+            >
+              <KeyRound size={14} />
+              {t('客户端密钥', 'Access keys')} ({data?.keys.length ?? 0})
+            </button>
+            <button
+              type="button"
+              aria-pressed={topTab === 'approvals'}
+              onClick={() => setTopTab('approvals')}
+            >
+              <ShieldCheck size={14} />
+              {t('审批队列', 'Approvals')}
+              {pendingApprovalsCount > 0 && (
+                <StatusBadge tone="warning" dot={false} label={pendingApprovalsCount} />
+              )}
+            </button>
+            <button
+              type="button"
+              aria-pressed={topTab === 'calls'}
+              onClick={() => setTopTab('calls')}
+            >
+              <History size={14} />
+              {t('调用审计', 'Call log')}
+            </button>
+          </div>
+
+          {topTab === 'keys' && (
+            <Button
+              size="sm"
+              variant="secondary"
+              className="ac-tablet-preview-btn"
+              icon={<Eye size={14} />}
+              onClick={() => setTabletPreviewOpen(true)}
+            >
+              {t('预览与模拟', 'Preview & Dry-Run')}
+            </Button>
+          )}
+
+          {topTab === 'approvals' && onOpenApprovals && (
+            <Button size="sm" variant="secondary" onClick={onOpenApprovals}>
+              {t('查看全部审批', 'All approvals')}
+            </Button>
+          )}
+
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<RefreshCw size={14} />}
+            onClick={() => void fetchOverview(true)}
+            aria-label={t('刷新授权中心', 'Refresh Access Center')}
+          >
+            {t('刷新', 'Refresh')}
+          </Button>
+        </div>
+      </header>
+
+      {/* Newly Issued Token One-time Banner */}
+      {issuedToken && (
+        <div className="ac-issued-banner" role="status">
+          <div className="ui-inline-md">
+            <ShieldCheck size={17} className="ui-text-success" />
+            <strong className="ui-text-sm">
+              {t(
+                `「${issuedToken.name}」新令牌仅显示一次（120 秒后自动隐藏）：`,
+                `New token for "${issuedToken.name}" (shown once, clears in 120s):`,
+              )}
+            </strong>
+          </div>
+          <div className="ac-issued-token" dir="ltr">
+            <span>{issuedToken.token}</span>
+          </div>
+          <div className="ui-inline">
+            <Button
+              size="sm"
+              variant="primary"
+              icon={copiedId === 'issued' ? <Check size={13} /> : <Copy size={13} />}
+              onClick={() => void copyText('issued', issuedToken.token)}
+            >
+              {copiedId === 'issued' ? t('已复制', 'Copied') : t('复制密钥', 'Copy key')}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<EyeOff size={13} />}
+              onClick={() => setIssuedToken(null)}
+            >
+              {t('隐藏', 'Hide')}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {loadError && (
+        <div className="ui-pad-top">
+          <ErrorBanner message={loadError} onRetry={() => void fetchOverview(true)} />
+        </div>
+      )}
+
+      {topTab === 'approvals' ? (
+        <div className="ac-scroll" style={{ padding: 18 }}>
+          <Approvals
+            rows={data?.requests || []}
+            host={hostNameLookup}
+            busy={saving}
+            t={t}
+            decide={async (id, approve) => {
+              await request('/clients/requests/' + encodeURIComponent(id), {
+                method: 'POST',
+                body: JSON.stringify({ approve }),
+              });
+              toast.push(approve ? t('已批准执行', 'Approved') : t('已拒绝该请求', 'Rejected'), 'success');
+              await fetchOverview(true);
+            }}
+            cancel={async (id) => {
+              await request('/clients/requests/' + encodeURIComponent(id) + '/cancel', { method: 'POST' });
+              toast.push(t('已取消请求', 'Cancelled'), 'success');
+              await fetchOverview(true);
+            }}
+          />
+        </div>
+      ) : topTab === 'calls' ? (
+        <div className="ac-scroll" style={{ padding: 18 }}>
+          <Calls
+            revision={data?.server_time || 0}
+            initial={selectedRef && selectedRef !== 'new' && selectedRef.kind === 'client' ? selectedRef.id : ''}
+            credentials={(data?.keys || [])
+              .filter((k) => k.kind === 'client')
+              .map((k) => ({ id: k.id, name: k.name, hint: k.hint }))}
+            host={hostNameLookup}
+            t={t}
+          />
+        </div>
+      ) : loading && !data ? (
+        <div className="ui-pad-panel">
+          <Skeleton rows={4} />
+        </div>
+      ) : (
+        /* Three-Column Workbench */
+        <div className="ac-grid" data-mobile-view={mobileView} data-mobile-pane={mobilePane}>
+          {/* LEFT COLUMN: Client List */}
+          <aside className="ac-col ac-col--list" aria-label={t('客户端密钥列表', 'Client keys list')}>
+            <div className="ac-list-head">
+              <Button variant="primary" icon={<Plus size={15} />} onClick={openNewKey} className="ui-w-full">
+                {t('新建客户端密钥', 'New access key')}
+              </Button>
+              <SearchInput
+                value={search}
+                onChange={setSearch}
+                placeholder={t('搜索名称、前缀或权限…', 'Search name, hint, scope…')}
+              />
+              <div className="ac-list-filters">
+                <Select
+                  selectSize="sm"
+                  aria-label={t('按工作空间筛选', 'Filter by workspace')}
+                  value={wsFilter}
+                  onChange={(e) => setWsFilter(e.target.value)}
+                >
+                  <option value="">{t('全部空间', 'All spaces')}</option>
+                  {(data?.workspaces || []).map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </Select>
+                <Select
+                  selectSize="sm"
+                  aria-label={t('按状态筛选', 'Filter by status')}
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                >
+                  <option value="">{t('全部状态', 'All states')}</option>
+                  <option value="active">{t('有效', 'Active')}</option>
+                  <option value="disabled">{t('已停用', 'Disabled')}</option>
+                  <option value="revoked">{t('已撤销', 'Revoked')}</option>
+                  <option value="expired">{t('已过期', 'Expired')}</option>
+                </Select>
+              </div>
+            </div>
+
+            <div className="ac-scroll">
+              {!filteredKeys.length ? (
+                <EmptyState
+                  icon={<KeyRound size={20} />}
+                  title={data?.keys.length ? t('无匹配密钥', 'No matching keys') : t('暂无客户端密钥', 'No access keys yet')}
+                  description={
+                    data?.keys.length
+                      ? t('请调整搜索词或筛选条件。', 'Adjust your search or filters.')
+                      : t('点击上方按钮创建第一把客户端密钥。', 'Click New access key to create one.')
+                  }
+                  actions={
+                    data?.keys.length ? (
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          setSearch('');
+                          setWsFilter('');
+                          setStatusFilter('');
+                        }}
+                      >
+                        {t('重置筛选', 'Reset filters')}
+                      </Button>
+                    ) : (
+                      <Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={openNewKey}>
+                        {t('新建客户端密钥', 'New access key')}
+                      </Button>
+                    )
+                  }
+                />
+              ) : (
+                filteredKeys.map((k) => {
+                  const isActive =
+                    selectedRef !== null &&
+                    selectedRef !== 'new' &&
+                    selectedRef.kind === k.kind &&
+                    selectedRef.id === k.id;
+                  return (
+                    <button
+                      type="button"
+                      key={`${k.kind}:${k.id}`}
+                      className="ac-key-row"
+                      data-active={isActive}
+                      onClick={() => openExistingKey(k)}
+                    >
+                      <div className="ac-key-row-top">
+                        <span className="ac-key-name">{k.name}</span>
+                        <StatusBadge
+                          status={k.status}
+                          label={
+                            k.status === 'active'
+                              ? t('有效', 'Active')
+                              : k.status === 'disabled'
+                                ? t('已停用', 'Disabled')
+                                : k.status === 'revoked'
+                                  ? t('已撤销', 'Revoked')
+                                  : t('已过期', 'Expired')
+                          }
+                        />
+                      </div>
+                      <div className="ac-key-badges">
+                        <StatusBadge
+                          tone={k.run_mode === 'unattended' ? 'info' : 'neutral'}
+                          dot={false}
+                          label={k.run_mode === 'unattended' ? t('后台独立', 'Unattended') : t('仅解锁', 'Manual')}
+                        />
+                        <span className="ac-mono-chip">{k.hint}…</span>
+                        <span className="ac-mono-chip">{k.workspace_name}</span>
+                      </div>
+                      <div className="ac-key-meta">
+                        <span>
+                          {t(
+                            `${k.authorized_host_count} 主机 · ${k.authorized_cloud_count} 云账户`,
+                            `${k.authorized_host_count} hosts · ${k.authorized_cloud_count} clouds`,
+                          )}
+                        </span>
+                        <span>{k.last_used ? fmtDate(k.last_used) : t('尚未调用', 'Never used')}</span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+
+          {/* MOBILE SUB-BAR (visible < 900px in detail mode) */}
+          <div className="ac-mobile-subtabs">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="ac-mobile-back"
+              icon={<ArrowLeft size={14} />}
+              onClick={() => selectWithGuard(() => setMobileView('list'))}
+            >
+              {t('返回列表', 'Keys')}
+            </Button>
+            <div className="ac-segmented" style={{ marginLeft: 'auto' }}>
+              <button
+                type="button"
+                aria-pressed={mobilePane === 'editor'}
+                onClick={() => setMobilePane('editor')}
+              >
+                {t('授权配置', 'Configure')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={mobilePane === 'preview'}
+                onClick={() => setMobilePane('preview')}
+              >
+                {t('预览与模拟', 'Preview')}
+              </button>
+            </div>
+          </div>
+
+          {/* CENTER COLUMN: 4 Sequential Cards */}
+          <main className="ac-col ac-col--editor" aria-label={t('密钥授权配置', 'Access key editor')}>
+            <div className="ac-editor-bar">
+              <div className="ac-editor-bar-title">
+                <strong>
+                  {draft.id ? draft.name || selectedKey?.name : t('新建客户端密钥', 'New Access Key')}
+                </strong>
+                {selectedKey && (
+                  <span className="ac-mono-chip">
+                    {selectedKey.hint}… · {selectedKey.workspace_name}
+                  </span>
+                )}
+                <DirtyBadge dirty={isDirty} />
+              </div>
+              <div className="ui-inline-md">
+                {isDirty && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={saving}
+                    onClick={() => {
+                      if (selectedKey && data) {
+                        const d = keyToDraft(selectedKey, data.cloud_accounts);
+                        setDraft(d);
+                        setBaseline(serializeDraft(d));
+                      } else {
+                        const d = makeEmptyDraft(wsFilter || 'personal', Boolean(data?.unattended.ready));
+                        setDraft(d);
+                        setBaseline(serializeDraft(d));
+                      }
+                      setSaveError('');
+                    }}
+                  >
+                    {t('还原', 'Reset')}
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={saving}
+                  disabled={
+                    saving ||
+                    (Boolean(selectedKey) && (selectedKey!.status === 'revoked' || selectedKey!.status === 'expired')) ||
+                    (Boolean(draft.id) && !isDirty)
+                  }
+                  icon={<Save size={14} />}
+                  onClick={() => void executeAtomicSave()}
+                >
+                  {draft.id ? t('原子保存并生效', 'Save atomically') : t('创建并签发密钥', 'Issue key')}
+                </Button>
+              </div>
+            </div>
+
+            <div className="ac-scroll">
+              {saveError && <ErrorBanner message={saveError} onDismiss={() => setSaveError('')} />}
+
+              {selectedKey && (selectedKey.previous_until || 0) > Date.now() / 1000 && (
+                <ErrorBanner
+                  tone="info"
+                  title={t('新旧令牌并行轮换中', 'Zero-downtime rotation active')}
+                  message={t(
+                    `旧令牌 ${selectedKey.previous_hint || ''}… 将于 ${fmtDate(selectedKey.previous_until)} 失效。确认所有客户端切换后可立即结束并行。`,
+                    `Old token ${selectedKey.previous_hint || ''}… expires at ${fmtDate(selectedKey.previous_until)}.`,
+                  )}
+                  onRetry={() => void runLifecycle(selectedKey, 'end_overlap')}
+                  retryLabel={t('立即结束并行', 'End overlap')}
+                />
+              )}
+
+              {/* CARD 1: Identity & Scope */}
+              <section className="ac-card">
+                <div className="ac-card-head">
+                  <h2 className="ac-card-title">
+                    <span className="ac-card-num">1</span>
+                    {t('身份与作用域', 'Identity & Scope')}
+                  </h2>
+                  {selectedKey && (
+                    <small className="ui-text-muted">
+                      {t('到期：', 'Expires: ')}
+                      {fmtDate(selectedKey.expires)}
+                    </small>
+                  )}
+                </div>
+
+                <div className="ac-form-grid">
+                  <FormField label={t('密钥名称', 'Key name')} required>
+                    <Input
+                      value={draft.name}
+                      maxLength={100}
+                      placeholder={t('例如：Claude 生产巡检 / CI 部署', 'e.g. Claude Prod / CI Bot')}
+                      onChange={(e) => setDraft((p) => ({ ...p, name: e.target.value }))}
+                    />
+                  </FormField>
+
+                  <FormField
+                    label={t('绑定工作空间', 'Workspace scope')}
+                    hint={t('仅暴露该空间内的主机与云账户（含显式共享）', 'Strictly isolates hosts and cloud accounts to this workspace')}
+                  >
+                    <Select
+                      value={draft.workspace_id}
+                      disabled={draft.kind === 'workspace'}
+                      onChange={(e) => {
+                        const nextWs = e.target.value;
+                        setDraft((p) => ({
+                          ...p,
+                          workspace_id: nextWs,
+                          host_ids: [],
+                          host_roles: {},
+                          cloud_grants: {},
+                        }));
+                      }}
+                    >
+                      {(data?.workspaces || []).map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.kind === 'personal' ? t('个人空间 · ', 'Personal · ') : `${w.organization} / `}
+                          {w.name}
+                        </option>
+                      ))}
+                    </Select>
+                  </FormField>
+
+                  <FormField label={t('备注', 'Note')}>
+                    <Input
+                      value={draft.note}
+                      maxLength={240}
+                      placeholder={t('用途说明（请勿填密钥或密码）', 'Purpose note (no secrets)')}
+                      onChange={(e) => setDraft((p) => ({ ...p, note: e.target.value }))}
+                    />
+                  </FormField>
+
+                  <FormField
+                    label={draft.id ? t('延长有效期（天，留空不变）', 'Extend validity (days, optional)') : t('有效期（天）', 'Validity (days)')}
+                  >
+                    <Input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={draft.days}
+                      placeholder={draft.id ? t('保留当前到期时间', 'Keep current expiry') : '30'}
+                      onChange={(e) => setDraft((p) => ({ ...p, days: e.target.value }))}
+                    />
+                  </FormField>
+                </div>
+
+                {selectedKey && (
+                  <div className="ac-lifecycle-row">
+                    {selectedKey.status === 'active' && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<RotateCw size={13} />}
+                        disabled={saving}
+                        onClick={() => setRotateModal({ item: selectedKey, grace: 600 })}
+                      >
+                        {t('无感轮换', 'Seamless rotate')}
+                      </Button>
+                    )}
+                    {(selectedKey.status === 'active' || selectedKey.status === 'disabled') && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={saving}
+                        onClick={() => {
+                          const disabling = !selectedKey.disabled;
+                          setConfirmDlg({
+                            title: disabling
+                              ? t(`停用密钥「${selectedKey.name}」`, `Disable "${selectedKey.name}"`)
+                              : t(`重新启用「${selectedKey.name}」`, `Re-enable "${selectedKey.name}"`),
+                            impacts: disabling
+                              ? [
+                                  t('密钥将立即停止访问所有主机和云 API', 'Immediately pauses all host and cloud API access'),
+                                  t('可随时重新启用而无需更换令牌', 'Can be re-enabled later without changing the token'),
+                                ]
+                              : [t('持有者将恢复对已勾选主机和云账户的访问', 'Restores access to authorized hosts and cloud accounts')],
+                            confirmLabel: disabling ? t('确认停用', 'Disable') : t('确认启用', 'Enable'),
+                            danger: disabling,
+                            onConfirm: () => runLifecycle(selectedKey, disabling ? 'disable' : 'enable'),
+                          });
+                        }}
+                      >
+                        {selectedKey.disabled ? t('重新启用', 'Enable') : t('停用', 'Disable')}
+                      </Button>
+                    )}
+                    {selectedKey.status !== 'revoked' && (
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={saving}
+                        onClick={() =>
+                          setConfirmDlg({
+                            title: t(`永久撤销密钥「${selectedKey.name}」`, `Revoke "${selectedKey.name}"`),
+                            description: t('撤销后令牌立即永久失效，无法恢复。', 'The token becomes permanently invalid immediately.'),
+                            impacts: [
+                              t(`令牌 ${selectedKey.hint}… 及其并行旧令牌立即失效`, `Token ${selectedKey.hint}… and any overlap token stop immediately`),
+                              t('自动销毁该密钥关联的后台 SSH 与云账户独立托付副本', 'Destroys all unattended SSH & cloud grant copies for this key'),
+                            ],
+                            confirmLabel: t('确认撤销', 'Revoke permanently'),
+                            danger: true,
+                            onConfirm: () => runLifecycle(selectedKey, 'revoke'),
+                          })
+                        }
+                      >
+                        {t('撤销', 'Revoke')}
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={<Trash2 size={13} />}
+                      disabled={saving}
+                      onClick={() =>
+                        setConfirmDlg({
+                          title: t(`删除密钥「${selectedKey.name}」`, `Delete "${selectedKey.name}"`),
+                          description: t('此操作不可撤销；历史审计与调用日志将保留。', 'Permanent deletion; audit logs remain preserved.'),
+                          impacts: [
+                            t(`永久移除密钥「${selectedKey.name}」(${selectedKey.hint}…)`, `Removes key "${selectedKey.name}" (${selectedKey.hint}…)`),
+                            t('清除所有关联的主机与云账户授权副本', 'Purges all host and cloud delegation copies'),
+                          ],
+                          confirmLabel: t('确认删除', 'Delete key'),
+                          danger: true,
+                          onConfirm: () => runLifecycle(selectedKey, 'delete'),
+                        })
+                      }
+                    >
+                      {t('删除', 'Delete')}
+                    </Button>
+                  </div>
+                )}
+              </section>
+
+              {/* CARD 2: Run Mode + Server Readiness Bar */}
+              <section className="ac-card">
+                <div className="ac-card-head">
+                  <h2 className="ac-card-title">
+                    <span className="ac-card-num">2</span>
+                    {t('运行模式', 'Execution Mode')}
+                  </h2>
+                </div>
+
+                {/* Permanent Server [unattended] Readiness Status Bar */}
+                <div className="ac-readiness-bar" data-ready={Boolean(data?.unattended.ready)}>
+                  <div className="ac-readiness-head">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+                      {data?.unattended.ready ? (
+                        <CheckCircle2 size={15} className="ui-text-success" />
+                      ) : (
+                        <AlertTriangle size={15} className="ui-text-warning" />
+                      )}
+                      {data?.unattended.ready
+                        ? t('服务端 [unattended] 密钥就绪 · 支持锁库与重启后后台独立运行', 'Server [unattended] key ready · supports post-restart execution')
+                        : t('服务端 [unattended] 密钥未就绪（仍可正常配置「仅手动解锁」模式）', 'Server [unattended] key_file not ready (manual mode remains available)')}
+                    </span>
+                    {!data?.unattended.ready && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setShowSetupGuide((v) => !v)}
+                        icon={showSetupGuide ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      >
+                        {showSetupGuide ? t('收起配置指引', 'Hide guide') : t('展开配置指引', 'Setup guide')}
+                      </Button>
+                    )}
+                  </div>
+                  {showSetupGuide && !data?.unattended.ready && (
+                    <div className="ac-readiness-guide">
+                      <small className="ui-text-secondary">
+                        {t(
+                          '1) 在 /data 目录之外生成 32 字节随机密钥并设置 0400/0600 权限；2) 在 opslink.toml 启用 [unattended] 并重启容器：',
+                          '1) Create a 32-byte random key outside /data (mode 0400/0600); 2) Enable [unattended] in opslink.toml and restart:',
+                        )}
+                      </small>
+                      <pre className="ac-code-pre" dir="ltr">
+{`openssl rand 32 > /etc/opslink/unattended.key && chmod 0400 /etc/opslink/unattended.key
+
+# opslink.toml
+[unattended]
+enabled = true
+key_file = "/etc/opslink/unattended.key"`}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+
+                {/* Two Large Radio Cards */}
+                <div className="ac-mode-grid" role="radiogroup" aria-label={t('运行模式选择', 'Execution mode')}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={draft.run_mode === 'unattended'}
+                    className="ac-mode-card"
+                    onClick={() => setDraft((p) => ({ ...p, run_mode: 'unattended' }))}
+                  >
+                    <div className="ac-mode-card-head">
+                      <span className="ui-inline">
+                        <Unlock size={15} className="ui-text-info" />
+                        {t('后台独立运行', 'Unattended Background')}
+                      </span>
+                      <StatusBadge tone="info" dot={false} label={t('推荐 AI / 自动化', 'Recommended')} />
+                    </div>
+                    <p>
+                      {t(
+                        '网页退出、凭据库锁定及容器重启后仍按下方授权执行。保存时服务端在同一事务内原子签发已勾选主机 SSH 与云账户独立托付；取消勾选时同步自动回收。',
+                        'Continues working after logout, vault lock, and restarts. Atomic save automatically seals checked SSH hosts & cloud accounts and revokes unchecked copies.',
+                      )}
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={draft.run_mode === 'manual'}
+                    className="ac-mode-card"
+                    onClick={() => setDraft((p) => ({ ...p, run_mode: 'manual' }))}
+                  >
+                    <div className="ac-mode-card-head">
+                      <span className="ui-inline">
+                        <Lock size={15} className="ui-text-secondary" />
+                        {t('仅手动解锁时运行', 'Manual Unlock Only')}
+                      </span>
+                      <StatusBadge tone="neutral" dot={false} label={t('强交互', 'Strict')} />
+                    </div>
+                    <p>
+                      {t(
+                        '仅在管理员于 Web 解锁凭据库期间允许调用 SSH 或云凭据；不签发后台独立托付副本，锁库后立即返回 VAULT_LOCKED。',
+                        'Only executes while an admin holds an unlocked vault session. Zero background delegation copies; returns VAULT_LOCKED immediately when locked.',
+                      )}
+                    </p>
+                  </button>
+                </div>
+              </section>
+
+              {/* CARD 3: Resource Authorization Matrix (Hosts + Cloud Accounts Tabs) */}
+              <section className="ac-card">
+                <div className="ac-card-head">
+                  <h2 className="ac-card-title">
+                    <span className="ac-card-num">3</span>
+                    {t('资源授权矩阵', 'Resource Authorization Matrix')}
+                  </h2>
+                </div>
+
+                <div className="ac-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    className="ac-tab"
+                    aria-selected={resourceTab === 'hosts'}
+                    onClick={() => setResourceTab('hosts')}
+                  >
+                    <Server size={14} />
+                    {t('主机授权', 'Hosts')} ({draft.host_ids.length}/{workspaceHosts.length})
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    className="ac-tab"
+                    aria-selected={resourceTab === 'clouds'}
+                    onClick={() => setResourceTab('clouds')}
+                  >
+                    <Cloud size={14} />
+                    {t('云账户授权', 'Cloud Accounts')} ({Object.keys(draft.cloud_grants).length}/{workspaceClouds.length})
+                  </button>
+                </div>
+
+                {resourceTab === 'hosts' ? (
+                  draft.kind === 'workspace' ? (
+                    <EmptyState
+                      icon={<Server size={18} />}
+                      title={t('此密钥作用域聚焦云账户与工作空间 API', 'This workspace key is scoped to cloud & workspace APIs')}
+                      description={t(
+                        '请在「云账户授权」标签管理该工作空间下的云凭据权限；如需同时授权主机 SSH / SFTP / 容器，可新建绑定同一工作空间的客户端密钥。',
+                        'Configure cloud permissions under the Cloud Accounts tab, or create a workspace-scoped access key if host SSH/SFTP/Docker access is also needed.',
+                      )}
+                    />
+                  ) : (
+                    <>
+                      <div className="ac-matrix-toolbar">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            const allIds = workspaceHosts.map((h) => h.id);
+                            const allPicked = allIds.length > 0 && allIds.every((id) => draft.host_ids.includes(id));
+                            setDraft((prev) => {
+                              if (allPicked) return { ...prev, host_ids: [], host_roles: {} };
+                              const roles = { ...prev.host_roles };
+                              for (const id of allIds) {
+                                if (!roles[id]) roles[id] = { preset: 'standard', tools: [] };
+                              }
+                              return { ...prev, host_ids: allIds, host_roles: roles };
+                            });
+                          }}
+                        >
+                          {workspaceHosts.length > 0 && workspaceHosts.every((h) => draft.host_ids.includes(h.id))
+                            ? t('清空主机', 'Clear all')
+                            : t('全选空间主机', 'Select all')}
+                        </Button>
+
+                        <Select
+                          selectSize="sm"
+                          aria-label={t('批量设置角色预设', 'Batch apply role preset')}
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) {
+                              batchApplyHostPreset(e.target.value as 'readonly' | 'standard' | 'full');
+                            }
+                          }}
+                          className="ui-w-auto"
+                        >
+                          <option value="">{t('批量套用角色预设…', 'Batch apply role…')}</option>
+                          <option value="readonly">{t('只读监控', 'Read-only Monitor')}</option>
+                          <option value="standard">{t('标准运维', 'Standard Ops')}</option>
+                          <option value="full">{t('完整执行', 'Full Execution')}</option>
+                        </Select>
+
+                        {uniqueHostTags.map((tag) => (
+                          <Button
+                            key={tag}
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => selectHostsByTag(tag)}
+                          >
+                            #{tag}
+                          </Button>
+                        ))}
+                      </div>
+
+                      {!workspaceHosts.length ? (
+                        <EmptyState
+                          icon={<Server size={18} />}
+                          title={t('当前工作空间暂无可授权主机', 'No hosts in this workspace')}
+                          description={t(
+                            '请先在主机库添加主机（或将该主机挂载到当前团队工作空间的资源清单中）。',
+                            'Add hosts in Host Library or link them to this workspace inventory first.',
+                          )}
+                        />
+                      ) : (
+                        <div className="ac-resource-list">
+                          {workspaceHosts.map((h) => {
+                            const checked = draft.host_ids.includes(h.id);
+                            const role = draft.host_roles[h.id] || { preset: 'standard' as HostPreset, tools: [] };
+                            const fpStatus = hostFingerprintStatus(h);
+                            const isExpanded = checked && (expandedHost === h.id || role.preset === 'custom');
+                            return (
+                              <div className="ac-resource-row" key={h.id} data-checked={checked}>
+                                <div className="ac-resource-main">
+                                  <label className="ac-resource-check">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleHost(h.id)}
+                                    />
+                                    <div className="ac-resource-info">
+                                      <div className="ac-resource-name">
+                                        <span>{h.name}</span>
+                                        <span
+                                          className={`ac-fp-dot ac-fp-dot--${fpStatus}`}
+                                          title={h.known_host_fingerprint || t('尚未记录 SSH 指纹', 'No SSH fingerprint stored')}
+                                        >
+                                          {fpStatus === 'verified'
+                                            ? t('指纹已确认', 'Verified')
+                                            : fpStatus === 'changed'
+                                              ? t('指纹已变更', 'Changed')
+                                              : t('指纹需确认', 'Unverified')}
+                                        </span>
+                                        {h.jump_host_id && (
+                                          <StatusBadge tone="warning" dot={false} label={t('跳板机', 'Jump')} />
+                                        )}
+                                      </div>
+                                      <div className="ac-resource-sub">
+                                        <span>
+                                          {h.username}@{h.hostname}:{h.port}
+                                        </span>
+                                        {h.tags.map((tg) => (
+                                          <span key={tg} className="ac-mono-chip">
+                                            {tg}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  </label>
+
+                                  {checked && (
+                                    <div className="ac-resource-controls">
+                                      <Select
+                                        selectSize="sm"
+                                        aria-label={t(`主机 ${h.name} 角色预设`, `Role preset for ${h.name}`)}
+                                        value={role.preset}
+                                        onChange={(e) => setHostRolePreset(h.id, e.target.value as HostPreset)}
+                                        className="ui-w-auto"
+                                      >
+                                        <option value="readonly">{t('只读监控', 'Read-only Monitor')}</option>
+                                        <option value="standard">{t('标准运维', 'Standard Ops')}</option>
+                                        <option value="full">{t('完整执行', 'Full Execution')}</option>
+                                        <option value="custom">{t('自定义工具', 'Custom Tools')}</option>
+                                      </Select>
+                                      {role.preset === 'custom' && (
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          icon={<Sliders size={13} />}
+                                          onClick={() => setExpandedHost(expandedHost === h.id ? null : h.id)}
+                                        >
+                                          {role.tools.length} {t('工具', 'tools')}
+                                        </Button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {isExpanded && role.preset === 'custom' && (
+                                  <div className="ac-tool-picker">
+                                    {hostToolsCatalog.map((tool) => (
+                                      <label key={tool.name} className="ac-tool-check" title={tool.description}>
+                                        <input
+                                          type="checkbox"
+                                          checked={role.tools.includes(tool.name)}
+                                          onChange={() => toggleHostCustomTool(h.id, tool.name)}
+                                        />
+                                        <span>{tool.name}</span>
+                                      </label>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <details style={{ fontSize: 'var(--font-xs)', color: 'var(--text-muted)' }}>
+                        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+                          {t('高级：动态只读监控标签 (host_tags)', 'Advanced: Dynamic read-only monitor tags')}
+                        </summary>
+                        <div className="ui-mt-2">
+                          <Input
+                            inputSize="sm"
+                            value={draft.host_tags}
+                            placeholder="staging, edge"
+                            onChange={(e) => setDraft((p) => ({ ...p, host_tags: e.target.value }))}
+                          />
+                          <small>{t('匹配任一标签的新主机自动获得缓存监控只读视图，不授予 SSH 或写权限。', 'Hosts matching any tag automatically gain cached read-only metrics only.')}</small>
+                        </div>
+                      </details>
+                    </>
+                  )
+                ) : (
+                  /* CLOUD ACCOUNTS TAB */
+                  <>
+                    {!workspaceClouds.length ? (
+                      <EmptyState
+                        icon={<Cloud size={18} />}
+                        title={t('当前空间暂无可用云账户', 'No cloud accounts in this workspace')}
+                        description={t(
+                          '请前往「工作空间 → 云账户」添加云凭据，或从其他工作空间显式引用共享到本空间。',
+                          'Add cloud accounts under Workspaces → Cloud Accounts or share one into this workspace.',
+                        )}
+                      />
+                    ) : (
+                      <div className="ac-resource-list">
+                        {workspaceClouds.map((c) => {
+                          const grant = draft.cloud_grants[c.account_id];
+                          const checked = Boolean(grant);
+                          const shareReadOnly = c.vis.shared && !c.vis.allow_write;
+                          return (
+                            <div className="ac-resource-row" key={c.account_id} data-checked={checked}>
+                              <div className="ac-resource-main">
+                                <label className="ac-resource-check">
+                                  <input
+                                    type="checkbox"
+                                    disabled={!c.enabled}
+                                    checked={checked}
+                                    onChange={() => toggleCloud(c)}
+                                  />
+                                  <div className="ac-resource-info">
+                                    <div className="ac-resource-name">
+                                      <span>{c.name}</span>
+                                      <span className="ac-mono-chip">{c.provider}</span>
+                                      <StatusBadge status={c.enabled ? c.status : 'disabled'} />
+                                      {c.vis.shared ? (
+                                        <StatusBadge
+                                          tone="info"
+                                          dot={false}
+                                          label={
+                                            t('共享自 ', 'Shared from ') +
+                                            c.owner_ws_name +
+                                            (c.vis.allow_write ? t(' · 读写', ' · R/W') : t(' · 只读', ' · RO'))
+                                          }
+                                        />
+                                      ) : (
+                                        <span className="ac-mono-chip">{t('本空间', 'Local')}</span>
+                                      )}
+                                    </div>
+                                    <div className="ac-resource-sub">
+                                      <span>
+                                        {c.provider === 'cloudflare' && c.provider_account_id
+                                          ? `Account ${c.provider_account_id.slice(0, 8)}…`
+                                          : c.region || c.owner_ws_name}
+                                      </span>
+                                      <span>·</span>
+                                      <span>
+                                        {c.resource_count} {t('云资源', 'resources')}
+                                      </span>
+                                      <span>·</span>
+                                      <span>
+                                        {t('同步：', 'Sync: ')}
+                                        {fmtDate(c.last_sync)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </label>
+
+                                {checked && grant && (
+                                  <div className="ac-resource-controls">
+                                    <Select
+                                      selectSize="sm"
+                                      aria-label={t(`云账户 ${c.name} 权限预设`, `Permission preset for ${c.name}`)}
+                                      value={grant.permission_preset}
+                                      onChange={(e) => setCloudPreset(c, e.target.value as CloudPreset)}
+                                      className="ui-w-auto"
+                                    >
+                                      <option value="read">{t('只读', 'Read-only')}</option>
+                                      {!shareReadOnly && (
+                                        <>
+                                          <option value="delete_approval">{t('删除需审批', 'Delete requires approval')}</option>
+                                          <option value="read_write">{t('完整读写', 'Full Read/Write')}</option>
+                                          <option value="custom">{t('自定义', 'Custom')}</option>
+                                        </>
+                                      )}
+                                    </Select>
+                                  </div>
+                                )}
+                              </div>
+
+                              {checked && grant && grant.permission_preset === 'custom' && !shareReadOnly && (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    alignItems: 'center',
+                                    gap: 12,
+                                    paddingTop: 8,
+                                    borderTop: '1px dashed var(--border-subtle)',
+                                    fontSize: 'var(--font-xs)',
+                                  }}
+                                >
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={grant.allow_read}
+                                      onChange={(e) =>
+                                        setDraft((p) => ({
+                                          ...p,
+                                          cloud_grants: {
+                                            ...p.cloud_grants,
+                                            [c.account_id]: { ...grant, allow_read: e.target.checked },
+                                          },
+                                        }))
+                                      }
+                                    />
+                                    {t('允许读取 (GET/Describe)', 'Allow read')}
+                                  </label>
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={grant.allow_write}
+                                      onChange={(e) =>
+                                        setDraft((p) => ({
+                                          ...p,
+                                          cloud_grants: {
+                                            ...p.cloud_grants,
+                                            [c.account_id]: {
+                                              ...grant,
+                                              allow_write: e.target.checked,
+                                              allow_delete: e.target.checked ? grant.allow_delete : 'deny',
+                                            },
+                                          },
+                                        }))
+                                      }
+                                    />
+                                    {t('允许写入 (POST/PUT/PATCH)', 'Allow write')}
+                                  </label>
+                                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                    {t('删除操作：', 'Delete: ')}
+                                    <Select
+                                      selectSize="sm"
+                                      disabled={!grant.allow_write}
+                                      value={grant.allow_delete}
+                                      onChange={(e) =>
+                                        setDraft((p) => ({
+                                          ...p,
+                                          cloud_grants: {
+                                            ...p.cloud_grants,
+                                            [c.account_id]: {
+                                              ...grant,
+                                              allow_delete: e.target.value as GuardrailVal,
+                                            },
+                                          },
+                                        }))
+                                      }
+                                      className="ui-w-auto"
+                                    >
+                                      <option value="deny">{t('禁止', 'Deny')}</option>
+                                      <option value="approval">{t('需审批', 'Approval')}</option>
+                                      <option value="allow">{t('直接放行', 'Allow')}</option>
+                                    </Select>
+                                  </label>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              {/* CARD 4: Guardrails & Approval Policies */}
+              <section className="ac-card">
+                <div className="ac-card-head">
+                  <h2 className="ac-card-title">
+                    <span className="ac-card-num">4</span>
+                    <ShieldAlert size={16} />
+                    {t('安全护栏与审批策略', 'Security Guardrails & Approval Policy')}
+                  </h2>
+                </div>
+
+                <div className="ac-guardrail-list">
+                  {(
+                    [
+                      [
+                        'delete_cloud',
+                        t('删除 DNS / 云资源', 'Delete DNS / Cloud Resources'),
+                        t('拦截 Cloudflare DELETE 及阿里云/腾讯云 Delete* / Terminate* / Release*', 'Covers Cloudflare DELETE & Aliyun/Tencent Delete*/Terminate*/Release*'),
+                      ],
+                      [
+                        'force_container',
+                        t('强删 / 停止容器与 Compose 栈', 'Force-remove / Stop Containers'),
+                        t('涵盖 container_action stop、compose stop 及 docker rm -f / prune', 'Covers container stop, compose stop & docker rm -f / prune'),
+                      ],
+                      [
+                        'dangerous_shell',
+                        t('危险 Shell 命令', 'Dangerous Shell Commands'),
+                        t('检测 rm -rf、mkfs、dd、reboot/shutdown、防火墙清空、curl|sh 等高危命令', 'Detects rm -rf, mkfs, dd, reboot/shutdown, firewall flush & curl|sh'),
+                      ],
+                    ] as const
+                  ).map(([field, title, desc]) => (
+                    <div className="ac-guardrail-row" key={field}>
+                      <div className="ac-guardrail-info">
+                        <strong>{title}</strong>
+                        <small>{desc}</small>
+                      </div>
+                      <div className="ac-policy-pills" role="radiogroup" aria-label={title}>
+                        {(
+                          [
+                            ['allow', t('直接放行', 'Allow')],
+                            ['approval', t('OpsLink 面板审批', 'Panel Approval')],
+                            ['deny', t('禁止', 'Deny')],
+                          ] as const
+                        ).map(([val, label]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            className="ac-policy-pill"
+                            data-val={val}
+                            data-selected={draft.guardrails[field] === val}
+                            aria-checked={draft.guardrails[field] === val}
+                            role="radio"
+                            onClick={() =>
+                              setDraft((p) => ({
+                                ...p,
+                                guardrails: { ...p.guardrails, [field]: val },
+                              }))
+                            }
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+
+                  {draft.kind === 'client' && (
+                    <div className="ac-guardrail-row">
+                      <div className="ac-guardrail-info">
+                        <strong>{t('常规写操作与 SFTP 读取', 'Routine Writes & SFTP Reads')}</strong>
+                        <small>
+                          {t(
+                            '未命中上方高危护栏的常规命令、容器重启、SFTP 文件读取等操作的默认执行策略',
+                            'Default execution mode for routine non-high-risk commands, restarts, and SFTP reads',
+                          )}
+                        </small>
+                      </div>
+                      <div className="ac-policy-pills">
+                        <button
+                          type="button"
+                          className="ac-policy-pill"
+                          data-val="allow"
+                          data-selected={draft.direct}
+                          onClick={() => setDraft((p) => ({ ...p, direct: true }))}
+                        >
+                          {t('直接执行', 'Direct')}
+                        </button>
+                        <button
+                          type="button"
+                          className="ac-policy-pill"
+                          data-val="approval"
+                          data-selected={!draft.direct}
+                          onClick={() => setDraft((p) => ({ ...p, direct: false }))}
+                        >
+                          {t('面板审批', 'Approval')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+          </main>
+
+          {/* RIGHT COLUMN: Live Effective Access Preview + Dry-Run (Desktop 1280px+ / Mobile Preview subtab) */}
+          <aside className="ac-col ac-col--preview" aria-label={t('实时生效预览与权限模拟', 'Effective Access & Dry-Run')}>
+            {renderPreviewPanel()}
+          </aside>
+        </div>
+      )}
+
+      {/* Tablet Preview Drawer (900px..1279px) */}
+      <Drawer
+        open={tabletPreviewOpen}
+        title={t('实时生效预览与权限模拟', 'Effective Access & Dry-Run')}
+        onClose={() => setTabletPreviewOpen(false)}
+      >
+        {renderPreviewPanel()}
+      </Drawer>
+
+      {/* Batch TOFU Fingerprint Confirmation Modal */}
+      <Modal
+        open={Boolean(tofuModal)}
+        size="lg"
+        title={t('批量确认 SSH 主机指纹 (TOFU)', 'Batch Confirm SSH Host Fingerprints')}
+        busy={saving}
+        onClose={() => setTofuModal(null)}
+        footer={
+          <>
+            <Button variant="secondary" disabled={saving} onClick={() => setTofuModal(null)}>
+              {t('取消', 'Cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              loading={saving}
+              disabled={
+                Boolean(tofuModal?.probing) ||
+                !tofuModal?.hosts.every((h) => tofuModal.edits[h.host_id]?.fingerprint?.startsWith('SHA256:'))
+              }
+              onClick={() => {
+                if (!tofuModal) return;
+                const items = tofuModal.hosts.map((h) => ({
+                  host_id: h.host_id,
+                  algorithm: tofuModal.edits[h.host_id]?.algorithm || 'ssh-ed25519',
+                  fingerprint: tofuModal.edits[h.host_id]?.fingerprint || '',
+                }));
+                void executeAtomicSave(items);
+              }}
+            >
+              {t('确认全部指纹并原子保存', 'Confirm fingerprints & save atomically')}
+            </Button>
+          </>
+        }
+      >
+        <p className="ui-m-0">
+          {t(
+            '以下已勾选主机尚未确认 SSH 指纹或指纹已变更。核对后将一次性写入 known_hosts 并原子签发后台独立 SSH 托付：',
+            'The checked hosts below require SSH fingerprint confirmation before sealing unattended SSH grants:',
+          )}
+        </p>
+        {tofuModal?.probing ? (
+          <Skeleton rows={2} label={t('正在探测主机 SSH 指纹…', 'Probing SSH host keys…')} />
+        ) : (
+          tofuModal?.hosts.map((h) => {
+            const edit = tofuModal.edits[h.host_id] || { algorithm: 'ssh-ed25519', fingerprint: '' };
+            return (
+              <div className="ac-resource-row" key={h.host_id}>
+                <div className="ac-resource-main">
+                  <strong>
+                    {h.name} ({h.hostname}:{h.port})
+                  </strong>
+                  <StatusBadge
+                    tone={h.status === 'changed' ? 'danger' : h.status === 'unreachable' ? 'warning' : 'info'}
+                    label={
+                      h.status === 'changed'
+                        ? t('指纹变更', 'Changed')
+                        : h.status === 'unreachable'
+                          ? t('探测超时（可手动填写）', 'Unreachable (manual input)')
+                          : t('首次确认', 'First seen')
+                    }
+                  />
+                </div>
+                {h.known_fingerprint && h.status === 'changed' && (
+                  <small className="ui-text-danger">
+                    {t('原记录指纹：', 'Previous: ')}
+                    <code>{h.known_fingerprint}</code>
+                  </small>
+                )}
+                {h.error && <small className="ui-text-warning">{h.error}</small>}
+                <div className="ac-form-grid">
+                  <FormField label={t('密钥算法', 'Algorithm')}>
+                    <Input
+                      inputSize="sm"
+                      value={edit.algorithm}
+                      onChange={(e) =>
+                        setTofuModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                edits: {
+                                  ...prev.edits,
+                                  [h.host_id]: { ...edit, algorithm: e.target.value },
+                                },
+                              }
+                            : null,
+                        )
+                      }
+                    />
+                  </FormField>
+                  <FormField label={t('SHA256 指纹', 'SHA256 Fingerprint')}>
+                    <Input
+                      inputSize="sm"
+                      value={edit.fingerprint}
+                      placeholder="SHA256:..."
+                      onChange={(e) =>
+                        setTofuModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                edits: {
+                                  ...prev.edits,
+                                  [h.host_id]: { ...edit, fingerprint: e.target.value },
+                                },
+                              }
+                            : null,
+                        )
+                      }
+                    />
+                  </FormField>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </Modal>
+
+      {/* Seamless Rotate Modal */}
+      <Modal
+        open={Boolean(rotateModal)}
+        title={rotateModal ? t(`无感轮换 · ${rotateModal.item.name}`, `Rotate · ${rotateModal.item.name}`) : ''}
+        busy={saving}
+        onClose={() => setRotateModal(null)}
+        footer={
+          <>
+            <Button variant="secondary" disabled={saving} onClick={() => setRotateModal(null)}>
+              {t('取消', 'Cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              loading={saving}
+              onClick={() => {
+                if (!rotateModal) return;
+                const { item, grace } = rotateModal;
+                setRotateModal(null);
+                void runLifecycle(item, 'rotate', grace);
+              }}
+            >
+              {t('确认签发新令牌', 'Issue rotated token')}
+            </Button>
+          </>
+        }
+      >
+        {rotateModal && (
+          <>
+            <FormField
+              label={t('新旧令牌并行过渡窗口', 'Old/new token overlap window')}
+              hint={t(
+                '并行期内新旧令牌均有效，便于无中断更新客户端；如怀疑泄漏请选 0 秒立即失效。',
+                'Both tokens work during overlap for zero-downtime migration. Choose 0s if compromised.',
+              )}
+            >
+              <Select
+                value={String(rotateModal.grace)}
+                onChange={(e) => setRotateModal({ ...rotateModal, grace: Number(e.target.value) })}
+              >
+                <option value="0">{t('0 秒（旧令牌立即失效）', '0s (expire old token immediately)')}</option>
+                <option value="300">{t('5 分钟', '5 minutes')}</option>
+                <option value="600">{t('10 分钟（推荐）', '10 minutes (recommended)')}</option>
+                <option value="1800">{t('30 分钟', '30 minutes')}</option>
+                <option value="3600">{t('60 分钟', '60 minutes')}</option>
+              </Select>
+            </FormField>
+            <div className="ui-impact-box">
+              <strong>{t('影响范围', 'Impact scope')}</strong>
+              <ul>
+                <li>
+                  {t(
+                    `将为「${rotateModal.item.name}」生成全新令牌并保持现有权限与后台托付不变`,
+                    `Generates a new token for "${rotateModal.item.name}" while preserving permissions & grants`,
+                  )}
+                </li>
+                <li>
+                  {rotateModal.grace === 0
+                    ? t('旧令牌立即作废，未更新的客户端将收到 401', 'Old token stops immediately; un-updated clients receive 401')
+                    : t(`旧令牌将在 ${rotateModal.grace / 60} 分钟后自动失效`, `Old token expires automatically in ${rotateModal.grace / 60} min`)}
+                </li>
+              </ul>
+            </div>
+          </>
+        )}
+      </Modal>
+
+      {/* Unified Confirm Modal */}
+      {confirmDlg && (
+        <ConfirmModal
+          open
+          title={confirmDlg.title}
+          description={confirmDlg.description}
+          impacts={confirmDlg.impacts}
+          confirmLabel={confirmDlg.confirmLabel}
+          danger={confirmDlg.danger ?? true}
+          busy={confirmBusy}
+          onCancel={() => {
+            if (!confirmBusy) setConfirmDlg(null);
+          }}
+          onConfirm={async () => {
+            setConfirmBusy(true);
+            try {
+              await confirmDlg.onConfirm();
+              setConfirmDlg(null);
+            } catch (err) {
+              toast.push(err instanceof Error ? err.message : String(err), 'danger');
+            } finally {
+              setConfirmBusy(false);
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}

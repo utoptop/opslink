@@ -311,14 +311,20 @@ fn tool_result(result: AppResult<Value>) -> Value {
                 if let Some(rid) = details["request_id"].as_str().filter(|s| !s.is_empty()) {
                     error["request_id"] = json!(rid);
                 }
-                if let Some(ms) = details["missing_scope"].as_str().filter(|s| !s.is_empty()) {
-                    error["missing_scope"] = json!(ms);
-                }
-                if let Some(dt) = details["denied_tool"].as_str().filter(|s| !s.is_empty()) {
-                    error["denied_tool"] = json!(dt);
-                }
-                if let Some(dh) = details["denied_host"].as_str().filter(|s| !s.is_empty()) {
-                    error["denied_host"] = json!(dh);
+                for extra_key in [
+                    "missing_scope",
+                    "denied_tool",
+                    "denied_host",
+                    "guardrail",
+                    "policy",
+                    "reason",
+                    "run_mode",
+                    "workspace_id",
+                    "account_id",
+                ] {
+                    if let Some(val) = details[extra_key].as_str().filter(|s| !s.is_empty()) {
+                        error[extra_key] = json!(val);
+                    }
                 }
             }
             json!({"content":[{"type":"text","text":error.to_string()}],

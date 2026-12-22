@@ -8,6 +8,198 @@ use std::collections::BTreeMap;
 pub(in crate::api) use transport::redact_json;
 use transport::{GenericSpec, execute_generic, scalar_or_json};
 
+#[derive(Clone, Debug)]
+pub(in crate::api) struct CloudKeyContext {
+    pub key_kind: String,
+    pub key_id: String,
+    pub principal: String,
+    pub workspace_id: String,
+    pub service: bool,
+    pub has_profile: bool,
+    pub run_mode: String,
+    pub cloud_scope_mode: String,
+    pub can_read: bool,
+    pub can_write: bool,
+    pub delete_guardrail: String,
+}
+
+impl CloudKeyContext {
+    pub(in crate::api) fn legacy(
+        principal: &str,
+        service: bool,
+        can_read: bool,
+        can_write: bool,
+    ) -> Self {
+        Self {
+            key_kind: if service { "workspace" } else { "client" }.into(),
+            key_id: String::new(),
+            principal: principal.to_owned(),
+            workspace_id: "personal".into(),
+            service,
+            has_profile: false,
+            run_mode: "manual".into(),
+            cloud_scope_mode: "inherit".into(),
+            can_read,
+            can_write,
+            delete_guardrail: "approval".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(in crate::api) struct CloudAccountGrantRow {
+    pub owner_ws: String,
+    pub account_id: String,
+    pub permission_preset: String,
+    pub allow_read: bool,
+    pub allow_write: bool,
+    pub allow_delete: String,
+    pub generation: Option<String>,
+    pub binding: Option<String>,
+    pub sealed: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(in crate::api) struct SealableCloudAccount {
+    pub owner_ws: String,
+    pub account_id: String,
+    pub name: String,
+    pub provider: String,
+    pub aad: String,
+    pub encrypted: String,
+    pub shared: bool,
+    pub shared_allow_write: Option<bool>,
+}
+
+pub(in crate::api) fn load_account_for_sealing(
+    c: &Connection,
+    workspace_id: &str,
+    account_id: &str,
+) -> AppResult<SealableCloudAccount> {
+    let owned: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE ws=? AND id=?)",
+        params![workspace_id, account_id],
+        |r| r.get(0),
+    )?;
+    let (account, shared, shared_allow_write) = if owned {
+        (store::load(c, workspace_id, account_id)?, false, None)
+    } else if let Some((owner_ws, allow_write)) = c
+        .query_row(
+            "SELECT owner_ws, allow_write FROM ws_cloud_shares WHERE target_ws=? AND account_id=?",
+            params![workspace_id, account_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+    {
+        (store::load(c, &owner_ws, account_id)?, true, Some(allow_write))
+    } else {
+        let exists_elsewhere: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ws_cloud_accounts WHERE id=?)",
+            [account_id],
+            |r| r.get(0),
+        )?;
+        if exists_elsewhere {
+            return Err(AppError::Structured {
+                status: axum::http::StatusCode::FORBIDDEN,
+                code: "WORKSPACE_SCOPE".into(),
+                message: "Cloud account belongs to another workspace and is not shared with this workspace".into(),
+                details: json!({"workspace_id": workspace_id, "account_id": account_id}),
+            });
+        }
+        return Err(AppError::NotFound(format!(
+            "Unknown cloud account_id: {account_id}"
+        )));
+    };
+    if account.live().is_err() {
+        return Err(AppError::Structured {
+            status: axum::http::StatusCode::FORBIDDEN,
+            code: "CLOUD_DISABLED".into(),
+            message: format!("Cloud account '{}' is disabled or expired", account.name),
+            details: json!({"account_id": account.id}),
+        });
+    }
+    let encrypted: String = c.query_row(
+        "SELECT encrypted FROM ws_cloud_accounts WHERE ws=? AND id=?",
+        params![account.ws, account.id],
+        |r| r.get(0),
+    )?;
+    Ok(SealableCloudAccount {
+        owner_ws: account.ws.clone(),
+        account_id: account.id.clone(),
+        name: account.name.clone(),
+        provider: account.provider.clone(),
+        aad: account.aad(),
+        encrypted,
+        shared,
+        shared_allow_write,
+    })
+}
+
+fn load_key_cloud_grants(
+    c: &Connection,
+    key_kind: &str,
+    key_id: &str,
+) -> AppResult<std::collections::HashMap<String, CloudAccountGrantRow>> {
+    if key_id.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT owner_ws, account_id, permission_preset, allow_read, allow_write, allow_delete, generation, binding, sealed \
+         FROM access_key_cloud_grants WHERE key_kind=? AND key_id=?",
+    )?;
+    let rows = stmt
+        .query_map(params![key_kind, key_id], |r| {
+            Ok(CloudAccountGrantRow {
+                owner_ws: r.get(0)?,
+                account_id: r.get(1)?,
+                permission_preset: r.get(2)?,
+                allow_read: r.get(3)?,
+                allow_write: r.get(4)?,
+                allow_delete: r.get(5)?,
+                generation: r.get(6)?,
+                binding: r.get(7)?,
+                sealed: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.account_id.clone(), row))
+        .collect())
+}
+
+fn strictest_delete_policy(a: &str, b: &str) -> &'static str {
+    if a == "deny" || b == "deny" {
+        "deny"
+    } else if a == "approval" || b == "approval" {
+        "approval"
+    } else {
+        "allow"
+    }
+}
+
+fn resolve_actor_ctx(c: &Connection, ctx: &CloudKeyContext) -> AppResult<(Actor, String)> {
+    if ctx.service {
+        service_actor(c, &ctx.principal)
+    } else {
+        let ws = if ctx.workspace_id.is_empty() {
+            "personal".to_owned()
+        } else {
+            ctx.workspace_id.clone()
+        };
+        Ok((
+            Actor {
+                name: ctx.principal.clone(),
+                session: None,
+                proof: None,
+            },
+            ws,
+        ))
+    }
+}
+
 fn service_actor(c: &Connection, digest: &str) -> AppResult<(Actor, String)> {
     let id = machine(c, digest, "client cloud tools")?;
     let ws = c.query_row("SELECT ws FROM ws_keys WHERE id=?", [&id], |r| r.get(0))?;
@@ -21,6 +213,7 @@ fn service_actor(c: &Connection, digest: &str) -> AppResult<(Actor, String)> {
     ))
 }
 
+#[cfg(test)]
 fn resolve_actor(c: &Connection, principal: &str, service: bool) -> AppResult<(Actor, String)> {
     if service {
         service_actor(c, principal)
@@ -56,7 +249,31 @@ pub(in crate::api) fn client_cloud_accounts(
     can_write: bool,
     args: &Value,
 ) -> AppResult<Value> {
-    client_cloud_inner(c, principal, service, can_write, "cloud_accounts_list", args)
+    let ctx = CloudKeyContext::legacy(principal, service, true, can_write);
+    client_cloud_accounts_v2(c, &ctx, args)
+}
+
+pub(in crate::api) fn client_cloud_accounts_v2(
+    c: &Connection,
+    ctx: &CloudKeyContext,
+    args: &Value,
+) -> AppResult<Value> {
+    let (actor, ws) = resolve_actor_ctx(c, ctx)?;
+    if args.get("workspace_id").is_some_and(|w| w != &ws) {
+        return Err(denied());
+    }
+    let result = read_v2(c, &actor, &ws, ctx, "cloud_accounts_list", args);
+    if ctx.service {
+        audit(
+            c,
+            &actor,
+            &ws,
+            "cloud_accounts_list",
+            "inventory",
+            if result.is_ok() { "success" } else { "failed" },
+        )?;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -70,6 +287,7 @@ pub(in crate::api) fn client_cloud(
     client_cloud_inner(c, principal, service, false, op, args)
 }
 
+#[cfg(test)]
 fn client_cloud_inner(
     c: &Connection,
     principal: &str,
@@ -110,6 +328,7 @@ fn safe_note(a: &Account) -> String {
     }
 }
 
+#[cfg(test)]
 fn read(
     c: &Connection,
     actor: &Actor,
@@ -118,7 +337,28 @@ fn read(
     op: &str,
     args: &Value,
 ) -> AppResult<Value> {
+    let ctx = CloudKeyContext::legacy(&actor.name, actor.proof.is_some(), true, can_write);
+    read_v2(c, actor, ws, &ctx, op, args)
+}
+
+fn read_v2(
+    c: &Connection,
+    actor: &Actor,
+    ws: &str,
+    ctx: &CloudKeyContext,
+    op: &str,
+    args: &Value,
+) -> AppResult<Value> {
     let mut accounts = store::authorized(c, actor, ws)?;
+    let explicit = ctx.cloud_scope_mode == "explicit";
+    let grants = if explicit {
+        load_key_cloud_grants(c, &ctx.key_kind, &ctx.key_id)?
+    } else {
+        std::collections::HashMap::new()
+    };
+    if explicit {
+        accounts.retain(|a| grants.get(&a.id).is_some_and(|g| g.allow_read || g.allow_write));
+    }
     if let Some(id) = args.get("account_id") {
         accounts.retain(|a| id == &a.id);
         if accounts.is_empty() {
@@ -132,7 +372,12 @@ fn read(
                 )
                 .unwrap_or(false);
             if in_ws {
-                return Err(denied());
+                return Err(AppError::Structured {
+                    status: axum::http::StatusCode::FORBIDDEN,
+                    code: "CLIENT_SCOPE".into(),
+                    message: format!("Cloud account '{raw}' is not authorized for this key"),
+                    details: json!({"workspace_id": ws, "account_id": raw}),
+                });
             }
             let in_other_ws = !raw.is_empty()
                 && c.query_row(
@@ -192,13 +437,26 @@ fn read(
         "cloud_accounts_list" => accounts
             .iter()
             .map(|a| {
-                let effective_write = can_write && a.shared_allow_write.unwrap_or(true);
+                let grant = grants.get(&a.id);
+                let grant_read = grant.map_or(ctx.can_read, |g| g.allow_read);
+                let grant_write = grant.map_or(ctx.can_write, |g| g.allow_write);
+                let effective_write = ctx.can_write && grant_write && a.shared_allow_write.unwrap_or(true);
                 let levels: Vec<&str> = if a.live().is_err() {
                     vec![]
-                } else if effective_write {
-                    vec!["read", "write"]
                 } else {
-                    vec!["read"]
+                    let mut lv = Vec::new();
+                    if grant_read {
+                        lv.push("read");
+                    }
+                    if effective_write {
+                        lv.push("write");
+                    }
+                    lv
+                };
+                let unattended_ready = if ctx.has_profile {
+                    ctx.run_mode == "unattended" && grant.is_some_and(|g| g.sealed.is_some())
+                } else {
+                    a.delegated
                 };
                 json!({
                     "account_id": a.id,
@@ -208,7 +466,7 @@ fn read(
                     "region": if a.provider == "cloudflare" { "" } else { &a.region },
                     "provider_account_id": if a.provider == "cloudflare" { &a.account_id } else { "" },
                     "enabled": a.enabled,
-                    "unattended": a.delegated,
+                    "unattended": unattended_ready,
                     "shared": a.shared,
                     "source_ws": a.source_ws,
                     "allowed_levels": levels,
@@ -264,6 +522,7 @@ pub(in crate::api) struct CloudCallPlan {
     pub delegated: bool,
     pub is_write: bool,
     pub is_high_risk: bool,
+    pub delete_policy: String,
     pub audit_details: Value,
     spec: GenericSpec,
 }
@@ -875,18 +1134,18 @@ pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppRe
         delegated: account.delegated,
         is_write,
         is_high_risk,
+        delete_policy: "approval".into(),
         audit_details,
         spec,
     })
 }
 
-fn load_authorized_account(
+fn load_authorized_account_ctx(
     c: &Connection,
-    principal: &str,
-    service: bool,
+    ctx: &CloudKeyContext,
     account_id: &str,
-) -> AppResult<(Actor, String, Account, String, Option<String>)> {
-    let (actor, ws) = resolve_actor(c, principal, service)?;
+) -> AppResult<(Actor, String, Account, String, Option<String>, Option<CloudAccountGrantRow>)> {
+    let (actor, ws) = resolve_actor_ctx(c, ctx)?;
     let rights = access(c, &actor, &ws)?;
     if !rights.permits("cloud.read") && !rights.permits("cloud.write") {
         return Err(denied());
@@ -937,6 +1196,19 @@ fn load_authorized_account(
             "Unknown cloud account_id: {account_id}"
         )));
     };
+    let grant = if ctx.cloud_scope_mode == "explicit" {
+        let row = load_key_cloud_grants(c, &ctx.key_kind, &ctx.key_id)?
+            .remove(account_id)
+            .ok_or_else(|| AppError::Structured {
+                status: axum::http::StatusCode::FORBIDDEN,
+                code: "CLIENT_SCOPE".into(),
+                message: format!("Cloud account '{}' is not authorized for this key", account.id),
+                details: json!({"workspace_id": ws, "account_id": account.id}),
+            })?;
+        Some(row)
+    } else {
+        None
+    };
     if account.live().is_err() {
         return Err(AppError::Structured {
             status: axum::http::StatusCode::FORBIDDEN,
@@ -950,27 +1222,76 @@ fn load_authorized_account(
         params![account.ws, account.id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok((actor, ws, account, encrypted, delegated))
+    Ok((actor, ws, account, encrypted, delegated, grant))
 }
 
 fn account_stamp(account: &Account, encrypted: &str) -> String {
     hash_session_token(&format!("{}:{encrypted}", account.aad()))
 }
 
+#[cfg(test)]
 pub(in crate::api) fn prepare_cloud_call(
     c: &Connection,
     principal: &str,
     service: bool,
     args: &Value,
 ) -> AppResult<CloudCallPlan> {
+    let ctx = CloudKeyContext::legacy(principal, service, true, true);
+    prepare_cloud_call_v2(c, &ctx, args)
+}
+
+pub(in crate::api) fn prepare_cloud_call_v2(
+    c: &Connection,
+    ctx: &CloudKeyContext,
+    args: &Value,
+) -> AppResult<CloudCallPlan> {
     let account_id = opt_str(args, "account_id")
         .ok_or_else(|| AppError::BadRequest("Missing required field: account_id".into()))?;
-    let (_, caller_ws, account, encrypted, delegated) =
-        load_authorized_account(c, principal, service, account_id)?;
+    let (_, caller_ws, account, encrypted, legacy_delegated, key_grant) =
+        load_authorized_account_ctx(c, ctx, account_id)?;
     let stamp = account_stamp(&account, &encrypted);
     let mut plan = plan_call(&account, args, stamp)?;
+    if let Some(ref g) = key_grant {
+        if plan.is_write {
+            if !g.allow_write {
+                return Err(AppError::Structured {
+                    status: axum::http::StatusCode::FORBIDDEN,
+                    code: "CLIENT_SCOPE".into(),
+                    message: format!("Cloud account '{}' is read-only for this key", account.id),
+                    details: json!({"account_id": account.id, "missing_scope": "cloud.write"}),
+                });
+            }
+        } else if !g.allow_read {
+            return Err(AppError::Structured {
+                status: axum::http::StatusCode::FORBIDDEN,
+                code: "CLIENT_SCOPE".into(),
+                message: format!("Cloud account '{}' does not grant read access for this key", account.id),
+                details: json!({"account_id": account.id, "missing_scope": "cloud.read"}),
+            });
+        }
+        plan.delete_policy = strictest_delete_policy(&g.allow_delete, &ctx.delete_guardrail).to_owned();
+    } else if ctx.has_profile {
+        plan.delete_policy = ctx.delete_guardrail.clone();
+    }
+    if plan.is_high_risk && plan.delete_policy == "deny" {
+        return Err(AppError::Structured {
+            status: axum::http::StatusCode::FORBIDDEN,
+            code: "GUARDRAIL_DENIED".into(),
+            message: "High-risk cloud deletion is blocked by this key's guardrail or cloud account policy".into(),
+            details: json!({
+                "account_id": account.id,
+                "guardrail": "delete_cloud",
+                "policy": "deny"
+            }),
+        });
+    }
     plan.workspace_id = caller_ws.clone();
-    plan.delegated = delegated.is_some();
+    plan.delegated = if ctx.has_profile {
+        ctx.run_mode == "unattended"
+            && key_grant.as_ref().is_some_and(|g| g.sealed.is_some())
+    } else {
+        legacy_delegated.is_some()
+    };
     plan.audit_details["workspace_id"] = json!(caller_ws);
     Ok(plan)
 }
@@ -1127,6 +1448,8 @@ pub(super) fn map_cloud_http_result(
     })
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(in crate::api) async fn execute_cloud_call(
     st: &AppState,
     principal: &str,
@@ -1134,27 +1457,80 @@ pub(in crate::api) async fn execute_cloud_call(
     args: &Value,
     expected_stamp: Option<&str>,
 ) -> AppResult<Value> {
+    let ctx = CloudKeyContext::legacy(principal, service, true, true);
+    execute_cloud_call_v2(st, &ctx, args, expected_stamp).await
+}
+
+pub(in crate::api) async fn execute_cloud_call_v2(
+    st: &AppState,
+    ctx: &CloudKeyContext,
+    args: &Value,
+    expected_stamp: Option<&str>,
+) -> AppResult<Value> {
     let account_id = opt_str(args, "account_id")
         .ok_or_else(|| AppError::BadRequest("Missing required field: account_id".into()))?
         .to_owned();
     let req_id = opt_str(args, "request_id").map(str::to_owned);
-    let principal_owned = principal.to_owned();
+    let ctx_owned = ctx.clone();
     let args_clone = args.clone();
     let expected = expected_stamp.map(str::to_owned);
-    let (actor, caller_ws, account, encrypted, delegated, plan) = st
+    let (actor, caller_ws, account, encrypted, legacy_delegated, key_grant, plan) = st
         .db
         .with_conn(move |c| {
-            let (actor, caller_ws, account, encrypted, delegated) =
-                load_authorized_account(c, &principal_owned, service, &account_id)?;
+            let (actor, caller_ws, account, encrypted, legacy_delegated, key_grant) =
+                load_authorized_account_ctx(c, &ctx_owned, &account_id)?;
             let stamp = account_stamp(&account, &encrypted);
             if expected.as_deref().is_some_and(|exp| exp != stamp) {
                 return Err(conflict());
             }
             let mut plan = plan_call(&account, &args_clone, stamp)?;
+            if let Some(ref g) = key_grant {
+                if plan.is_write && !g.allow_write {
+                    return Err(AppError::Structured {
+                        status: axum::http::StatusCode::FORBIDDEN,
+                        code: "CLIENT_SCOPE".into(),
+                        message: format!("Cloud account '{}' is read-only for this key", account.id),
+                        details: json!({"account_id": account.id, "missing_scope": "cloud.write"}),
+                    });
+                }
+                if !plan.is_write && !g.allow_read {
+                    return Err(AppError::Structured {
+                        status: axum::http::StatusCode::FORBIDDEN,
+                        code: "CLIENT_SCOPE".into(),
+                        message: format!("Cloud account '{}' does not grant read access for this key", account.id),
+                        details: json!({"account_id": account.id, "missing_scope": "cloud.read"}),
+                    });
+                }
+                plan.delete_policy =
+                    strictest_delete_policy(&g.allow_delete, &ctx_owned.delete_guardrail).to_owned();
+            } else if ctx_owned.has_profile {
+                plan.delete_policy = ctx_owned.delete_guardrail.clone();
+            }
+            if plan.is_high_risk && plan.delete_policy == "deny" {
+                return Err(AppError::Structured {
+                    status: axum::http::StatusCode::FORBIDDEN,
+                    code: "GUARDRAIL_DENIED".into(),
+                    message: "High-risk cloud deletion is blocked by this key's guardrail or cloud account policy".into(),
+                    details: json!({"account_id": account.id, "guardrail": "delete_cloud", "policy": "deny"}),
+                });
+            }
             plan.workspace_id = caller_ws.clone();
-            plan.delegated = delegated.is_some();
+            plan.delegated = if ctx_owned.has_profile {
+                ctx_owned.run_mode == "unattended"
+                    && key_grant.as_ref().is_some_and(|g| g.sealed.is_some())
+            } else {
+                legacy_delegated.is_some()
+            };
             plan.audit_details["workspace_id"] = json!(caller_ws);
-            Ok((actor, caller_ws, account, encrypted, delegated, plan))
+            Ok((
+                actor,
+                caller_ws,
+                account,
+                encrypted,
+                legacy_delegated,
+                key_grant,
+                plan,
+            ))
         })
         .await?;
 
@@ -1164,26 +1540,56 @@ pub(in crate::api) async fn execute_cloud_call(
         .epoch()
         .await
         .is_some_and(|e| !e.is_empty() && !e.starts_with("svc-"));
-    let plain = if service {
-        if let Some(cipher) = delegated {
+    let aad = account.aad();
+    let plain = if ctx.has_profile {
+        if ctx.run_mode == "manual" {
+            if !web_vault_unlocked {
+                return Err(unattended::manual_mode_locked());
+            }
+            st.vault.decrypt(aad.as_bytes(), &encrypted).await?
+        } else if let Some(ref g) = key_grant
+            && let (Some(gen_id), Some(binding), Some(sealed)) =
+                (&g.generation, &g.binding, &g.sealed)
+        {
+            unattended::open_cloud_grant(
+                st,
+                &ctx.key_kind,
+                &ctx.key_id,
+                &caller_ws,
+                &account.ws,
+                &account.id,
+                &aad,
+                &encrypted,
+                gen_id,
+                binding,
+                sealed,
+            )
+            .await?
+        } else if web_vault_unlocked {
+            st.vault.decrypt(aad.as_bytes(), &encrypted).await?
+        } else {
+            return Err(AppError::VaultLocked);
+        }
+    } else if ctx.service {
+        if let Some(cipher) = legacy_delegated {
             account
                 .service(st)
                 .await?
-                .decrypt(account.aad().as_bytes(), &cipher)
+                .decrypt(aad.as_bytes(), &cipher)
                 .await
                 .map_err(|_| AppError::VaultLocked)?
         } else if web_vault_unlocked {
-            st.vault.decrypt(account.aad().as_bytes(), &encrypted).await?
+            st.vault.decrypt(aad.as_bytes(), &encrypted).await?
         } else {
             return Err(AppError::VaultLocked);
         }
     } else if web_vault_unlocked {
-        st.vault.decrypt(account.aad().as_bytes(), &encrypted).await?
-    } else if let Some(cipher) = delegated {
+        st.vault.decrypt(aad.as_bytes(), &encrypted).await?
+    } else if let Some(cipher) = legacy_delegated {
         account
             .service(st)
             .await?
-            .decrypt(account.aad().as_bytes(), &cipher)
+            .decrypt(aad.as_bytes(), &cipher)
             .await
             .map_err(|_| AppError::VaultLocked)?
     } else {
@@ -1202,7 +1608,7 @@ pub(in crate::api) async fn execute_cloud_call(
         Err(e) => Err(e),
     };
 
-    if service {
+    if ctx.service {
         let ws = caller_ws;
         let aid = account.id.clone();
         let outcome = if mapped.is_ok() { "success" } else { "failed" };

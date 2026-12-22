@@ -317,7 +317,45 @@ pub(super) fn modify(
                 }
                 _ => return Err(bad()),
             }
-            json!({"account":load(&tx,&a.ws,&a.id)?})
+            if action == "rotate" {
+                let mut stmt = tx.prepare(
+                    "SELECT g.key_kind, g.key_id, p.workspace_id, \
+                            CASE WHEN g.key_kind='client' THEN coalesce(ck.name, g.key_id) \
+                                 ELSE coalesce(wk.name, g.key_id) END AS key_name, \
+                            CASE WHEN g.key_kind='client' THEN coalesce(ck.hint, '') \
+                                 ELSE coalesce(wk.hint, '') END AS key_hint \
+                     FROM access_key_cloud_grants g \
+                     JOIN access_key_profiles p ON p.key_kind = g.key_kind AND p.key_id = g.key_id \
+                     LEFT JOIN client_keys ck ON g.key_kind = 'client' AND ck.id = g.key_id \
+                     LEFT JOIN client_access ca ON g.key_kind = 'client' AND ca.key_id = g.key_id \
+                     LEFT JOIN ws_keys wk ON g.key_kind = 'workspace' AND wk.id = g.key_id \
+                     LEFT JOIN ws_services ws ON g.key_kind = 'workspace' AND ws.ws = wk.ws AND ws.id = wk.service_id \
+                     WHERE g.owner_ws = ?1 AND g.account_id = ?2 \
+                       AND p.run_mode = 'unattended' \
+                       AND ( \
+                         (g.key_kind = 'client' AND ck.id IS NOT NULL AND ck.revoked IS NULL AND ck.expires > unixepoch() AND coalesce(ca.disabled, 0) = 0) \
+                         OR \
+                         (g.key_kind = 'workspace' AND wk.id IS NOT NULL AND wk.revoked IS NULL AND wk.disabled = 0 AND wk.expires > unixepoch() AND coalesce(ws.disabled, 0) = 0) \
+                       )",
+                )?;
+                let affected: Vec<Value> = stmt
+                    .query_map(params![a.ws, a.id], |r| {
+                        Ok(json!({
+                            "key_kind": r.get::<_, String>(0)?,
+                            "key_id": r.get::<_, String>(1)?,
+                            "workspace_id": r.get::<_, String>(2)?,
+                            "name": r.get::<_, String>(3)?,
+                            "hint": r.get::<_, String>(4)?,
+                        }))
+                    })?
+                    .collect::<Result<_, _>>()?;
+                json!({
+                    "account": load(&tx, &a.ws, &a.id)?,
+                    "affected_unattended_keys": affected,
+                })
+            } else {
+                json!({"account":load(&tx,&a.ws,&a.id)?})
+            }
         }
     };
     audit(

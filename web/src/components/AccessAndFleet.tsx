@@ -4,6 +4,7 @@ import { request, api } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { ContainerInfo } from '../types';
 import type { Host } from './useLive';
+import { ConfirmModal } from '../ui';
 
 const post = <T,>(path: string, body: unknown) =>
   request<T>(path, { method: 'POST', body: JSON.stringify(body) });
@@ -15,13 +16,14 @@ export function RecoveryCodes({ mfa }: { mfa: boolean }) {
     [password, setPw] = useState(''),
     [otp, code] = useState(''),
     [err, fail] = useState(''),
-    [busy, wait] = useState(false);
+    [busy, wait] = useState(false),
+    [confirmIssue, setConfirmIssue] = useState(false);
   async function issue() {
-    if (!confirm('生成新的一组恢复码？此前的恢复码将立即失效。')) return;
     fail('');
     wait(true);
     try {
       show((await post<{ codes: string[] }>('/auth/recovery', { password, otp })).codes);
+      setConfirmIssue(false);
     } catch (e) {
       fail(String(e));
     } finally {
@@ -64,7 +66,7 @@ export function RecoveryCodes({ mfa }: { mfa: boolean }) {
           className="nova-row"
           onSubmit={(e) => {
             e.preventDefault();
-            void issue();
+            setConfirmIssue(true);
           }}
         >
           <input
@@ -93,6 +95,21 @@ export function RecoveryCodes({ mfa }: { mfa: boolean }) {
         </form>
       )}
       {err && <p role="alert">{err}</p>}
+      <ConfirmModal
+        open={confirmIssue}
+        danger
+        busy={busy}
+        title="生成新的一组管理员恢复码"
+        impacts={[
+          '此前生成的所有恢复码将立即失效且无法再用于恢复',
+          '请务必在生成后立即离线下载并妥善保管新恢复码',
+        ]}
+        confirmLabel="确认重新生成"
+        onCancel={() => {
+          if (!busy) setConfirmIssue(false);
+        }}
+        onConfirm={() => void issue()}
+      />
     </details>
   );
 }
@@ -102,16 +119,16 @@ export function AgentPanel({ host }: { host: Machine }) {
   const [install, deploy] = useState(false);
   const metrics = host.agent_metrics;
   const [busy, wait] = useState(false),
-    [msg, set] = useState('');
+    [msg, set] = useState(''),
+    [confirmRevoke, setConfirmRevoke] = useState(false);
   async function revoke() {
-    if (!confirm(host.name + ' · 撤销上报凭证？此操作不会移除主机上的 Agent。只有 SSH 授权可用时才会恢复采集。'))
-      return;
     wait(true);
     set('');
     try {
       await post('/hosts/' + encodeURIComponent(host.id) + '/agent', {
         action: 'revoke',
       });
+      setConfirmRevoke(false);
       set('已撤销，请等待状态刷新。');
     } catch (e) {
       set(String(e));
@@ -149,12 +166,28 @@ export function AgentPanel({ host }: { host: Machine }) {
           </Suspense>
         )}
         {host.agent != null && (
-          <button disabled={busy} onClick={() => void revoke()}>
+          <button disabled={busy} onClick={() => setConfirmRevoke(true)}>
             撤销
           </button>
         )}
       </div>
       {msg && <p role="status">{msg}</p>}
+      <ConfirmModal
+        open={confirmRevoke}
+        danger
+        busy={busy}
+        title={`撤销「${host.name}」的监控 Agent 上报凭据`}
+        impacts={[
+          `主机 ${host.name} 上运行的 Agent 容器将立即失去上报权限`,
+          '此操作不会自动卸载远端主机上的 Agent 容器',
+          '仅当该主机已配置可用 SSH 采集授权时，监控采样才会自动回退恢复',
+        ]}
+        confirmLabel="确认撤销凭据"
+        onCancel={() => {
+          if (!busy) setConfirmRevoke(false);
+        }}
+        onConfirm={() => void revoke()}
+      />
     </details>
   );
 }

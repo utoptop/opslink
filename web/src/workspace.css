@@ -219,7 +219,7 @@ button svg {
   background: var(--text-muted);
 }
 .status-dot.connected {
-  background: #49dbab;
+  background: var(--color-success);
 }
 .workbar {
   font-size: 13px;
@@ -386,7 +386,7 @@ button svg {
   border-radius: 7px;
 }
 .tile-icon[aria-pressed='true'] {
-  color: #e7b55d;
+  color: var(--color-warning);
 }
 .tile-menu {
   position: absolute;
@@ -441,7 +441,7 @@ button svg {
   grid-template-columns: 1fr;
   gap: 9px;
 }
-@media (min-width: 1080px) {
+@media (min-width: 1280px) {
   .host-tiles.list .host-tile {
     display: grid;
     grid-template-columns: 1fr 0.7fr 290px;
@@ -743,9 +743,9 @@ button svg {
   background: var(--bg-elevated);
 }
 .code-block {
-  background: #0e1118;
-  border: 1px solid var(--border-strong);
-  color: #e0e6f0;
+  background: var(--bg-code);
+  border: 1px solid var(--border-code);
+  color: var(--text-code);
   border-radius: 14px;
   overflow: hidden;
 }
@@ -753,14 +753,14 @@ button svg {
   font-size: 12px;
   gap: 17px;
   padding: 8px 14px;
-  color: #bac5d5;
-  background: #1c202b;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
 }
 .code-block header span {
   flex: 1;
 }
 .code-block header button:hover {
-  color: #fff;
+  color: var(--text-primary);
 }
 .code-block pre {
   white-space: pre;
@@ -828,7 +828,7 @@ button svg {
   padding: 7px 12px;
   font-size: 13px;
 }
-@media (max-width: 1079px) {
+@media (max-width: 1279px) {
   .chat-body aside {
     position: absolute;
     z-index: 9;
@@ -869,7 +869,7 @@ button svg {
     padding: 16px 14px 180px;
   }
 }
-@media (max-width: 600px) {
+@media (max-width: 639px) {
   .chat-feed {
     padding: 14px;
   }
@@ -922,7 +922,7 @@ button svg {
 .monitor-head select {
   max-width: 230px;
 }
-@media (max-width: 700px) {
+@media (max-width: 639px) {
   .monitor-head {
     max-height: 25vh;
     overflow: auto;
@@ -934,7 +934,7 @@ button svg {
 .chat-mask {
   display: none;
 }
-@media (max-width: 1079px) {
+@media (max-width: 1279px) {
   .chat-mask {
     display: block;
     position: absolute;
@@ -949,7 +949,7 @@ button svg {
   gap: 6px;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 899px) {
   .chat-toolbar:not(.scope-strip) {
     flex-wrap: wrap;
     padding: 7px 10px;

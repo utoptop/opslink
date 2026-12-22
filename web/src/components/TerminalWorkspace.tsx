@@ -201,7 +201,7 @@ export function TerminalWorkspace({
                       e.stopPropagation();
                       onCloseTab(tab.id);
                     }}
-                    className="rounded p-0.5 text-muted hover:bg-rose-500/20 hover:text-rose-400"
+                    className="rounded p-0.5 text-muted hover-bg-danger-soft hover-text-danger"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -311,7 +311,7 @@ export function TerminalWorkspace({
                           <div className="flex items-center gap-2">
                             <span
                               className={`h-2 w-2 rounded-full ${
-                                h.connected ? 'bg-emerald-400' : 'bg-slate-500/60'
+                                h.connected ? 'bg-success' : 'bg-muted-dot'
                               }`}
                             />
                             <span className="truncate text-xs font-semibold text-primary">{h.name}</span>
@@ -331,21 +331,21 @@ export function TerminalWorkspace({
                           <button
                             onClick={() => onOpenSftp(h)}
                             title={t('sidebar.openSftp')}
-                            className="hover-elevated rounded-lg border border-subtle p-1.5 text-muted hover:text-amber-400"
+                            className="hover-elevated rounded-lg border border-subtle p-1.5 text-muted hover-text-warning"
                           >
                             <FolderOpen className="h-3.5 w-3.5" />
                           </button>
                           <button
                             onClick={() => onOpenMonitor(h)}
                             title={t('sidebar.openMonitor')}
-                            className="hover-elevated rounded-lg border border-subtle p-1.5 text-muted hover:text-emerald-400"
+                            className="hover-elevated rounded-lg border border-subtle p-1.5 text-muted hover-text-success"
                           >
                             <BarChart3 className="h-3.5 w-3.5" />
                           </button>
                           <button
                             onClick={() => onOpenAi(h)}
                             title={t('sidebar.openAi')}
-                            className="hover-elevated rounded-lg border border-subtle p-1.5 text-muted hover:text-purple-400"
+                            className="hover-elevated rounded-lg border border-subtle p-1.5 text-muted hover-text-purple"
                           >
                             <Sparkles className="h-3.5 w-3.5" />
                           </button>

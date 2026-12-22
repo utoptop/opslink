@@ -407,6 +407,147 @@ export function TaskProgress({
    7. Modal, ConfirmModal (with explicit impact scope) & Drawer
    ========================================================================== */
 
+const DIALOG_FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not(:disabled)',
+  'input:not(:disabled):not([type="hidden"])',
+  'select:not(:disabled)',
+  'textarea:not(:disabled)',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+const DIALOG_FORM_CONTROL_SELECTOR =
+  'input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled)';
+
+function isUsableFocusable(el: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.matches(':disabled')) return false;
+  if (el.getAttribute('aria-hidden') === 'true' || el.closest('[hidden], [inert]')) return false;
+  if (el.tabIndex < 0) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  return el.getClientRects().length > 0;
+}
+
+function getDialogFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE_SELECTOR)).filter(
+    isUsableFocusable,
+  );
+}
+
+function pickDialogInitialFocusTarget(container: HTMLElement): HTMLElement | null {
+  const autoTarget = Array.from(container.querySelectorAll<HTMLElement>('[data-autofocus]')).find(
+    isUsableFocusable,
+  );
+  if (autoTarget) return autoTarget;
+
+  const body = container.querySelector<HTMLElement>('.ui-modal-body');
+  if (body) {
+    const bodyInput = Array.from(
+      body.querySelectorAll<HTMLElement>(DIALOG_FORM_CONTROL_SELECTOR),
+    ).find(isUsableFocusable);
+    if (bodyInput) return bodyInput;
+  }
+
+  const contentSections = [
+    body,
+    container.querySelector<HTMLElement>('.ui-modal-foot'),
+  ].filter((section): section is HTMLElement => Boolean(section));
+  for (const section of contentSections) {
+    const target = getDialogFocusableElements(section)[0];
+    if (target) return target;
+  }
+
+  return getDialogFocusableElements(container)[0] ?? container;
+}
+
+function isTopMostDialog(container: HTMLElement | null): boolean {
+  if (!container) return false;
+  const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+  return dialogs.length === 0 || dialogs[dialogs.length - 1] === container;
+}
+
+function useDialogFocus<T extends HTMLElement>({
+  open,
+  busy,
+  onClose,
+}: {
+  open: boolean;
+  busy: boolean;
+  onClose: () => void;
+}) {
+  const containerRef = useRef<T>(null);
+  const onCloseRef = useRef(onClose);
+  const busyRef = useRef(busy);
+  onCloseRef.current = onClose;
+  busyRef.current = busy;
+
+  useEffect(() => {
+    if (!open) return;
+    const prev = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      const container = containerRef.current;
+      if (!container || !isTopMostDialog(container)) return;
+      const autoTarget = Array.from(
+        container.querySelectorAll<HTMLElement>('[data-autofocus]'),
+      ).find(isUsableFocusable);
+      if (autoTarget) {
+        if (document.activeElement !== autoTarget) autoTarget.focus();
+        return;
+      }
+      const active = document.activeElement as HTMLElement | null;
+      const body = container.querySelector<HTMLElement>('.ui-modal-body');
+      const foot = container.querySelector<HTMLElement>('.ui-modal-foot');
+      if (
+        active &&
+        active !== container &&
+        ((body && body.contains(active)) || (foot && foot.contains(active)))
+      ) {
+        return;
+      }
+      pickDialogInitialFocusTarget(container)?.focus();
+    }, 10);
+
+    const onKey = (e: KeyboardEvent) => {
+      const container = containerRef.current;
+      if (!container || !isTopMostDialog(container)) return;
+      if (e.key === 'Escape' && !busyRef.current) {
+        e.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getDialogFocusableElements(container);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          container.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !container.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !container.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKey);
+      if (prev && prev.isConnected) prev.focus();
+    };
+  }, [open]);
+
+  return containerRef;
+}
+
 export function Modal({
   open,
   title,
@@ -427,30 +568,7 @@ export function Modal({
   const { locale } = useI18n();
   const zh = locale === 'zh';
   const titleId = useId();
-  const boxRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const prev = document.activeElement as HTMLElement | null;
-    const focusTimer = window.setTimeout(() => {
-      const target = boxRef.current?.querySelector<HTMLElement>(
-        'input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled])',
-      );
-      target?.focus();
-    }, 10);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.clearTimeout(focusTimer);
-      window.removeEventListener('keydown', onKey);
-      prev?.focus?.();
-    };
-  }, [open, busy, onClose]);
+  const boxRef = useDialogFocus<HTMLDivElement>({ open, busy, onClose });
 
   if (!open) return null;
   return (
@@ -462,6 +580,7 @@ export function Modal({
     >
       <div
         ref={boxRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -571,17 +690,7 @@ export function Drawer({
   const { locale } = useI18n();
   const zh = locale === 'zh';
   const titleId = useId();
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, busy, onClose]);
+  const drawerRef = useDialogFocus<HTMLElement>({ open, busy, onClose });
 
   if (!open) return null;
   return (
@@ -591,7 +700,14 @@ export function Drawer({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <aside role="dialog" aria-modal="true" aria-labelledby={titleId} className="ui-drawer">
+      <aside
+        ref={drawerRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="ui-drawer"
+      >
         <div className="ui-modal-head">
           <h2 id={titleId} className="ui-modal-title">
             {title}

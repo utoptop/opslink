@@ -105,7 +105,19 @@ export interface UpsertSnippetPayload {
 
 export type SplitLayout = 'single' | 'vertical' | 'horizontal';
 export type WorkspaceMode =
-  'hosts' | 'terminal' | 'sftp' | 'monitor' | 'ai' | 'ai_admin' | 'ops' | 'compose' | 'projects' | 'users';
+  | 'hosts'
+  | 'terminal'
+  | 'sftp'
+  | 'monitor'
+  | 'ai'
+  | 'ai_admin'
+  | 'access'
+  | 'workspaces'
+  | 'approvals'
+  | 'ops'
+  | 'compose'
+  | 'projects'
+  | 'users';
 
 export interface TerminalTab {
   id: string;

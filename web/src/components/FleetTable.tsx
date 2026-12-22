@@ -177,7 +177,7 @@ export function FleetTable({
     alert: zh ? '告警' : 'Alert',
   };
   const searchLabel = zh ? '主机、地址或标签' : 'Host, IP or tag';
-  const title = zh ? '所有服务器' : 'All servers';
+  const title = zh ? '所有主机' : 'All servers';
   return (
     <section className="mon-card fleet" aria-label={title}>
       <header className="mon-hd">

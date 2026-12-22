@@ -108,6 +108,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  requestJson: <T,>(path: string) => request<T>(path, { cache: 'no-store' }),
   // Auth & Vault
   activity: () => request<void>('/auth/activity', { method: 'POST' }),
   authStatus: () => request<AuthStatus>('/auth/status'),

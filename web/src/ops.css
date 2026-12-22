@@ -82,7 +82,7 @@
   margin: 5px 0 12px;
 }
 .ops p[role='alert'] {
-  color: #eb906c;
+  color: var(--color-danger);
 }
 .ops-tabs {
   overflow: auto;
@@ -326,8 +326,8 @@
 }
 .ops em[data-status='failed'],
 .ops em[data-status='interrupted'] {
-  background: #fe636320;
-  color: #e97172;
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
 }
 .ops pre,
 .ops .seed,
@@ -453,7 +453,7 @@
   text-align: left;
   color: var(--accent);
 }
-@media (max-width: 950px) {
+@media (max-width: 899px) {
   .ops-split {
     grid-template-columns: 1fr;
   }
@@ -464,7 +464,7 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
-@media (max-width: 660px) {
+@media (max-width: 639px) {
   .ops .ops-panel,
   .ops-stats > div {
     padding: 13px;

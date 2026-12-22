@@ -114,7 +114,7 @@ pub(in crate::api::client_api) fn openapi_filtered(
         "info":{"title":"OpsLink","version":env!("CARGO_PKG_VERSION"),
             "description":info_desc},
         "servers":[{"url":origin.trim_end_matches('/')}],
-        "components":{"responses":{"Rejected":{"description":"Authentication, policy, validation, concurrency or upstream error","content":{"application/json":{"schema":{"type":"object","required":["http_status","code","error_code","execution_status","error"],"properties":{"http_status":{"type":"integer"},"code":{"type":"string"},"error_code":{"type":"string"},"execution_status":{"type":"string"},"error":{"type":"string"},"upstream_status":{"type":["integer","null"]},"upstream_error":{},"request_id":{"type":["string","null"]},"details":{}}}}}}},"securitySchemes":{"OpsLinkKey":{"type":"http","scheme":"bearer"}}},
+        "components":{"responses":{"Rejected":{"description":"Authentication, policy, validation, concurrency or upstream error","content":{"application/json":{"schema":{"type":"object","required":["http_status","code","error_code","execution_status","error","request_id"],"properties":{"http_status":{"type":"integer"},"code":{"type":"string"},"error_code":{"type":"string"},"execution_status":{"type":"string"},"error":{"type":"string"},"upstream_status":{"type":["integer","null"]},"upstream_error":{},"request_id":{"type":"string"},"details":{}}}}}}},"securitySchemes":{"OpsLinkKey":{"type":"http","scheme":"bearer"}}},
         "security":[{"OpsLinkKey":[]}],"paths":paths
     })
 }

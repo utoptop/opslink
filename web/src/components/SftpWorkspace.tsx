@@ -54,6 +54,8 @@ import {
   DirtyBadge,
   EmptyState,
   ErrorBanner,
+  Input,
+  Modal,
   SearchInput,
   Select,
   Skeleton,
@@ -181,7 +183,7 @@ function InlineEditor({
             </span>
           )}
           {isDirty && (
-            <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">
+            <span className="shrink-0 rounded bg-warning-soft px-1.5 py-0.5 text-[10px] font-medium text-warning">
               {t('sftp.modified')}
             </span>
           )}
@@ -191,7 +193,7 @@ function InlineEditor({
             type="button"
             onClick={onSave}
             disabled={saving || !isDirty}
-            className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-45"
+            className="flex items-center gap-1 rounded-lg bg-success px-2.5 py-1 text-[11px] font-semibold text-on-solid hover-bg-success disabled:opacity-45"
           >
             <Save className="h-3 w-3" />
             {saving ? t('common.saving') : t('sftp.saveShortcut')}
@@ -207,7 +209,7 @@ function InlineEditor({
       </div>
 
       {error && (
-        <div className="m-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-400">
+        <div className="m-2 rounded-lg border border-danger bg-danger-soft px-2.5 py-1.5 text-[11px] text-danger">
           {error}
         </div>
       )}
@@ -302,6 +304,15 @@ function SftpPane({
     onConfirm: () => Promise<void> | void;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [promptModal, setPromptModal] = useState<{
+    title: string;
+    label: string;
+    placeholder?: string;
+    value: string;
+    confirmLabel: string;
+    onSubmit: (val: string) => Promise<void>;
+  } | null>(null);
+  const [promptBusy, setPromptBusy] = useState(false);
   const editorDirty = Boolean(editor && editor.content !== editor.original);
   useDirtyGuard(editorDirty);
 
@@ -497,31 +508,49 @@ function SftpPane({
     }
   };
 
-  const handleMkdir = async () => {
+  const handleMkdir = () => {
     if (!hostId) return;
-    const name = window.prompt(t('sftp.promptNewFolder'));
-    if (!name?.trim()) return;
-    try {
-      await api.sftpMkdir(hostId, joinPath(cwd, name.trim()));
-      onToast(t('sftp.createdDirToast', { name: name.trim() }));
-      void loadDirectory(hostId, cwd);
-    } catch (err) {
-      handleApiError(err, setDirError);
-    }
+    setPromptModal({
+      title: locale === 'zh' ? '新建文件夹' : 'New folder',
+      label: t('sftp.promptNewFolder'),
+      placeholder: 'new-folder',
+      value: '',
+      confirmLabel: locale === 'zh' ? '创建' : 'Create',
+      onSubmit: async (raw) => {
+        const name = raw.trim();
+        if (!name) return;
+        try {
+          await api.sftpMkdir(hostId, joinPath(cwd, name));
+          onToast(t('sftp.createdDirToast', { name }));
+          void loadDirectory(hostId, cwd);
+        } catch (err) {
+          handleApiError(err, setDirError);
+        }
+      },
+    });
   };
 
-  const handleNewFile = async () => {
+  const handleNewFile = () => {
     if (!hostId) return;
-    const name = window.prompt(t('sftp.promptNewFile'));
-    if (!name?.trim()) return;
-    const fullPath = joinPath(cwd, name.trim());
-    try {
-      await api.sftpWrite(hostId, fullPath, '');
-      await loadDirectory(hostId, cwd);
-      await openFile(fullPath);
-    } catch (err) {
-      handleApiError(err, setDirError);
-    }
+    setPromptModal({
+      title: locale === 'zh' ? '新建文件' : 'New file',
+      label: t('sftp.promptNewFile'),
+      placeholder: 'config.yaml',
+      value: '',
+      confirmLabel: locale === 'zh' ? '创建并打开' : 'Create & open',
+      onSubmit: async (raw) => {
+        const name = raw.trim();
+        if (!name) return;
+        const fullPath = joinPath(cwd, name);
+        try {
+          await api.sftpWrite(hostId, fullPath, '');
+          await loadDirectory(hostId, cwd);
+          await openFile(fullPath);
+        } catch (err) {
+          handleApiError(err, setDirError);
+        }
+      },
+    });
   };
 
   const handleUploadChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -546,40 +575,54 @@ function SftpPane({
     }
   };
 
-  const handleRename = async (entry: SftpEntry) => {
+  const handleRename = (entry: SftpEntry) => {
     if (!hostId) return;
-    const nextName = window.prompt(t('sftp.promptRename', { name: entry.name }), entry.name);
-    if (!nextName?.trim() || nextName.trim() === entry.name) return;
-    const target = nextName.startsWith('/') ? nextName.trim() : joinPath(cwd, nextName.trim());
-    try {
-      await api.sftpRename(hostId, entry.path, target);
-      if (editor?.path === entry.path) {
-        setEditor((prev) => (prev ? { ...prev, path: target } : null));
-      }
-      onToast(t('sftp.renamedToast', { target }));
-      void loadDirectory(hostId, cwd);
-    } catch (err) {
-      handleApiError(err, setDirError);
-    }
+    setPromptModal({
+      title: locale === 'zh' ? `重命名「${entry.name}」` : `Rename "${entry.name}"`,
+      label: t('sftp.promptRename', { name: entry.name }),
+      value: entry.name,
+      confirmLabel: locale === 'zh' ? '确认重命名' : 'Rename',
+      onSubmit: async (raw) => {
+        const nextName = raw.trim();
+        if (!nextName || nextName === entry.name) return;
+        const target = nextName.startsWith('/') ? nextName : joinPath(cwd, nextName);
+        try {
+          await api.sftpRename(hostId, entry.path, target);
+          if (editor?.path === entry.path) {
+            setEditor((prev) => (prev ? { ...prev, path: target } : null));
+          }
+          onToast(t('sftp.renamedToast', { target }));
+          void loadDirectory(hostId, cwd);
+        } catch (err) {
+          handleApiError(err, setDirError);
+        }
+      },
+    });
   };
 
-  const handleChmod = async (entry: SftpEntry) => {
+  const handleChmod = (entry: SftpEntry) => {
     if (!hostId) return;
-    const nextMode = window.prompt(
-      t('sftp.promptChmod', { name: entry.name, mode: entry.permissions_octal }),
-      entry.permissions_octal,
-    );
-    if (!nextMode?.trim()) return;
-    try {
-      const res = await api.sftpChmod(hostId, entry.path, nextMode.trim());
-      if (editor?.path === entry.path) {
-        setEditor((prev) => (prev ? { ...prev, perms: res.mode } : null));
-      }
-      onToast(`chmod ${res.mode} ${entry.name}`);
-      void loadDirectory(hostId, cwd);
-    } catch (err) {
-      handleApiError(err, setDirError);
-    }
+    setPromptModal({
+      title: locale === 'zh' ? `修改权限 · ${entry.name}` : `Permissions · ${entry.name}`,
+      label: t('sftp.promptChmod', { name: entry.name, mode: entry.permissions_octal }),
+      placeholder: '0644',
+      value: entry.permissions_octal,
+      confirmLabel: locale === 'zh' ? '应用权限' : 'Apply',
+      onSubmit: async (raw) => {
+        const nextMode = raw.trim();
+        if (!nextMode) return;
+        try {
+          const res = await api.sftpChmod(hostId, entry.path, nextMode);
+          if (editor?.path === entry.path) {
+            setEditor((prev) => (prev ? { ...prev, perms: res.mode } : null));
+          }
+          onToast(`chmod ${res.mode} ${entry.name}`);
+          void loadDirectory(hostId, cwd);
+        } catch (err) {
+          handleApiError(err, setDirError);
+        }
+      },
+    });
   };
 
   const handleDelete = (entry: SftpEntry) => {
@@ -732,7 +775,7 @@ function SftpPane({
               title={t('sftp.newFolder')}
               className="hover-elevated rounded-lg border border-subtle bg-card p-1.5 text-secondary"
             >
-              <FolderPlus className="h-3.5 w-3.5 text-amber-400" />
+              <FolderPlus className="h-3.5 w-3.5 text-warning" />
             </button>
             <button
               type="button"
@@ -749,7 +792,7 @@ function SftpPane({
               title={t('sftp.upload')}
               className="hover-elevated flex items-center gap-1 rounded-lg border border-subtle bg-card px-2 py-1 text-[11px] font-medium text-secondary disabled:opacity-50"
             >
-              <Upload className="h-3.5 w-3.5 text-emerald-400" />
+              <Upload className="h-3.5 w-3.5 text-success" />
               <span className="hidden sm:inline">
                 {uploading ? t('sftp.uploading') : t('sftp.upload')}
               </span>
@@ -932,9 +975,9 @@ function SftpPane({
                         className="flex w-full items-center gap-2 text-left"
                       >
                         {entry.kind === 'dir' ? (
-                          <Folder className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                          <Folder className="h-3.5 w-3.5 shrink-0 text-warning" />
                         ) : entry.kind === 'symlink' ? (
-                          <Link2 className="h-3.5 w-3.5 shrink-0 text-purple-400" />
+                          <Link2 className="h-3.5 w-3.5 shrink-0 text-purple" />
                         ) : (
                           <FileCode2 className="h-3.5 w-3.5 shrink-0 text-accent" />
                         )}
@@ -976,7 +1019,7 @@ function SftpPane({
                             href={api.sftpDownloadUrl(hostId, entry.path)}
                             download={entry.name}
                             title={t('sftp.download')}
-                            className="hover-elevated rounded p-1 text-muted hover:text-emerald-400"
+                            className="hover-elevated rounded p-1 text-muted hover-text-success"
                           >
                             <Download className="h-3.5 w-3.5" />
                           </a>
@@ -993,7 +1036,7 @@ function SftpPane({
                           type="button"
                           onClick={() => void handleChmod(entry)}
                           title={t('sftp.chmod')}
-                          className="hover-elevated rounded p-1 text-muted hover:text-amber-400"
+                          className="hover-elevated rounded p-1 text-muted hover-text-warning"
                         >
                           <Shield className="h-3.5 w-3.5" />
                         </button>
@@ -1001,7 +1044,7 @@ function SftpPane({
                           type="button"
                           onClick={() => void handleDelete(entry)}
                           title={t('common.delete')}
-                          className="hover-elevated rounded p-1 text-muted hover:text-rose-400"
+                          className="hover-elevated rounded p-1 text-muted hover-text-danger"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1031,6 +1074,51 @@ function SftpPane({
           </table>
           )}
         </div>
+        {promptModal && (
+          <Modal
+            open
+            busy={promptBusy}
+            title={promptModal.title}
+            onClose={() => {
+              if (!promptBusy) setPromptModal(null);
+            }}
+          >
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (promptBusy || !promptModal.value.trim()) return;
+                setPromptBusy(true);
+                try {
+                  await promptModal.onSubmit(promptModal.value);
+                  setPromptModal(null);
+                } finally {
+                  setPromptBusy(false);
+                }
+              }}
+              className="flex flex-col gap-3"
+            >
+              <label className="flex flex-col gap-1.5 text-xs font-medium text-secondary">
+                <span>{promptModal.label}</span>
+                <Input
+                  autoFocus
+                  value={promptModal.value}
+                  placeholder={promptModal.placeholder}
+                  onChange={(e) =>
+                    setPromptModal((prev) => (prev ? { ...prev, value: e.target.value } : null))
+                  }
+                />
+              </label>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" disabled={promptBusy} onClick={() => setPromptModal(null)}>
+                  {t('common.cancel')}
+                </Button>
+                <Button type="submit" variant="primary" loading={promptBusy} disabled={!promptModal.value.trim()}>
+                  {promptModal.confirmLabel}
+                </Button>
+              </div>
+            </form>
+          </Modal>
+        )}
         {confirmState && (
           <ConfirmModal
             open
@@ -1115,7 +1203,7 @@ function SftpSessionView({
   onHostKeyMismatch,
   onToast,
 }: SftpSessionViewProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [dualMode, setDualMode] = useState(false);
   const [leftHostId, setLeftHostId] = useState<string | null>(initialLeftHostId);
   const [rightHostId, setRightHostId] = useState<string | null>(initialRightHostId);
@@ -1131,6 +1219,16 @@ function SftpSessionView({
     filesDone: number;
     bytes: number;
   } | null>(null);
+  const [narrow, setNarrow] = useState(() => window.innerWidth < 900);
+  const [narrowPane, setNarrowPane] = useState<'left' | 'right'>('left');
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 899px)');
+    const update = () => setNarrow(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
 
   // Single-mode external editor bridge
   const [singleEditorBridge, setSingleEditorBridge] = useState<{
@@ -1139,6 +1237,12 @@ function SftpSessionView({
     onSave: () => void;
     onClose: () => void;
   } | null>(null);
+
+  useEffect(() => {
+    if (narrow && !dualMode && singleEditorBridge?.editor) {
+      setNarrowPane('right');
+    }
+  }, [narrow, dualMode, singleEditorBridge?.editor?.path]);
 
   const mismatchRef = useRef(onHostKeyMismatch);
   mismatchRef.current = onHostKeyMismatch;
@@ -1272,7 +1376,7 @@ function SftpSessionView({
             onClick={() => setDualMode(true)}
             className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
               dualMode
-                ? 'bg-amber-500/18 text-amber-400 ring-1 ring-amber-500/35'
+                ? 'bg-warning-soft text-warning ring-1 ring-warning'
                 : 'text-muted hover:text-primary'
             }`}
           >
@@ -1294,7 +1398,7 @@ function SftpSessionView({
           </div>
         ) : dualMode ? (
           <div className="flex items-center gap-1.5 text-[11px] text-muted">
-            <ArrowLeftRight className="h-3.5 w-3.5 text-amber-400" />
+            <ArrowLeftRight className="h-3.5 w-3.5 text-warning" />
             <span>
               {leftHostName} ⇄ {rightHostName}
             </span>
@@ -1302,11 +1406,61 @@ function SftpSessionView({
         ) : null}
       </div>
 
-      {/* Main Content: Keep Left SftpPane always in slot 0 so switching Dual Mode preserves cwd & editor */}
-      <div className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-hidden">
+      {/* Narrow-screen (< 900px) single-pane switcher prevents horizontal clipping */}
+      {narrow && (
         <div
-          className={`flex min-h-0 flex-col overflow-hidden ${
-            dualMode ? 'w-1/2 min-w-[300px]' : 'w-[46%] min-w-[320px]'
+          className="flex shrink-0 items-center gap-1.5 border-b border-subtle bg-panel px-3 py-1.5"
+          role="tablist"
+          aria-label={locale === 'zh' ? 'SFTP 窗格切换' : 'SFTP pane switcher'}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={narrowPane === 'left'}
+            onClick={() => setNarrowPane('left')}
+            className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+              narrowPane === 'left'
+                ? 'badge-accent'
+                : 'border border-subtle bg-card text-secondary'
+            }`}
+          >
+            {dualMode ? t('sftp.leftPane') : locale === 'zh' ? '文件列表' : 'Files'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={narrowPane === 'right'}
+            onClick={() => setNarrowPane('right')}
+            className={`flex-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+              narrowPane === 'right'
+                ? 'badge-accent'
+                : 'border border-subtle bg-card text-secondary'
+            }`}
+          >
+            {dualMode
+              ? t('sftp.rightPane')
+              : singleEditorBridge?.editor
+                ? locale === 'zh'
+                  ? '文件编辑器'
+                  : 'Editor'
+                : locale === 'zh'
+                  ? '预览 / 编辑器'
+                  : 'Editor'}
+          </button>
+        </div>
+      )}
+
+      {/* Main Content: Keep Left SftpPane always in slot 0 so switching Dual Mode preserves cwd & editor */}
+      <div className="flex min-h-0 min-w-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-hidden">
+        <div
+          className={`flex min-h-0 min-w-0 flex-col overflow-hidden ${
+            narrow
+              ? narrowPane === 'left'
+                ? 'w-full flex-1'
+                : 'hidden'
+              : dualMode
+                ? 'w-1/2'
+                : 'w-[46%]'
           }`}
         >
           <SftpPane
@@ -1329,7 +1483,11 @@ function SftpSessionView({
         </div>
 
         {dualMode ? (
-          <div className="flex min-h-0 w-1/2 min-w-[300px] flex-col overflow-hidden">
+          <div
+            className={`flex min-h-0 min-w-0 flex-col overflow-hidden ${
+              narrow ? (narrowPane === 'right' ? 'w-full flex-1' : 'hidden') : 'w-1/2'
+            }`}
+          >
             <SftpPane
               label={t('sftp.rightPane')}
               hosts={hosts}
@@ -1345,29 +1503,37 @@ function SftpSessionView({
               onTransferPaths={(paths) => void handleCrossTransfer('right-to-left', paths)}
             />
           </div>
-        ) : singleEditorBridge?.editor ? (
-          <InlineEditor
-            hostName={leftHostName}
-            filePath={singleEditorBridge.editor.path}
-            perms={singleEditorBridge.editor.perms}
-            content={singleEditorBridge.editor.content}
-            originalContent={singleEditorBridge.editor.original}
-            loading={singleEditorBridge.editor.loading}
-            saving={singleEditorBridge.editor.saving}
-            error={singleEditorBridge.editor.error}
-            onChange={singleEditorBridge.onChange}
-            onSave={singleEditorBridge.onSave}
-            onClose={singleEditorBridge.onClose}
-          />
         ) : (
-          <div className="flex flex-1 flex-col items-center justify-center bg-canvas p-6 text-center">
-            <div className="badge-accent mb-3 flex h-12 w-12 items-center justify-center rounded-2xl">
-              <FileCode2 className="h-6 w-6" />
-            </div>
-            <p className="text-sm font-semibold text-primary">{t('sftp.editorTitle')}</p>
-            <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-muted">
-              {t('sftp.editorDesc')}
-            </p>
+          <div
+            className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${
+              narrow && narrowPane !== 'right' ? 'hidden' : ''
+            }`}
+          >
+            {singleEditorBridge?.editor ? (
+              <InlineEditor
+                hostName={leftHostName}
+                filePath={singleEditorBridge.editor.path}
+                perms={singleEditorBridge.editor.perms}
+                content={singleEditorBridge.editor.content}
+                originalContent={singleEditorBridge.editor.original}
+                loading={singleEditorBridge.editor.loading}
+                saving={singleEditorBridge.editor.saving}
+                error={singleEditorBridge.editor.error}
+                onChange={singleEditorBridge.onChange}
+                onSave={singleEditorBridge.onSave}
+                onClose={singleEditorBridge.onClose}
+              />
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center bg-canvas p-6 text-center">
+                <div className="badge-accent mb-3 flex h-12 w-12 items-center justify-center rounded-2xl">
+                  <FileCode2 className="h-6 w-6" />
+                </div>
+                <p className="text-sm font-semibold text-primary">{t('sftp.editorTitle')}</p>
+                <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-muted">
+                  {t('sftp.editorDesc')}
+                </p>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1460,7 +1626,7 @@ export function SftpWorkspace({
               key={s.id}
               className={`group flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11px] font-medium transition ${
                 active
-                  ? 'border-amber-500/40 bg-amber-500/15 text-primary'
+                  ? 'border-warning bg-warning-soft text-primary'
                   : 'hover-elevated border-subtle bg-panel text-muted hover:text-primary'
               }`}
             >
@@ -1469,14 +1635,14 @@ export function SftpWorkspace({
                 onClick={() => setActiveSessionId(s.id)}
                 className="flex items-center gap-1.5"
               >
-                <Folder className="h-3 w-3 text-amber-400" />
+                <Folder className="h-3 w-3 text-warning" />
                 <span className="max-w-[180px] truncate">{label}</span>
               </button>
               {sessions.length > 1 && (
                 <button
                   type="button"
                   onClick={() => closeSession(s.id)}
-                  className="rounded p-0.5 text-muted hover:text-rose-400"
+                  className="rounded p-0.5 text-muted hover-text-danger"
                 >
                   <X className="h-3 w-3" />
                 </button>

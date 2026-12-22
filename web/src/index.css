@@ -153,6 +153,51 @@ body,
 .text-muted { color: var(--text-muted); }
 .text-accent { color: var(--accent); }
 
+/* Semantic status utility classes (adapt cleanly across obsidian / nord / emerald / sunset / daylight) */
+.text-success { color: var(--color-success); }
+.text-warning { color: var(--color-warning); }
+.text-danger { color: var(--color-danger); }
+.text-info { color: var(--color-info); }
+.text-purple { color: var(--color-purple); }
+.text-on-solid { color: var(--accent-fg); }
+.text-on-success { color: var(--color-success-fg); }
+.text-on-danger { color: var(--color-danger-fg); }
+.text-on-warning { color: var(--color-warning-fg); }
+
+.bg-success { background-color: var(--color-success); }
+.bg-success-soft { background-color: var(--color-success-soft); }
+.bg-warning { background-color: var(--color-warning); }
+.bg-warning-soft { background-color: var(--color-warning-soft); }
+.bg-danger { background-color: var(--color-danger); }
+.bg-danger-soft { background-color: var(--color-danger-soft); }
+.bg-info { background-color: var(--color-info); }
+.bg-info-soft { background-color: var(--color-info-soft); }
+.bg-purple-soft { background-color: var(--color-purple-soft); }
+.bg-muted-dot { background-color: var(--text-muted); }
+.bg-code { background-color: var(--bg-code); color: var(--text-code); border-color: var(--border-code); }
+
+.border-success { border-color: var(--color-success-border); }
+.border-warning { border-color: var(--color-warning-border); }
+.border-danger { border-color: var(--color-danger-border); }
+.border-info { border-color: var(--color-info-border); }
+.border-purple { border-color: var(--color-purple-border); }
+.hover-border-danger:hover { border-color: var(--color-danger-border); }
+
+.ring-success { --tw-ring-color: var(--color-success-border); }
+.ring-warning { --tw-ring-color: var(--color-warning-border); }
+.ring-danger { --tw-ring-color: var(--color-danger-border); }
+
+.hover-text-danger:hover { color: var(--color-danger); }
+.hover-text-warning:hover { color: var(--color-warning); }
+.hover-text-success:hover { color: var(--color-success); }
+.hover-text-info:hover { color: var(--color-info); }
+.hover-text-purple:hover { color: var(--color-purple); }
+.hover-bg-danger-soft:hover { background-color: var(--color-danger-soft); }
+.hover-bg-warning-soft:hover { background-color: var(--color-warning-soft); }
+.hover-bg-success-soft:hover { background-color: var(--color-success-soft); }
+.hover-bg-danger:hover { background-color: var(--color-danger); color: var(--color-danger-fg); }
+.hover-bg-success:hover { background-color: var(--color-success); color: var(--color-success-fg); }
+
 .btn-accent {
   background-color: var(--accent);
   color: var(--accent-fg);

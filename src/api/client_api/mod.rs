@@ -1,5 +1,6 @@
 //! Client credentials never become browser sessions or gain access to the admin router.
 mod access;
+mod access_center;
 mod actions;
 use access::{Access, current};
 mod activity;
@@ -93,6 +94,7 @@ impl Traffic {
 struct Key {
     workspace_proof: Option<String>,
     access: Access,
+    profile: access_center::KeyProfile,
     serial: i64,
     visible_hosts: Vec<String>,
     id: String,
@@ -105,6 +107,37 @@ struct Key {
     turbo_epoch: Option<String>,
 }
 impl Key {
+    fn cloud_context(&self) -> crate::api::workspaces::CloudKeyContext {
+        let is_ws = self.workspace_proof.is_some();
+        let raw_id = if is_ws {
+            self.id
+                .strip_prefix("workspace:")
+                .unwrap_or(&self.id)
+                .to_owned()
+        } else {
+            self.id.clone()
+        };
+        crate::api::workspaces::CloudKeyContext {
+            key_kind: if is_ws { "workspace" } else { "client" }.into(),
+            key_id: raw_id,
+            principal: self
+                .workspace_proof
+                .clone()
+                .unwrap_or_else(|| self.owner.clone()),
+            workspace_id: if self.profile.workspace_id.is_empty() {
+                "personal".into()
+            } else {
+                self.profile.workspace_id.clone()
+            },
+            service: is_ws,
+            has_profile: self.profile.has_profile,
+            run_mode: self.profile.run_mode.clone(),
+            cloud_scope_mode: self.profile.cloud_scope_mode.clone(),
+            can_read: self.allows("cloud.read"),
+            can_write: self.allows("cloud.write"),
+            delete_guardrail: self.profile.guardrails.delete_cloud.as_str().to_owned(),
+        }
+    }
     fn allows(&self, scope: &str) -> bool {
         self.scopes.iter().any(|s| s == scope)
     }
@@ -205,6 +238,7 @@ pub fn routes() -> Router<AppState> {
         .route("/client/tools", get(list))
         .route("/client/tools/{name}", post(call))
         .route("/client/whoami", get(whoami))
+        .merge(access_center::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -283,6 +317,7 @@ fn load(c: &Connection, id: &str, allow_disabled: bool) -> AppResult<Key> {
     if access.disabled && !allow_disabled {
         return Err(unauthorized());
     }
+    let profile = access_center::load_profile(c, "client", id)?;
     Ok(Key {
         workspace_proof: None,
         serial: access.serial,
@@ -292,6 +327,7 @@ fn load(c: &Connection, id: &str, allow_disabled: bool) -> AppResult<Key> {
             access.visible_hosts(c, &hosts)?
         },
         access,
+        profile,
         id: id.into(),
         generation,
         owner,
@@ -319,9 +355,20 @@ async fn authenticate_headers(st: &AppState, h: &HeaderMap, path: &str) -> AppRe
             return Err(denied());
         }
         let proof = digest.clone();
-        let (id, read, write) = st
+        let (id, read, write, profile) = st
             .db
-            .with_conn(move |c| crate::api::workspaces::client_cloud_auth(c, &proof))
+            .with_conn(move |c| {
+                let (id, read, write) = crate::api::workspaces::client_cloud_auth(c, &proof)?;
+                let mut profile = access_center::load_profile(c, "workspace", &id)?;
+                if !profile.has_profile {
+                    if let Ok(ws) =
+                        c.query_row("SELECT ws FROM ws_keys WHERE id=?", [&id], |r| r.get::<_, String>(0))
+                    {
+                        profile.workspace_id = ws;
+                    }
+                }
+                Ok((id, read, write, profile))
+            })
             .await?;
         st.client_traffic.allow(format!("cloud:{id}"), 120)?;
         let mut scopes = Vec::new();
@@ -334,6 +381,7 @@ async fn authenticate_headers(st: &AppState, h: &HeaderMap, path: &str) -> AppRe
         return Ok(Key {
             id: format!("workspace:{id}"),
             workspace_proof: Some(digest),
+            profile,
             scopes,
             ..Key::default()
         });
@@ -378,7 +426,7 @@ impl FromRequestParts<AppState> for Key {
 
 async fn whoami(State(st): State<AppState>, key: Key) -> Json<Value> {
     Json(
-        json!({"api_version":"v1","server_version":env!("CARGO_PKG_VERSION"),"web_vault_unlocked":st.vault.is_unlocked().await,"capabilities":["request_state","request_cancel","output_page","history_ranges","mcp","per_key_ssh","dynamic_monitor_tags","action_scopes","key_handover","queue_priority"],"key_id":key.id,"scopes":key.scopes,"host_ids":key.visible_hosts,"static_host_ids":key.hosts,"host_tags":key.access.host_tags,"tools":key.access.tools,"effective_tools":catalog::effective_tools(&key),"policy_version":key.access.version,"actions":key.access.actions,"priority":key.access.priority,"overlap_token":key.serial!=key.access.serial,"direct":key.direct,"turbo_until":key.turbo_until}),
+        json!({"api_version":"v1","server_version":env!("CARGO_PKG_VERSION"),"web_vault_unlocked":st.vault.is_unlocked().await,"capabilities":["request_state","request_cancel","output_page","history_ranges","mcp","per_key_ssh","dynamic_monitor_tags","action_scopes","key_handover","queue_priority","access_center","guardrails","dry_run"],"key_id":key.id,"workspace_id":key.profile.workspace_id,"run_mode":key.profile.run_mode,"cloud_scope_mode":key.profile.cloud_scope_mode,"guardrails":key.profile.guardrails,"scopes":key.scopes,"host_ids":key.visible_hosts,"static_host_ids":key.hosts,"host_tags":key.access.host_tags,"tools":key.access.tools,"effective_tools":catalog::effective_tools(&key),"policy_version":key.access.version,"actions":key.access.actions,"priority":key.access.priority,"overlap_token":key.serial!=key.access.serial,"direct":key.direct,"turbo_until":key.turbo_until}),
     )
 }
 async fn list(key: Key) -> Json<Value> {

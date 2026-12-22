@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Code2, Plug, Search, Terminal, X } from 'lucide-react';
+import { ArrowRight, Code2, KeyRound, Search, Terminal, X } from 'lucide-react';
 import type { HostDto, WorkspaceMode } from '../types';
 import { useI18n } from '../lib/i18n';
 
@@ -10,7 +10,6 @@ export function QuickSwitch({
   close,
   change,
   openSnippets,
-  openClients,
   connect,
 }: {
   terminalOnly?: boolean;
@@ -18,7 +17,6 @@ export function QuickSwitch({
   hosts: HostDto[];
   close: () => void;
   change: (m: WorkspaceMode) => void;
-  openClients?: () => void;
   openSnippets: () => void;
   connect: (h: HostDto) => void;
 }) {
@@ -35,7 +33,7 @@ export function QuickSwitch({
   }, []);
   const label = terminalOnly
     ? zh
-      ? '选择服务器新建终端'
+      ? '选择主机新建终端'
       : 'Choose a server for a new terminal'
     : zh
       ? '快速切换'
@@ -48,25 +46,34 @@ export function QuickSwitch({
       ? '搜索页面，或连接主机…'
       : 'Find a page or connect to a host…';
   const list = [
-    ...Object.entries(terminalOnly ? {} : titles).map(([id, name]) => ({
-      id,
-      name: String(name),
-      icon: ArrowRight,
-      detail: id === 'projects' ? 'GitHub' : '',
-      run: () => change(id as WorkspaceMode),
-    })),
-    ...(!terminalOnly && openClients
-      ? [
-          {
-            id: 'clients',
-            name: zh ? 'API 与客户端' : 'API & clients',
-            icon: Plug,
-            detail: titles.users,
-            aliases: 'MCP OpenAI ChatGPT Gemini Antigravity API Token 密钥',
-            run: openClients,
-          },
-        ]
-      : []),
+    ...Object.entries(terminalOnly ? {} : titles)
+      .filter(([id]) => id !== 'compose')
+      .map(([id, name]) => ({
+        id,
+        name: String(name),
+        icon: id === 'access' ? KeyRound : ArrowRight,
+        detail:
+          id === 'projects'
+            ? 'GitHub · Compose'
+            : id === 'access'
+              ? 'MCP · REST · Keys'
+              : id === 'approvals'
+                ? zh
+                  ? '全站审批队列'
+                  : 'All approvals'
+                : '',
+        aliases:
+          id === 'access'
+            ? 'MCP OpenAI ChatGPT Gemini Antigravity API Token Key 密钥 授权 客户端 clients'
+            : id === 'projects'
+              ? 'GitHub Compose Docker 部署 容器'
+              : id === 'approvals'
+                ? '审批 批准 提案 计划 approve review proposal plan'
+                : id === 'workspaces'
+                  ? '工作空间 团队 云账户 cloud team'
+                  : '',
+        run: () => change(id as WorkspaceMode),
+      })),
     ...(!terminalOnly
       ? [
           {
@@ -159,7 +166,7 @@ export function QuickSwitch({
           <p className="p-4 text-muted">
             {terminalOnly && !hosts.length
               ? zh
-                ? '请先在主机库添加服务器'
+                ? '请先在主机页添加主机'
                 : 'Add a server in Hosts first'
               : zh
                 ? '无匹配结果'

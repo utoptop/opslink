@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react';
-import { X, Copy, Check, Inbox } from 'lucide-react';
+import { Copy, Check, Inbox } from 'lucide-react';
 import { ApiError, request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { AuthStatus } from '../types';
@@ -18,6 +18,7 @@ import {
   DirtyBadge,
   EmptyState,
   ErrorBanner,
+  Modal,
   PermissionBanner,
   Skeleton,
   StatusBadge,
@@ -71,6 +72,8 @@ export type Workspace = {
   revision: number;
   liveRevision: number;
   accessLost: () => void;
+  onOpenAccessCenter?: (wsId: string) => void;
+  onOpenApprovals?: () => void;
 };
 export const Context = createContext<Workspace | null>(null);
 export const useWorkspace = () => useContext(Context)!;
@@ -225,34 +228,21 @@ export function Sheet({
   close: () => void;
   busy?: boolean;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  const t = useText();
-  useEffect(() => {
-    const el = ref.current!;
-    el.showModal();
-    return () => el.close();
-  }, []);
   return (
-    <dialog
-      ref={ref}
-      aria-label={title}
-      className="ws-sheet"
-      onCancel={(e) => {
-        e.preventDefault();
-        if (!busy) close();
-      }}
-    >
-      <div className="ws-head">
-        <h2>
+    <Modal
+      open
+      size="lg"
+      busy={busy}
+      onClose={close}
+      title={
+        <span className="ws-modal-title">
           {title}
           {badge}
-        </h2>
-        <button type="button" disabled={busy} onClick={close} aria-label={t('关闭', 'Close')}>
-          <X size={17} />
-        </button>
-      </div>
-      {children}
-    </dialog>
+        </span>
+      }
+    >
+      <div className="ws-modal-body">{children}</div>
+    </Modal>
   );
 }
 function Reveal({ token, close }: { token: string; close: () => void }) {

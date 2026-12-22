@@ -1,11 +1,12 @@
 import {
   Activity,
   Building2,
-  Layers3,
+  ClipboardCheck,
   Users,
   Workflow,
   ArrowUpRight,
   FolderOpen,
+  KeyRound,
   Lock,
   LogOut,
   Server,
@@ -46,9 +47,9 @@ interface Navigation {
   selectedHostId: string | null;
   authStatus: AuthStatus;
   tabs: number;
+  pendingApprovals?: number;
   close: () => void;
   onFocusHostTerminal: (h: HostDto) => void;
-  onWorkspace: () => void;
   onLogout: () => void;
   onLockVault: () => void;
 }
@@ -59,27 +60,34 @@ export function Sidebar(p: Navigation) {
   const zh = locale === 'zh';
   const groups = [
     [
-      zh ? '工作区' : 'Workspace',
+      zh ? '工作台' : 'Workbench',
       [
         ['monitor', Activity, zh ? '监控' : 'Monitoring'],
-        ['hosts', Server, zh ? '主机库' : 'Hosts', p.hosts.length],
+        ['hosts', Server, zh ? '主机' : 'Hosts', p.hosts.length],
         ['terminal', Terminal, t('nav.terminal'), p.tabs],
-        ['sftp', FolderOpen, 'SFTP'],
+        ['sftp', FolderOpen, zh ? '文件（SFTP）' : 'Files (SFTP)'],
         ['ai', Sparkles, 'AI Copilot'],
       ],
     ],
     [
-      zh ? '运维' : 'Operations',
+      zh ? '部署' : 'Deployment',
+      [['projects', Boxes, zh ? '项目与部署' : 'Projects & Deploy']],
+    ],
+    [
+      zh ? '工作空间' : 'Workspaces',
+      [['workspaces', Building2, zh ? '工作空间' : 'Workspaces']],
+    ],
+    [
+      zh ? '自动化' : 'Automation',
       [
-        ['projects', Boxes, zh ? '项目与部署' : 'Projects'],
-        ['compose', Layers3, 'Compose'],
-        ['workspaces', Building2, zh ? '工作空间' : 'Workspaces'],
         ['ops', Workflow, zh ? '运维中心' : 'Operations'],
+        ['approvals', ClipboardCheck, zh ? '审批中心' : 'Approvals', p.pendingApprovals || 0],
       ],
     ],
     [
       zh ? '设置' : 'Settings',
       [
+        ['access', KeyRound, zh ? '授权中心' : 'Access Center'],
         ['ai_admin', SlidersHorizontal, zh ? 'AI 管理中心' : 'AI Admin'],
         ['users', Users, zh ? '账号与安全' : 'Identity'],
       ],
@@ -105,7 +113,7 @@ export function Sidebar(p: Navigation) {
                 data-active={id === p.mode}
                 aria-current={id === p.mode ? 'page' : undefined}
                 aria-label={label}
-                onClick={() => (id === 'workspaces' ? p.onWorkspace() : p.select(id))}
+                onClick={() => p.select(id)}
               >
                 <Icon size={17} />
                 <span className="truncate">{label}</span>

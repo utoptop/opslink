@@ -28,6 +28,7 @@ import type {
 } from '../types';
 import { formatContextWindow } from './ModelSwitcher';
 import { Action, Data, Editor, Modal, useZh, value, type Toast } from './AiAdminUi';
+import { ConfirmModal } from '../ui';
 import { Advanced, type AdvancedTab } from './AiAdminSettings';
 import { Usage, type UsageTab } from './AiAdminUsage';
 import './aiAdmin.css';
@@ -73,7 +74,7 @@ export function AiAdminCenter({ initialTab, onToast }: { initialTab?: string; on
           </button>
         ))}
       </nav>
-      <div className="ac-main">
+      <div className="aia-main">
         {current === 'providers' ? (
           <Services modelsOpen={tab === 'models'} onToast={onToast} />
         ) : current === 'usage' ? (
@@ -88,7 +89,7 @@ export function AiAdminCenter({ initialTab, onToast }: { initialTab?: string; on
 
 const fetchProviders = async () => {
   const [providers, registered] = await Promise.all([api.listAiProviders(), api.listRegisteredModels()]);
-  return { providers, models: registered.models };
+  return { providers: Array.isArray(providers) ? providers : [], models: registered?.models ?? [] };
 };
 
 function Services({ modelsOpen, onToast }: { modelsOpen: boolean; onToast: Toast }) {
@@ -146,14 +147,14 @@ function Services({ modelsOpen, onToast }: { modelsOpen: boolean; onToast: Toast
         });
         return (
           <>
-            <div className="ac-heading">
-              <div className="ac-title">
+            <div className="aia-heading">
+              <div className="aia-title">
                 <h2>{zh ? '已接入的服务' : 'Connected providers'}</h2>
                 <small>{providers.length}</small>
               </div>
-              <div className="ac-actions">
+              <div className="aia-actions">
                 {!!providers.length && (
-                  <label className="ac-search">
+                  <label className="aia-search">
                     <Search />
                     <input
                       type="search"
@@ -164,16 +165,16 @@ function Services({ modelsOpen, onToast }: { modelsOpen: boolean; onToast: Toast
                     />
                   </label>
                 )}
-                <button className="ac-primary" onClick={() => edit('new')}>
+                <button className="aia-primary" onClick={() => edit('new')}>
                   <Plus />
                   {zh ? '添加服务' : 'Add provider'}
                 </button>
               </div>
             </div>
             {rows.length ? (
-              <section className="ac-list">{rows}</section>
+              <section className="aia-list">{rows}</section>
             ) : (
-              <div className="ac-blank">
+              <div className="aia-blank">
                 <Unplug />
                 {query
                   ? zh
@@ -314,12 +315,12 @@ function Service({
   useEffect(() => result(undefined), [p.updated_at]);
   useEffect(() => show(20), [open, searching]);
   return (
-    <article className="ac-provider">
-      <div className="ac-line">
-        <button className="ac-name" aria-expanded={open} onClick={toggle} disabled={searching}>
+    <article className="aia-provider">
+      <div className="aia-line">
+        <button className="aia-name" aria-expanded={open} onClick={toggle} disabled={searching}>
           {open ? <ChevronDown /> : <ChevronRight />}
-          <span className="ac-monogram">{p.provider_type.charAt(0).toUpperCase()}</span>
-          <span className="ac-flex">
+          <span className="aia-monogram">{p.provider_type.charAt(0).toUpperCase()}</span>
+          <span className="aia-flex">
             <strong>
               {p.name}
               {p.is_default && <em>{zh ? '默认' : 'Default'}</em>}
@@ -330,9 +331,9 @@ function Service({
             </small>
           </span>
         </button>
-        <div className="ac-actions">
+        <div className="aia-actions">
           {test && (
-            <span className={test.ok ? 'ac-ok' : 'ac-danger'} title={test.message}>
+            <span className={test.ok ? 'aia-ok' : 'aia-danger'} title={test.message}>
               {test.ok ? test.latency_ms + ' ms' : zh ? '连接失败' : 'Failed'}
             </span>
           )}
@@ -357,12 +358,12 @@ function Service({
       </div>
       {test && !test.ok && <p role="alert">{test.message}</p>}
       {open && (
-        <div className="ac-catalog">
-          <div className="ac-heading">
+        <div className="aia-catalog">
+          <div className="aia-heading">
             <h3>
               {zh ? '模型' : 'Models'} · {models.length}
             </h3>
-            <div className="ac-actions">
+            <div className="aia-actions">
               <Action
                 run={async () => {
                   const res = await api.syncProviderModels(p.id);
@@ -385,7 +386,7 @@ function Service({
             <p>{zh ? '同步服务列表或手动添加模型。' : 'Sync this provider or add a model.'}</p>
           )}
           {models.slice(0, limit).map((m) => (
-            <div key={m.id} className="ac-model">
+            <div key={m.id} className="aia-model">
               <Action
                 label={m.starred ? (zh ? '取消收藏' : 'Unstar') : zh ? '收藏' : 'Star'}
                 run={async () => {
@@ -396,17 +397,17 @@ function Service({
                   reload();
                 }}
               >
-                <Star className={m.starred ? 'ac-star' : ''} />
+                <Star className={m.starred ? 'aia-star' : ''} />
               </Action>
-              <button onClick={() => onModel(m)} className="ac-name" aria-label={m.model_id}>
-                <span className="ac-flex">
+              <button onClick={() => onModel(m)} className="aia-name" aria-label={m.model_id}>
+                <span className="aia-flex">
                   <strong>
                     {m.display_name || m.model_id}
                     {!m.enabled && <em>{zh ? '已停用' : 'Disabled'}</em>}
                   </strong>
                   {m.display_name && m.display_name !== m.model_id && <small>{m.model_id}</small>}
                 </span>
-                <small className="ac-caps">
+                <small className="aia-caps">
                   {prominent
                     .filter((k) => m.capabilities[k]?.state === 'supported')
                     .slice(0, 3)
@@ -473,6 +474,8 @@ function ProviderForm({
   const zh = useZh();
   const nexus = vendor.id === 'nexus';
   const [url, address] = useState(p?.base_url || vendor.default_base_url);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [key, setKey] = useState('');
   const [proxy, setProxy] = useState<ProxyMode>(p?.proxy_mode || 'direct');
   const [customProxy, setCustomProxy] = useState('');
@@ -565,21 +568,41 @@ function ProviderForm({
       }}
       footer={
         p && (
-          <Action
-            danger
-            disabled={reading}
-            run={async () => {
-              if (
-                !confirm(zh ? `删除服务「${p.name}」及其模型记录？` : `Delete ${p.name} and its models?`)
-              )
-                return;
-              await api.deleteAiProvider(p.id);
-              onDone(zh ? '服务已删除' : 'Provider removed');
-            }}
-          >
-            <Trash2 />
-            {zh ? '删除服务' : 'Delete'}
-          </Action>
+          <>
+            <button
+              type="button"
+              className="aia-danger"
+              disabled={reading || deleting}
+              onClick={() => setConfirmDelete(true)}
+            >
+              <Trash2 />
+              {zh ? '删除服务' : 'Delete'}
+            </button>
+            <ConfirmModal
+              open={confirmDelete}
+              danger
+              busy={deleting}
+              title={zh ? `删除 AI 服务「${p.name}」` : `Delete AI provider "${p.name}"`}
+              impacts={[
+                zh ? '将永久删除该 AI 服务配置及其全部已注册模型记录' : 'Permanently removes this provider and all registered models',
+                zh ? '依赖该服务的默认路由和历史对话将无法继续调用此模型' : 'Routes and sessions using this provider will fail until switched',
+              ]}
+              confirmLabel={zh ? '确认删除' : 'Delete'}
+              onCancel={() => {
+                if (!deleting) setConfirmDelete(false);
+              }}
+              onConfirm={async () => {
+                setDeleting(true);
+                try {
+                  await api.deleteAiProvider(p.id);
+                  setConfirmDelete(false);
+                  onDone(zh ? '服务已删除' : 'Provider removed');
+                } finally {
+                  setDeleting(false);
+                }
+              }}
+            />
+          </>
         )
       }
     >
@@ -659,7 +682,7 @@ function ProviderForm({
             />
           </label>
         )}
-        <div className="ac-pair">
+        <div className="aia-pair">
           <label>
             {zh ? '默认模型' : 'Default model'}
             {nexus && options.length ? (
@@ -673,7 +696,7 @@ function ProviderForm({
             ) : (
               <input
                 value={model}
-                list="ac-discovered"
+                list="aia-discovered"
                 onChange={(e) => select(e.target.value)}
                 required
                 readOnly={nexus}
@@ -682,7 +705,7 @@ function ProviderForm({
             )}
           </label>
           {!nexus && (
-            <datalist id="ac-discovered">
+            <datalist id="aia-discovered">
               {(options.length ? options.map((m) => m.id) : vendor.sample_models).map((m) => (
                 <option key={m}>{m}</option>
               ))}
@@ -703,7 +726,7 @@ function ProviderForm({
         {!!options.length && (
           <p>{zh ? `已读取 ${options.length} 个模型` : `${options.length} models available`}</p>
         )}
-        <div className="ac-actions">
+        <div className="aia-actions">
           <label>
             <input type="checkbox" name="enabled" defaultChecked={p?.enabled !== false} />
             {zh ? '启用' : 'Enabled'}
@@ -742,7 +765,7 @@ function ProviderForm({
             {zh ? '清除已保存的请求头' : 'Remove saved headers'}
           </label>
         )}
-        <div className="ac-grid">
+        <div className="aia-grid">
           <label>
             API Version
             <input name="api_version" defaultValue={p?.api_version || ''} />
@@ -843,7 +866,7 @@ function ModelEditor({ model: m, onDone }: { model: RegisteredModelDto; onDone: 
             ? '只覆盖修改过的能力，请先向服务商确认支持情况。'
             : 'Only changed capabilities will be overridden. Verify support with your provider first.'}
         </p>
-        <div className="ac-grid">
+        <div className="aia-grid">
           {entries.map(([k, c]) => (
             <label key={k}>
               {capName(k, zh)} · {zh ? sources[c.source] : c.source.replaceAll('_', ' ')}
@@ -884,7 +907,7 @@ function ModelEditor({ model: m, onDone }: { model: RegisteredModelDto; onDone: 
               <option>CNY</option>
             </select>
           </label>
-          <div className="ac-grid">
+          <div className="aia-grid">
             <label>
               {zh ? '输入 / 百万 Token' : 'Input / 1M tokens'}
               <input

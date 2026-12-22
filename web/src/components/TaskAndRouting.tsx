@@ -1,8 +1,9 @@
-import { useEffect, useState, useRef } from 'react';
-import { ListChecks, Route, X, ArrowUp, ArrowDown } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ListChecks, Route, ArrowUp, ArrowDown } from 'lucide-react';
 import type { AiProviderDto } from '../types';
 import { request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { ConfirmModal, EmptyState, ErrorBanner, Modal, Button } from '../ui';
 export type Routing = {
   policy: { strategy: string; providers: string[]; inspection: boolean };
   stats: { id: string; ok: number; errors: number; ms: number; input: number; output: number }[];
@@ -165,11 +166,11 @@ export const states: Record<string, string> = {
   cancelled: '已结束',
 };
 export function TaskList({ onOpen }: { onOpen: (id: string) => Promise<void> }) {
-  const ref = useRef<HTMLDialogElement>(null);
   const [open, toggle] = useState(false),
     [tasks, set] = useState<Task[]>(),
     [err, fail] = useState(''),
-    [busy, wait] = useState(false);
+    [busy, wait] = useState(false),
+    [pendingDiscard, setPendingDiscard] = useState<Task | null>(null);
   const zh = useI18n().locale === 'zh';
   useEffect(() => {
     if (!open) return;
@@ -189,8 +190,11 @@ export function TaskList({ onOpen }: { onOpen: (id: string) => Promise<void> }) 
       clearInterval(interval);
     };
   }, [open]);
-  async function action(t: Task, a?: string) {
-    if (a === 'discard' && !confirm('保留现有回复并结束本任务？')) return;
+  async function action(t: Task, a?: string, confirmed = false) {
+    if (a === 'discard' && !confirmed) {
+      setPendingDiscard(t);
+      return;
+    }
     wait(true);
     fail('');
     try {
@@ -199,8 +203,9 @@ export function TaskList({ onOpen }: { onOpen: (id: string) => Promise<void> }) 
           method: 'POST',
           body: JSON.stringify({ action: a }),
         });
+      setPendingDiscard(null);
       await onOpen(t.session);
-      ref.current?.close();
+      toggle(false);
     } catch (e) {
       fail(String(e));
     } finally {
@@ -209,60 +214,78 @@ export function TaskList({ onOpen }: { onOpen: (id: string) => Promise<void> }) 
   }
   return (
     <>
-      <button
-        className="btn-watch"
+      <Button
+        size="sm"
+        variant="secondary"
+        icon={<ListChecks size={13} />}
         onClick={() => {
           toggle(true);
           fail('');
-          ref.current?.showModal();
         }}
       >
-        <ListChecks size={13} />
         {zh ? '任务' : 'Tasks'}
-      </button>
-      <dialog className="nova task-panel" ref={ref} onClose={() => toggle(false)} aria-label="AI 任务">
-        <div className="nova-row">
-          <h2>AI 任务</h2>
-          <button aria-label="关闭" onClick={() => ref.current?.close()}>
-            <X size={16} />
-          </button>
-        </div>
-        <p>
-          关闭页面后后台任务继续。审批仅授权本次变更。执行结果未知时，请先人工核实。
-        </p>
-        {err && <p role="alert">{err}</p>}
-        <div className="nova-list">
-          {tasks?.map((t) => (
-            <div className="nova-row" key={t.id}>
-              <button className="task-title" onClick={() => void action(t)}>
-                <strong>{t.title || '新对话'}</strong>
-                <small>
-                  {new Date(t.time * 1000).toLocaleString()} · {t.model} · 第 {t.attempts} 次
-                </small>
-              </button>
-              <div>
-                {states[t.status] || t.status}
-                <small>
-                  ↑ {t.input}　↓ {t.output}
-                </small>
+      </Button>
+      <Modal open={open} title={zh ? 'AI 后台任务' : 'AI Tasks'} size="lg" onClose={() => toggle(false)}>
+        <div className="nova task-panel-body">
+          <p>
+            关闭页面后后台任务继续。审批仅授权本次变更。执行结果未知时，请先人工核实。
+          </p>
+          {err && <ErrorBanner message={err} onDismiss={() => fail('')} />}
+          <div className="nova-list">
+            {tasks?.map((t) => (
+              <div className="nova-row" key={t.id}>
+                <button className="task-title" onClick={() => void action(t)}>
+                  <strong>{t.title || '新对话'}</strong>
+                  <small>
+                    {new Date(t.time * 1000).toLocaleString()} · {t.model} · 第 {t.attempts} 次
+                  </small>
+                </button>
+                <div>
+                  {states[t.status] || t.status}
+                  <small>
+                    ↑ {t.input}　↓ {t.output}
+                  </small>
+                </div>
+                {['queued', 'paused', 'budget_exceeded', 'interrupted'].includes(t.status) && (
+                  <>
+                    {(t.status !== 'interrupted' || !t.tools) && (
+                      <Button size="sm" variant="secondary" disabled={busy} onClick={() => void action(t, 'resume')}>
+                        继续
+                      </Button>
+                    )}
+                    <Button size="sm" variant="danger" disabled={busy} onClick={() => void action(t, 'discard')}>
+                      结束
+                    </Button>
+                  </>
+                )}
               </div>
-              {['queued','paused','budget_exceeded','interrupted'].includes(t.status) && (
-                <>
-                  {(t.status!=='interrupted'||!t.tools) && (
-                    <button disabled={busy} onClick={() => void action(t, 'resume')}>
-                      继续
-                    </button>
-                  )}
-                  <button disabled={busy} onClick={() => void action(t, 'discard')}>
-                    结束
-                  </button>
-                </>
-              )}
-            </div>
-          ))}
-          {tasks?.length === 0 && <p>还没有任务。发送第一条消息后可在这里查看进度。</p>}
+            ))}
+            {tasks?.length === 0 && (
+              <EmptyState
+                title={zh ? '暂无 AI 后台任务' : 'No AI tasks yet'}
+                description={zh ? '发送第一条消息后可在此查看执行进度与恢复中断任务。' : 'Send a message to track background task progress here.'}
+              />
+            )}
+          </div>
         </div>
-      </dialog>
+      </Modal>
+      <ConfirmModal
+        open={Boolean(pendingDiscard)}
+        danger
+        busy={busy}
+        title={zh ? `结束任务「${pendingDiscard?.title || '新对话'}」` : `End task "${pendingDiscard?.title || 'New chat'}"`}
+        impacts={[
+          zh ? '将保留当前会话中已生成的回复内容，并永久结束该后台任务' : 'Keeps existing replies in the session and permanently ends this task',
+          zh ? '尚未执行的后续步骤将不再继续运行' : 'Pending steps will not execute',
+        ]}
+        confirmLabel={zh ? '确认结束' : 'End task'}
+        onCancel={() => {
+          if (!busy) setPendingDiscard(null);
+        }}
+        onConfirm={() => {
+          if (pendingDiscard) void action(pendingDiscard, 'discard', true);
+        }}
+      />
     </>
   );
 }

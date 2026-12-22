@@ -207,7 +207,7 @@ export default function PostgresService({ environmentId, hosts, selected }: Prop
                     sign('');
                   }}
                 >
-                  {!host && <option value="">{t('选择服务器', 'Select a server')}</option>}
+                  {!host && <option value="">{t('选择主机', 'Select a server')}</option>}
                   {hosts.map((h) => (
                     <option key={h.id} value={h.id}>
                       {h.name} · {h.hostname}

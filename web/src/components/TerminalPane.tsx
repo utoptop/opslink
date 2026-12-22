@@ -14,6 +14,7 @@ import { buildTerminalWsUrl } from '../lib/api';
 import { useTheme } from '../lib/themes';
 import { useI18n } from '../lib/i18n';
 import type { HostKeyMismatchDetails } from '../types';
+import { ConfirmModal } from '../ui';
 
 export interface TerminalLiveMeta {
   terminalId: string | null;
@@ -64,6 +65,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
   const { t, locale } = useI18n();
   const command = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState('');
+  const [pendingDraft, setPendingDraft] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [selected, setSelected] = useState(false);
   const focusedRef = useRef(false);
@@ -144,15 +146,12 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     fillDraft: (text, expected) => {
       if (status !== 'connected' || terminalId !== expected || wsRef.current?.readyState !== WebSocket.OPEN)
         return false;
-      if (
-        draft &&
-        draft !== text &&
-        !window.confirm(
-          locale === 'zh' ? '用这条建议替换命令栏的草稿？' : 'Replace the current command draft?',
-        )
-      )
-        return false;
-      setDraft(text.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, ''));
+      const cleaned = text.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '');
+      if (draft && draft !== cleaned) {
+        setPendingDraft(cleaned);
+        return true;
+      }
+      setDraft(cleaned);
       command.current?.focus();
       setNotice('');
       return true;
@@ -496,12 +495,12 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
           <span
             className={`h-2 w-2 shrink-0 rounded-full ${
               status === 'connected'
-                ? 'bg-emerald-400'
+                ? 'bg-success'
                 : status === 'connecting'
-                  ? 'animate-pulse bg-sky-400'
+                  ? 'animate-pulse bg-info'
                   : status === 'error'
-                    ? 'bg-rose-400'
-                    : 'bg-amber-400'
+                    ? 'bg-danger'
+                    : 'bg-warning'
             }`}
           />
           <span className="truncate">{statusNote}</span>
@@ -532,7 +531,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
               className="font-mono-code hidden items-center gap-1 text-[10px] text-muted lg:inline-flex"
               title={`${t('term.verifiedKey')}: ${fingerprint}`}
             >
-              <ShieldCheck className="h-3 w-3 text-emerald-500/80" />
+              <ShieldCheck className="h-3 w-3 text-success" />
               {fingerprint.slice(0, 22)}…
             </span>
           )}
@@ -547,6 +546,26 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
           )}
         </div>
       </div>
+      <ConfirmModal
+        open={pendingDraft !== null}
+        title={locale === 'zh' ? '替换终端命令草稿' : 'Replace terminal command draft'}
+        impacts={[
+          locale === 'zh'
+            ? `当前草稿「${draft}」将被 AI 建议命令替换`
+            : `Current draft "${draft}" will be replaced by the suggested command`,
+          locale === 'zh' ? '仅填入命令输入框，不会自动回车执行' : 'Only fills the command bar; nothing is executed automatically',
+        ]}
+        confirmLabel={locale === 'zh' ? '确认替换' : 'Replace'}
+        onCancel={() => setPendingDraft(null)}
+        onConfirm={() => {
+          if (pendingDraft !== null) {
+            setDraft(pendingDraft);
+            setPendingDraft(null);
+            command.current?.focus();
+            setNotice('');
+          }
+        }}
+      />
     </div>
   );
 });
