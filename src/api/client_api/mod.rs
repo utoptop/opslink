@@ -7,6 +7,7 @@ mod activity;
 mod catalog;
 pub(crate) mod github;
 mod network;
+pub mod oauth;
 mod policy;
 mod protocol;
 mod queue;
@@ -27,7 +28,6 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts, Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, request::Parts},
-    response::Response,
     routing::{delete, get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -111,6 +111,8 @@ struct Key {
     direct: bool,
     turbo_until: Option<i64>,
     turbo_epoch: Option<String>,
+    oauth_client_id: Option<String>,
+    oauth_token_id: Option<String>,
 }
 impl Key {
     fn cloud_context(&self) -> crate::api::workspaces::CloudKeyContext {
@@ -254,7 +256,13 @@ pub fn routes() -> Router<AppState> {
         .route("/clients/metrics", get(activity::metrics))
         .route("/clients/{id}/turbo", post(activity::turbo))
         .route("/client/openapi.json", get(openapi))
-        .route("/client/mcp", post(mcp))
+        .route(
+            "/client/mcp",
+            post(oauth::mcp_legacy_post)
+                .get(oauth::mcp_legacy_get)
+                .delete(oauth::mcp_legacy_delete)
+                .options(oauth::mcp_legacy_options),
+        )
         .route("/client/openai", get(openai))
         .route("/client/gemini", get(gemini))
         .route("/client/openai/call", post(openai_call))
@@ -264,6 +272,7 @@ pub fn routes() -> Router<AppState> {
         .route("/client/whoami", get(whoami))
         .merge(access_center::routes())
         .merge(github::routes())
+        .merge(oauth::admin_routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -360,6 +369,8 @@ fn load(c: &Connection, id: &str, allow_disabled: bool) -> AppResult<Key> {
         direct,
         turbo_until,
         turbo_epoch,
+        oauth_client_id: None,
+        oauth_token_id: None,
         hosts,
     })
 }
@@ -371,9 +382,15 @@ async fn authenticate_headers(st: &AppState, h: &HeaderMap, path: &str) -> AppRe
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
-        .filter(|s| (s.starts_with("olk_") || s.starts_with("ows_")) && s.len() == 47)
+        .filter(|s| {
+            (s.starts_with("olk_") || s.starts_with("ows_") || s.starts_with("omo_"))
+                && s.len() == 47
+        })
         .ok_or_else(unauthorized)?;
     let _permit = CHECKS.try_acquire().map_err(|_| limit())?;
+    if raw.starts_with("omo_") {
+        return oauth::authenticate_oauth_token(st, raw).await;
+    }
     let digest = hash_session_token(raw);
     if raw.starts_with("ows_") {
         if path.contains("/requests/") {
@@ -458,7 +475,7 @@ impl FromRequestParts<AppState> for Key {
 
 async fn whoami(State(st): State<AppState>, key: Key) -> Json<Value> {
     Json(
-        json!({"api_version":"v1","server_version":env!("CARGO_PKG_VERSION"),"web_vault_unlocked":st.vault.is_unlocked().await,"capabilities":["request_state","request_cancel","output_page","history_ranges","mcp","per_key_ssh","dynamic_monitor_tags","action_scopes","key_handover","queue_priority","access_center","guardrails","dry_run","github_api"],"key_id":key.id,"workspace_id":key.profile.workspace_id,"run_mode":key.profile.run_mode,"cloud_scope_mode":key.profile.cloud_scope_mode,"guardrails":key.profile.guardrails,"scopes":key.scopes,"host_ids":key.visible_hosts,"static_host_ids":key.hosts,"host_tags":key.access.host_tags,"tools":key.access.tools,"effective_tools":catalog::effective_tools(&key),"policy_version":key.access.version,"actions":key.access.actions,"priority":key.access.priority,"overlap_token":key.serial!=key.access.serial,"direct":key.direct,"turbo_until":key.turbo_until}),
+        json!({"api_version":"v1","server_version":env!("CARGO_PKG_VERSION"),"web_vault_unlocked":st.vault.is_unlocked().await,"capabilities":["request_state","request_cancel","output_page","history_ranges","mcp","mcp_oauth_2_1","per_key_ssh","dynamic_monitor_tags","action_scopes","key_handover","queue_priority","access_center","guardrails","dry_run","github_api"],"auth_type":if key.oauth_client_id.is_some(){"oauth"}else{"api_key"},"oauth_client_id":key.oauth_client_id,"key_id":key.id,"workspace_id":key.profile.workspace_id,"run_mode":key.profile.run_mode,"cloud_scope_mode":key.profile.cloud_scope_mode,"guardrails":key.profile.guardrails,"scopes":key.scopes,"host_ids":key.visible_hosts,"static_host_ids":key.hosts,"host_tags":key.access.host_tags,"tools":key.access.tools,"effective_tools":catalog::effective_tools(&key),"policy_version":key.access.version,"actions":key.access.actions,"priority":key.access.priority,"overlap_token":key.serial!=key.access.serial,"direct":key.direct,"turbo_until":key.turbo_until}),
     )
 }
 async fn list(key: Key) -> Json<Value> {
@@ -502,20 +519,6 @@ async fn openapi(State(st): State<AppState>, headers: HeaderMap) -> AppResult<Js
         ..Key::default()
     };
     Ok(Json(protocol::openapi_filtered(&origin, &tools(&k), false)))
-}
-async fn mcp(
-    State(st): State<AppState>,
-    key: Key,
-    h: HeaderMap,
-    input: Result<Json<Value>, JsonRejection>,
-) -> AppResult<Response> {
-    match input {
-        Ok(Json(body)) => protocol::mcp(&st, &key, &h, body).await,
-        Err(JsonRejection::BytesRejection(_)) => Ok(axum::response::IntoResponse::into_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-        )),
-        Err(_) => Ok(protocol::parse_error()),
-    }
 }
 async fn call(
     State(st): State<AppState>,

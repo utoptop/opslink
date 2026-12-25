@@ -1,5 +1,19 @@
 # 变更记录
 
+## 3.4.0
+
+- **标准 MCP Streamable HTTP + OAuth 2.1 直接登录授权（schema v29）**：新增标准根路径 `/mcp`（与既有 `/api/v1/client/mcp` 100% 互通并完全兼容既有 `olk_`/`ows_` 密钥），完整实现 RFC 9728（Protected Resource Metadata + 401 `WWW-Authenticate`）、RFC 8414（Authorization Server Metadata + OpenID Discovery 别名）、RFC 7591 动态客户端注册（`/oauth/register`）、MCP Client ID Metadata Documents（CIMD）、PKCE S256、RFC 8707 Resource Indicators、令牌轮换刷新（`/oauth/token`，锁库后仍可自动刷新）及 RFC 7009 吊销（`/oauth/revoke`）。ChatGPT Connectors / Apps、Antigravity、Claude、Cursor、Codex 等 AI 客户端只需粘贴 `/mcp` 地址即可自动唤起 OpsLink 浏览器登录与细粒度权限确认页（`/oauth/authorize`）。
+- **授权管理页面优化**：授权中心顶部新增标准 MCP 快速接入条与多客户端直连指南弹窗；新增「OAuth 应用」管理视图（一键复制全部 OAuth 2.1 发现端点、查看活跃会话、吊销/删除客户端及手动注册静态 OAuth 客户端）；列表新增认证方式筛选（OAuth 直连 / 静态 API Key）与 OAuth 来源徽标；密钥详情页支持查看关联 OAuth 会话与一键吊销，权限改动对已连 OAuth 客户端实时生效。
+- **全站面板出站代理（Panel Outbound Proxy）**：新增 `src/security/proxy.rs` 与 `GET/PUT /api/v1/settings/proxy`、`POST /api/v1/settings/proxy/test`，支持 `direct` / `custom` / `env`（`opslink.toml [proxy]` 与环境变量），支持 `http://`、`https://`、`socks5://`、`socks5h://` 及 Shadowsocks `ss://`（含订阅导入）、`no_proxy` 绕过列表与按模块开关（GitHub API/仓库、云账户 API、SSO 登录/Turnstile/CF Access、告警 Webhook、AI 全局默认回退、外部 MCP 服务）；本地独立加密持久化，锁库、登录前及重启后自动生效且保存即热更新；在「设置 → 账号与安全 → 网络代理」提供完整配置与多目标实时测速 UI。
+- **自动化 GitHub Actions 构建发布**：新增 `.github/workflows/ci.yml`（前后端 CI 检查与单测）与 `.github/workflows/docker-publish.yml`（原生 `linux/amd64` + `linux/arm64` 并行构建、GHA 缓存、OCI 多架构清单合并，自动发布至 GHCR 并按配置自动双推 Docker Hub）。
+
+## 3.3.1
+
+- 修复授权中心为已有 API Key 保存 GitHub App（`app-*`）后台独立授权时触发的 HTTP 500（`no such table: app_settings`）：`github_app_fingerprint()` 改为读取真实存在的 `github_registration` 表（`SELECT secret FROM github_registration WHERE id=1`），与 `catalog::github_settings()` 保持一致。
+- 新增非破坏性自动数据库迁移 **schema v28**（[v28.sql](src/db/v28.sql)）：幂等确保 `settings`、`ai_settings`、`github_registration`、`github_account_meta`、`access_key_github_grants` 完整存在，无损回填升级前已绑定的 GitHub 账户元数据（不重置或改动已有数据），并新增 `github_registration` 变更/删除自动失效触发器防止旧 App 独立托付残留。
+- 完善 GitHub App 绑定与查询细节：绑定 GitHub App 安装时同步写入 `github_account_meta`；`verify` 扫描范围扩大至 30 仓库；`github_repos_list` 增加 `github_login/query` 直查回退；修复授权中心前端脏状态对比对 `unattended_ready` 临时字段的误判。
+- 补齐旧库（v26 → v28）与新库全链路回归测试，覆盖已有 API Key 授权编辑/撤销、GitHub App 锁库后 RS256 JWT 后台独立运行、私有库查询、读写隔离及原有 SSH / 云 API 隔离不受影响。
+
 ## 3.3.0
 
 - 统一 GitHub 账户管理（schema v27：`github_account_meta` + `access_key_github_grants` + 自动失效触发器）：复用已绑定 `project_keys (kind='github')`（PAT / OAuth / GitHub App）与凭据库静态加密；显式区分 GitHub SSO 登录身份（`sso_links`，不保存上游 Token、不授予仓库权限）与仓库访问凭据，支持私有仓库、组织仓库及真实 GitHub API 权限验证（`GET/POST /api/v1/github/accounts`、`POST /api/v1/github/accounts/{id}/verify`、`DELETE /api/v1/github/accounts/{id}`、`POST /api/v1/access-center/github-reseal`）。

@@ -4,11 +4,11 @@
 
 **A lightweight, security-first, self-hosted SSH operations control plane, multi-cloud & GitHub API gateway, and AI-native infrastructure workbench — built in pure Rust.**
 
-[![Release](https://img.shields.io/badge/release-v3.3.0-2563eb?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v3.4.0-2563eb?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-16a34a?style=flat-square)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-f97316?style=flat-square)](Cargo.toml)
 [![Docker](https://img.shields.io/badge/docker-amd64%20%7C%20arm64-0284c7?style=flat-square)](https://hub.docker.com/r/utoptop/opslink)
-[![Schema](https://img.shields.io/badge/schema-v27%20%7C%20SQLite%20%2F%20PG19-6366f1?style=flat-square)](src/db/v27.sql)
+[![Schema](https://img.shields.io/badge/schema-v29%20%7C%20SQLite%20%2F%20PG19-6366f1?style=flat-square)](src/db/v29.sql)
 
 [Quick Start](#quick-start) · [Core Capabilities](#core-capabilities) · [AI & MCP Gateway](#ai-client--protocol-gateway) · [Security Model](#security-model) · [Configuration](#configuration) · [Changelog](CHANGELOG.md)
 
@@ -27,7 +27,9 @@ Designed to run continuously on low-memory servers (`256 MiB` container memory c
 - **Pure Rust Backend, Zero Runtime Bloat**: Built on Tokio, Axum, and `russh` with embedded SQLite (WAL) or optional PostgreSQL 19 primary storage. No Python, Node.js runtime, or heavy external CLI dependencies on the server.
 - **Zero-Exposure Credential Gateway**: Upstream SSH keys, cloud credentials, and GitHub tokens remain vault-encrypted at rest and never leave OpsLink. AI agents only invoke scoped, policy-enforced tools.
 - **Unattended Background Execution**: Opt-in per-key `unattended` delegation allows authorized AI clients and automations to execute SSH/SFTP, multi-cloud, and GitHub API operations even after browser logout, vault lock, or container restart — without storing admin passwords.
-- **Single Authorization Plane**: One Access Center governs all keys (`olk_` & `ows_`), resource scopes, TOFU SSH fingerprint verification, security guardrails, real-time Effective Access previews, and Dry-Run simulations.
+- **Standard MCP + OAuth 2.1 Direct Login**: Exposes `/mcp` (Streamable HTTP) with RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic Client Registration, CIMD, PKCE `S256`, and interactive browser consent (`/oauth/authorize`) so **ChatGPT Connectors, Antigravity, Claude, Cursor, and Codex** connect directly without copying static API keys — while remaining 100% compatible with existing `olk_` / `ows_` keys and `/api/v1/client/mcp`.
+- **Panel-Wide Outbound Proxy**: Built-in HTTP/HTTPS/SOCKS5/SOCKS5h/Shadowsocks (`ss://`) outbound proxy (`Settings → Identity → Panel Proxy` or `opslink.toml [proxy]`) with `no_proxy` bypass, per-subsystem toggles (GitHub, Cloud, SSO, Alerts, AI fallback, external MCP), live hot-reload, and locked-vault persistence.
+- **Single Authorization Plane**: One Access Center governs all OAuth AI clients and static keys (`olk_` & `ows_`), resource scopes, TOFU SSH fingerprint verification, security guardrails, real-time Effective Access previews, and Dry-Run simulations.
 
 ---
 
@@ -240,8 +242,8 @@ cargo test --locked
 ```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=3.3.0 \
-  -t utoptop/opslink:3.3.0 \
+  --build-arg VERSION=3.4.0 \
+  -t utoptop/opslink:3.4.0 \
   --push .
 ```
 

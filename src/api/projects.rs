@@ -293,22 +293,19 @@ async fn credential(st: &AppState, id: &str, required: Option<&str>) -> AppResul
 }
 
 fn client() -> AppResult<Client> {
-    static HTTP: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    if let Some(c) = HTTP.get() {
-        return Ok(c.clone());
-    }
-    let c = Client::builder()
+    let builder = Client::builder()
         .pool_max_idle_per_host(4)
         .pool_idle_timeout(Duration::from_secs(45))
         .user_agent("OpsLink-Projects")
         .redirect(Policy::none())
         .https_only(true)
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|_| network())?;
-    let _ = HTTP.set(c.clone());
-    Ok(c)
+        .timeout(Duration::from_secs(90));
+    let builder = crate::security::proxy::apply_to_builder(
+        builder,
+        crate::security::proxy::ProxyScope::Github,
+    )?;
+    builder.build().map_err(|_| network())
 }
 async fn limited(mut response: Response, max: usize) -> AppResult<Vec<u8>> {
     if !response.status().is_success() {

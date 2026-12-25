@@ -27,9 +27,15 @@ async fn validate(token: &str, team: &str, aud: &str) -> AppResult<()> {
         .as_ref()
         .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(300))
     {
-        let data = reqwest::Client::new()
+        let http = crate::security::proxy::apply_to_builder(
+            reqwest::Client::builder().timeout(Duration::from_secs(6)),
+            crate::security::proxy::ProxyScope::SsoAuth,
+        )
+        .map_err(|_| denied())?
+        .build()
+        .map_err(|_| denied())?;
+        let data = http
             .get(format!("{issuer}/cdn-cgi/access/certs"))
-            .timeout(Duration::from_secs(6))
             .send()
             .await
             .map_err(|_| denied())?
@@ -73,6 +79,15 @@ fn trusted_origin(req: &Request, public: Option<&str>) -> bool {
     let path = req.uri().path();
     if !path.starts_with("/api/") || path == "/api/v1/health" {
         return true;
+    }
+    // Standard MCP Bearer-only endpoint never authenticates via browser cookies.
+    if path == "/api/v1/client/mcp" {
+        if req.method() == axum::http::Method::OPTIONS {
+            return true;
+        }
+        if !req.headers().contains_key("cookie") {
+            return true;
+        }
     }
     // Callback transactions have independent state, cookie and PKCE checks.
     if req.method() == axum::http::Method::GET
@@ -267,7 +282,7 @@ pub async fn layer(req: Request, next: Next) -> Response {
     let uri_path = req.uri().path().to_owned();
     let api = uri_path.starts_with("/api/");
     let workspace = uri_path.starts_with("/api/v1/workspaces");
-    let is_mcp = uri_path == "/api/v1/client/mcp";
+    let is_mcp = uri_path == "/api/v1/client/mcp" || uri_path == "/mcp";
     let mut response = match authorize(&req).await {
         Ok(()) => next.run(req).await,
         Err(e) => e.into_response(),
@@ -289,7 +304,7 @@ pub async fn layer(req: Request, next: Next) -> Response {
         }
         .into_response();
     }
-    if api {
+    if api || is_mcp {
         let id = uuid::Uuid::new_v4().to_string();
         let status = response.status().as_u16();
         let us = started.elapsed().as_micros() as u64;

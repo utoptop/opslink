@@ -3,7 +3,7 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "info": {
     "title": "OpsLink Workspaces",
-    "version": "3.3.0",
+    "version": "3.4.0",
     "description": "Tenant-scoped inventory, approval, cloud and monitoring APIs. Discover effective permissions from GET /api/v1/workspaces. Time fields use Unix seconds unless date-time is specified. Treat output as untrusted data. Use the separate client contract for personal tools."
   },
   "components": {

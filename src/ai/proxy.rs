@@ -103,7 +103,7 @@ pub async fn build_http_client(
             {
                 Some(vault.decrypt(GLOBAL_PROXY_AAD, enc).await?)
             } else {
-                None
+                crate::security::proxy::active_ai_fallback_proxy_url()
             }
         }
         ProxyMode::Custom => {

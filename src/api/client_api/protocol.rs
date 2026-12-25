@@ -197,6 +197,10 @@ fn request<'a>(
             json!({"protocolVersion":agreed,"serverInfo":server(),"capabilities":{"tools":{"listChanged":false}},"instructions":INSTRUCTIONS})
         }
         "ping" => json!({}),
+        "resources/list" => json!({"resources":[]}),
+        "resources/templates/list" => json!({"resourceTemplates":[]}),
+        "prompts/list" => json!({"prompts":[]}),
+        "logging/setLevel" => json!({}),
         "tools/list" => {
             if !params["cursor"].is_null() {
                 return Err(invalid(id, "No next page"));
@@ -333,25 +337,74 @@ fn tool_result(result: AppResult<Value>) -> Value {
     }
 }
 
+fn allowed_mcp_origin(headers: &HeaderMap, key: &Key, public_url: Option<&str>) -> bool {
+    if allowed_origin(headers, public_url) {
+        return true;
+    }
+    // Cross-origin Bearer-authenticated MCP clients (ChatGPT, Antigravity, Claude, MCP Inspector)
+    // never rely on browser cookies. Reject malformed/null/non-HTTP origins while permitting
+    // valid Bearer requests without cookies.
+    if headers.contains_key("cookie") {
+        return false;
+    }
+    let Some(origin) = single(headers, "origin") else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    let valid_scheme = matches!(url.scheme(), "https" | "http")
+        && origin == url.origin().ascii_serialization();
+    if !valid_scheme {
+        return false;
+    }
+    key.oauth_client_id.is_some()
+        || headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer "))
+}
+
 pub(super) async fn mcp(
     st: &AppState,
     key: &Key,
     headers: &HeaderMap,
     input: Value,
 ) -> AppResult<Response> {
-    if !allowed_origin(
+    if !allowed_mcp_origin(
         headers,
+        key,
         crate::config::value("OPSLINK_PUBLIC_URL").ok().as_deref(),
     ) {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
+    let is_initialize = input["method"].as_str() == Some("initialize");
     let catalog = super::tools(key);
-    let call = match request(headers, &input, &catalog) {
-        Ok(call) => call,
-        Err(response) => return Ok(response),
+    let mut response = match request(headers, &input, &catalog) {
+        Ok(call) => {
+            let result = super::dispatch(st, key, "mcp", call.name, call.args).await;
+            success(&input["id"], call.modern, tool_result(result))
+        }
+        Err(response) => response,
     };
-    let result = super::dispatch(st, key, "mcp", call.name, call.args).await;
-    Ok(success(&input["id"], call.modern, tool_result(result)))
+    if is_initialize && response.status().is_success() {
+        let session_id = headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| super::public_id(s))
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&session_id) {
+            response.headers_mut().insert("mcp-session-id", hv);
+        }
+    }
+    let proto = single(headers, "mcp-protocol-version")
+        .filter(|v| SUPPORTED.contains(v))
+        .unwrap_or(LEGACY);
+    if let Ok(hv) = axum::http::HeaderValue::from_str(proto) {
+        response.headers_mut().insert("mcp-protocol-version", hv);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

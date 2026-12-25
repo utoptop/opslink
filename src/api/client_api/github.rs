@@ -78,22 +78,21 @@ fn http_client() -> AppResult<Client> {
             .build()
             .map_err(|_| AppError::Upstream("Failed to build GitHub test HTTP client".into()));
     }
-    static HTTP: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
-    if let Some(c) = HTTP.get() {
-        return Ok(c.clone());
-    }
-    let c = Client::builder()
+    let builder = Client::builder()
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(45))
         .user_agent("OpsLink-GitHub-Gateway")
         .redirect(Policy::none())
         .https_only(true)
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30));
+    let builder = crate::security::proxy::apply_to_builder(
+        builder,
+        crate::security::proxy::ProxyScope::Github,
+    )?;
+    builder
         .build()
-        .map_err(|_| AppError::Upstream("Failed to build GitHub HTTP client".into()))?;
-    let _ = HTTP.set(c.clone());
-    Ok(c)
+        .map_err(|_| AppError::Upstream("Failed to build GitHub HTTP client".into()))
 }
 
 pub(super) fn routes() -> Router<AppState> {
@@ -132,7 +131,7 @@ pub(super) async fn github_app_fingerprint(st: &AppState, account_id: &str) -> A
         .db
         .with_conn(|c| {
             Ok(c.query_row(
-                "SELECT value FROM app_settings WHERE key='project_github_app'",
+                "SELECT secret FROM github_registration WHERE id=1",
                 [],
                 |r| r.get(0),
             )
@@ -823,7 +822,7 @@ pub(crate) async fn verify_account_inner(
         let repos_res = raw_github_request(
             HttpMethod::GET,
             "/installation/repositories",
-            &[("per_page".into(), "10".into())],
+            &[("per_page".into(), "30".into())],
             None,
             &minted.token,
         )
@@ -1618,6 +1617,11 @@ pub(super) async fn tool_github_repos_list(
             Some((owner_filter.to_owned(), query_text.to_owned()))
         } else if !org.is_empty() && valid_github_segment(query_text) {
             Some((org.to_owned(), query_text.to_owned()))
+        } else if !grant.github_login.is_empty()
+            && valid_github_segment(&grant.github_login)
+            && valid_github_segment(query_text)
+        {
+            Some((grant.github_login.clone(), query_text.to_owned()))
         } else {
             None
         };
@@ -3038,6 +3042,551 @@ mod tests {
         .await;
         assert_eq!(st_dry_ok, StatusCode::OK);
         assert_eq!(dry_ok["decision"], json!("allow"));
+
+        Ok(())
+    }
+
+    async fn spawn_mock_github_app_server(
+        minted_token: String,
+        write_hits: Arc<AtomicUsize>,
+    ) -> String {
+        let app = Router::new().fallback(any(
+            move |method: Method, uri: axum::http::Uri, headers: HeaderMap| {
+                let tok = minted_token.clone();
+                let hits = write_hits.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let path = uri.path();
+                    let resp_headers = [
+                        ("x-ratelimit-remaining", "4990"),
+                        ("x-ratelimit-limit", "5000"),
+                    ];
+                    if method == Method::POST && path == "/app/installations/67890/access_tokens" {
+                        // Validate RS256 JWT header.payload.sig structure
+                        let jwt = auth.strip_prefix("Bearer ").unwrap_or("");
+                        if jwt.split('.').count() != 3 {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                resp_headers,
+                                Json(json!({"message": "Invalid App JWT"})),
+                            )
+                                .into_response();
+                        }
+                        return (
+                            StatusCode::CREATED,
+                            resp_headers,
+                            Json(json!({
+                                "token": tok,
+                                "expires_at": "2099-01-01T00:00:00Z",
+                                "permissions": {"contents": "write", "issues": "write", "metadata": "read"},
+                                "repository_selection": "selected"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if auth != format!("Bearer {tok}") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            resp_headers,
+                            Json(json!({"message": format!("Bad installation token: {tok}")})),
+                        )
+                            .into_response();
+                    }
+                    if method != Method::GET && method != Method::HEAD {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match (method.as_str(), path) {
+                        ("GET", "/installation/repositories") => (
+                            StatusCode::OK,
+                            resp_headers,
+                            Json(json!({
+                                "total_count": 1,
+                                "repositories": [{
+                                    "id": 2001,
+                                    "name": "ix-web",
+                                    "full_name": "utoptop/ix-web",
+                                    "owner": {"login": "utoptop", "type": "User"},
+                                    "private": true,
+                                    "visibility": "private",
+                                    "default_branch": "main",
+                                    "description": "Private ix-web via GitHub App",
+                                    "html_url": "https://github.com/utoptop/ix-web",
+                                    "language": "TypeScript",
+                                    "archived": false,
+                                    "disabled": false,
+                                    "pushed_at": "2026-12-22T00:00:00Z",
+                                    "updated_at": "2026-12-22T00:00:00Z"
+                                }]
+                            })),
+                        )
+                            .into_response(),
+                        ("GET", "/repos/utoptop/ix-web") => (
+                            StatusCode::OK,
+                            resp_headers,
+                            Json(json!({
+                                "id": 2001,
+                                "name": "ix-web",
+                                "full_name": "utoptop/ix-web",
+                                "owner": {"login": "utoptop", "type": "User"},
+                                "private": true,
+                                "visibility": "private",
+                                "default_branch": "main",
+                                "description": format!("Private ix-web (echo {tok})"),
+                                "html_url": "https://github.com/utoptop/ix-web",
+                                "language": "TypeScript",
+                                "size": 1024,
+                                "topics": ["ix-web"],
+                                "fork": false,
+                                "open_issues_count": 0,
+                                "created_at": "2025-06-01T00:00:00Z",
+                                "pushed_at": "2026-12-22T00:00:00Z",
+                                "updated_at": "2026-12-22T00:00:00Z"
+                            })),
+                        )
+                            .into_response(),
+                        ("GET", "/repos/utoptop/ix-web/branches") => (
+                            StatusCode::OK,
+                            resp_headers,
+                            Json(json!([{"name": "main", "commit": {"sha": "f00ba41234567890"}, "protected": true}])),
+                        )
+                            .into_response(),
+                        ("GET", "/repos/utoptop/ix-web/commits") => (
+                            StatusCode::OK,
+                            resp_headers,
+                            Json(json!([{
+                                "sha": "f00ba41234567890abcd",
+                                "commit": {
+                                    "message": "chore: deploy ix-web",
+                                    "author": {"name": "Kiran", "date": "2026-12-22T10:00:00Z"}
+                                },
+                                "author": {"login": "utoptop"}
+                            }])),
+                        )
+                            .into_response(),
+                        ("GET", "/repos/utoptop/ix-web/contents/package.json") => (
+                            StatusCode::OK,
+                            resp_headers,
+                            Json(json!({
+                                "type": "file",
+                                "name": "package.json",
+                                "path": "package.json",
+                                "sha": "cafe1234",
+                                "size": 21,
+                                "encoding": "base64",
+                                "content": B64_STD.encode(b"{\"name\":\"ix-web\"}\n")
+                            })),
+                        )
+                            .into_response(),
+                        ("POST", "/repos/utoptop/ix-web/issues") => (
+                            StatusCode::CREATED,
+                            resp_headers,
+                            Json(json!({"id": 901, "number": 12, "title": "App write ok"})),
+                        )
+                            .into_response(),
+                        _ => (
+                            StatusCode::NOT_FOUND,
+                            resp_headers,
+                            Json(json!({"message": "Not Found"})),
+                        )
+                            .into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn github_app_old_db_v26_upgrade_existing_key_unattended_rw_and_revoke() -> AppResult<()> {
+        let rsa_out = std::process::Command::new("openssl")
+            .args(["genrsa", "2048"])
+            .output()
+            .expect("openssl genrsa available");
+        assert!(rsa_out.status.success());
+        let app_pem = String::from_utf8(rsa_out.stdout).unwrap();
+        let minted_tok = "ghs_AppInstallTokenSecretValue1234567890abcdef".to_owned();
+        let write_hits = Arc::new(AtomicUsize::new(0));
+        let mock_url = spawn_mock_github_app_server(minted_tok.clone(), write_hits.clone()).await;
+        let _gh_guard = lock_test_github_api_base(mock_url).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("opslink.db");
+        let key_file = dir.path().join("unattended.key");
+        let raw_secret: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(3));
+        std::fs::write(&key_file, raw_secret).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let _key_guard = crate::security::unattended::lock_test_key_file(key_file.clone()).await;
+
+        // 1. Seed a genuine OLD v26 database (pre-3.3.0: no github_account_meta, no access_key_github_grants, no app_settings)
+        let mut cfg = crate::config::Config::from_env();
+        cfg.data_dir = data_dir.clone();
+        let legacy_olk = "olk_existingkey33000000000000000000000000000000";
+        assert_eq!(legacy_olk.len(), 47);
+        let legacy_digest = hash_session_token(legacy_olk);
+        let gh_app_key_id = "app-12345-67890-aabbccdd";
+        {
+            let old_db = Database::open_at_version(&db_path, 26)?;
+            let old_st = AppState::new(cfg.clone(), old_db.clone());
+            old_st
+                .vault
+                .setup(&old_db, Zeroizing::new("legacy-passphrase-331".into()))
+                .await?;
+            let enc_host_pw = old_st.vault.encrypt(b"host:h-prod:password", "ssh-pw-prod").await?;
+            let cf_aad = json!(["opslink-cloud-v1","personal","cf-prod","default","cloudflare","",[],null]).to_string();
+            let cf_enc = old_st
+                .vault
+                .encrypt(cf_aad.as_bytes(), &json!({"token":"cf-secret-prod-999999"}).to_string())
+                .await?;
+            let reg_json = json!({
+                "app_id": "12345",
+                "slug": "opslink-prod-app",
+                "client_id": "Iv23liTestClientId",
+                "client_secret": "test-client-secret-xyz",
+                "private_key": app_pem,
+            })
+            .to_string();
+            let reg_cipher = old_st
+                .vault
+                .encrypt(b"opslink:github-app:registration:v1", &reg_json)
+                .await?;
+            let inst_cipher = old_st
+                .vault
+                .encrypt(
+                    key_aad(gh_app_key_id).as_bytes(),
+                    &json!({"app_id": "12345", "installation": 67890}).to_string(),
+                )
+                .await?;
+
+            let digest_seed = legacy_digest.clone();
+            old_db
+                .with_conn(move |c| {
+                    c.execute_batch(
+                        "INSERT OR IGNORE INTO users(username,role,password) VALUES('admin','admin','$argon2id$v=19$m=19456,t=2,p=1$stub$stub');
+                         INSERT OR IGNORE INTO ws_members(ws,username,role,group_ids) VALUES('personal','admin','owner','[]');",
+                    )?;
+                    c.execute(
+                        "INSERT INTO settings(key, value) VALUES('legacy.flag', 'keep-me')",
+                        [],
+                    )?;
+                    c.execute(
+                        "INSERT INTO ai_settings(id, encrypted_global_proxy_url, updated_at) VALUES(1, NULL, '2026-01-01T00:00:00Z')",
+                        [],
+                    )?;
+                    c.execute(
+                        "INSERT INTO hosts(id,name,hostname,port,username,auth_type,encrypted_password,tags,notes,created_at,updated_at) \
+                         VALUES('h-prod','Prod Host','10.10.0.1',22,'root','password',?,'[\"prod\"]','','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                        [enc_host_pw],
+                    )?;
+                    c.execute(
+                        "INSERT INTO known_hosts(hostname,port,algorithm,fingerprint,first_seen_at,last_seen_at) \
+                         VALUES('10.10.0.1',22,'ssh-ed25519','SHA256:prodHostVerifiedFingerprint12345','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                        [],
+                    )?;
+                    c.execute(
+                        "INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,encrypted,enabled,status) \
+                         VALUES('personal','cf-prod','default','Prod CF','cloudflare','',?,1,'synced')",
+                        [cf_enc],
+                    )?;
+                    c.execute(
+                        "INSERT INTO github_registration(id, secret) VALUES(1, ?)",
+                        [reg_cipher],
+                    )?;
+                    c.execute(
+                        "INSERT INTO project_keys(id, kind, label, ciphertext, verified) \
+                         VALUES(?, 'github', 'GitHub App · @utoptop', ?, unixepoch())",
+                        params![gh_app_key_id, inst_cipher],
+                    )?;
+                    c.execute(
+                        "INSERT INTO client_keys(id,owner,name,digest,hint,scopes,direct,expires) \
+                         VALUES('k-existing','admin','Existing AI Key',?,'olk_exist00','[\"monitor\",\"cloud.read\"]',1,unixepoch()+7200)",
+                        [digest_seed],
+                    )?;
+                    c.execute("INSERT INTO client_targets VALUES('k-existing','h-prod')", [])?;
+                    c.execute(
+                        "INSERT INTO client_access(key_id,host_tags,tools,actions,priority,disabled,serial,version) \
+                         VALUES('k-existing','[]','[]','{}',1,0,1,1)",
+                        [],
+                    )?;
+                    c.execute(
+                        "INSERT INTO access_key_profiles(key_kind,key_id,workspace_id,note,run_mode,host_preset,host_roles_json,cloud_scope_mode,guardrails_json) \
+                         VALUES('client','k-existing','personal','pre-upgrade','unattended','readonly','{\"h-prod\":{\"preset\":\"readonly\",\"tools\":[]}}','explicit','{}')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+        }
+
+        // 2. Open with normal Database::open -> auto-migrates v26 -> v27 -> v28 -> v29 non-destructively!
+        let db = Database::open(&db_path)?;
+        db.with_conn(move |c| {
+            let ver: i64 = c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
+            assert_eq!(ver, 29);
+            // Existing settings & ai_settings preserved intact
+            let flag: String = c.query_row("SELECT value FROM settings WHERE key='legacy.flag'", [], |r| r.get(0))?;
+            assert_eq!(flag, "keep-me");
+            let ai_exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM ai_settings WHERE id=1)", [], |r| r.get(0))?;
+            assert!(ai_exists);
+            // v28 backfilled github_account_meta for pre-existing GitHub App installation
+            let (ak, login): (String, String) = c.query_row(
+                "SELECT auth_kind, github_login FROM github_account_meta WHERE account_id=?",
+                [gh_app_key_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(ak, "github_app");
+            assert_eq!(login, "utoptop");
+            Ok(())
+        })
+        .await?;
+
+        let st = AppState::new(cfg.clone(), db.clone());
+        st.vault
+            .verify_and_unlock(&db, Zeroizing::new("legacy-passphrase-331".into()))
+            .await?;
+        let cookie = setup_admin_session(&st).await;
+        let app = crate::build_router(st.clone());
+
+        // 3. Edit the EXISTING API key to add the GitHub App installation in unattended mode alongside SSH + Cloud!
+        //    Previously this failed with HTTP 500: "no such table: app_settings".
+        let (st_save, _, save_val) = http_json(
+            &app,
+            Method::PUT,
+            "/api/v1/access-center/keys/client/k-existing",
+            Some(&cookie),
+            None,
+            Some(json!({
+                "version": 1,
+                "name": "Existing AI Key",
+                "workspace_id": "personal",
+                "run_mode": "unattended",
+                "host_ids": ["h-prod"],
+                "host_preset": "readonly",
+                "host_roles": {"h-prod": {"preset": "readonly", "tools": []}},
+                "cloud_grants": [{"account_id": "cf-prod", "permission_preset": "read"}],
+                "github_grants": [{"account_id": gh_app_key_id, "permission_preset": "read"}]
+            })),
+        )
+        .await;
+        assert_eq!(st_save, StatusCode::OK, "saving existing key with GitHub App failed: {save_val}");
+        assert_eq!(save_val["ssh_grants_count"], json!(1));
+        assert_eq!(save_val["cloud_grants_count"], json!(1));
+        assert_eq!(save_val["github_grants_count"], json!(1));
+
+        // 4. Existing API key immediately discovers all 4 GitHub tools + existing SSH & cloud tools via MCP!
+        let (st_mcp_l, hdr_mcp_l, mcp_l) = http_json(
+            &app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(legacy_olk),
+            Some(json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})),
+        )
+        .await;
+        assert_eq!(st_mcp_l, StatusCode::OK);
+        assert_strict_jsonrpc_mcp(&mcp_l, &hdr_mcp_l, false);
+        let tool_names: Vec<&str> = mcp_l["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for required in [
+            "hosts_list",
+            "cloud_accounts_list",
+            "cloud_api_call",
+            "github_accounts_list",
+            "github_repos_list",
+            "github_repo_get",
+            "github_api_call",
+        ] {
+            assert!(tool_names.contains(&required), "missing {required} in {tool_names:?}");
+        }
+
+        // 5. Lock vault & cold-restart AppState -> verify unattended GitHub App mints JWT + queries private ix-web!
+        st.vault.lock().await;
+        let restarted_db = Database::open(&db_path)?;
+        let restarted_st = AppState::new(cfg.clone(), restarted_db);
+        assert!(!restarted_st.vault.is_unlocked().await);
+        let restarted_app = crate::build_router(restarted_st.clone());
+
+        let (st_list, _, list_val) = http_json(
+            &restarted_app,
+            Method::POST,
+            "/api/v1/client/tools/github_repos_list",
+            None,
+            Some(legacy_olk),
+            Some(json!({"query": "ix-web", "visibility": "private"})),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "locked unattended github_app repos_list: {list_val}");
+        assert_eq!(list_val["auth_kind"], json!("github_app"));
+        assert_eq!(list_val["repos"][0]["full_name"], json!("utoptop/ix-web"));
+        assert_eq!(list_val["repos"][0]["private"], json!(true));
+        assert!(!list_val.to_string().contains(&minted_tok));
+        assert!(!list_val.to_string().contains("PRIVATE KEY"));
+
+        let (st_get, hdr_get, get_val) = http_json(
+            &restarted_app,
+            Method::POST,
+            "/api/v1/client/mcp",
+            None,
+            Some(legacy_olk),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "github_repo_get",
+                    "arguments": {
+                        "owner": "utoptop",
+                        "repo": "ix-web",
+                        "include": ["metadata", "branches", "commits", "contents"],
+                        "path": "package.json"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        assert_strict_jsonrpc_mcp(&get_val, &hdr_get, false);
+        assert_eq!(get_val["result"]["structuredContent"]["metadata"]["private"], json!(true));
+        assert_eq!(get_val["result"]["structuredContent"]["branches"][0]["name"], json!("main"));
+        assert_eq!(get_val["result"]["structuredContent"]["contents"]["text"], json!("{\"name\":\"ix-web\"}\n"));
+        assert!(!get_val.to_string().contains(&minted_tok));
+
+        // Read-only key cannot write while locked
+        let (st_ro_w, _, ro_w_val) = http_json(
+            &restarted_app,
+            Method::POST,
+            "/api/v1/client/tools/github_api_call",
+            None,
+            Some(legacy_olk),
+            Some(json!({"method": "POST", "path": "/repos/utoptop/ix-web/issues", "body": {"title": "denied"}})),
+        )
+        .await;
+        assert_eq!(st_ro_w, StatusCode::FORBIDDEN);
+        assert_eq!(ro_w_val["code"], json!("CLIENT_SCOPE"));
+        assert_eq!(write_hits.load(Ordering::SeqCst), 0);
+
+        // 6. Unlock -> upgrade existing key to read_write -> lock -> verify real write succeeds while vault is locked!
+        restarted_st
+            .vault
+            .verify_and_unlock(&restarted_st.db, Zeroizing::new("legacy-passphrase-331".into()))
+            .await?;
+        let cookie2 = setup_admin_session(&restarted_st).await;
+        let (st_up, _, up_val) = http_json(
+            &restarted_app,
+            Method::PUT,
+            "/api/v1/access-center/keys/client/k-existing",
+            Some(&cookie2),
+            None,
+            Some(json!({
+                "version": 2,
+                "name": "Existing AI Key",
+                "workspace_id": "personal",
+                "run_mode": "unattended",
+                "host_ids": ["h-prod"],
+                "host_preset": "readonly",
+                "host_roles": {"h-prod": {"preset": "readonly", "tools": []}},
+                "cloud_grants": [{"account_id": "cf-prod", "permission_preset": "read"}],
+                "github_grants": [{"account_id": gh_app_key_id, "permission_preset": "read_write"}]
+            })),
+        )
+        .await;
+        assert_eq!(st_up, StatusCode::OK, "upgrade existing key to read_write: {up_val}");
+
+        restarted_st.vault.lock().await;
+        let (st_rw_ok, _, rw_ok_val) = http_json(
+            &restarted_app,
+            Method::POST,
+            "/api/v1/client/tools/github_api_call",
+            None,
+            Some(legacy_olk),
+            Some(json!({"method": "POST", "path": "/repos/utoptop/ix-web/issues", "body": {"title": "App write ok"}})),
+        )
+        .await;
+        assert_eq!(st_rw_ok, StatusCode::OK, "locked unattended write failed: {rw_ok_val}");
+        assert_eq!(rw_ok_val["http_status"], json!(201));
+        assert_eq!(write_hits.load(Ordering::SeqCst), 1);
+
+        // 7. Verify github_registration update trigger invalidates stale app-% sealed grants
+        restarted_st
+            .db
+            .with_conn(|c| {
+                c.execute("UPDATE github_registration SET secret = secret || 'x' WHERE id=1", [])?;
+                let sealed_cnt: i64 = c.query_row(
+                    "SELECT count(*) FROM access_key_github_grants WHERE key_id='k-existing' AND sealed IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(sealed_cnt, 0, "github_registration rotation must invalidate sealed app-% grants");
+                Ok(())
+            })
+            .await?;
+
+        // 8. Unlock -> revoke GitHub grant from existing key -> verify github_* vanish immediately while SSH + Cloud stay intact!
+        restarted_st
+            .vault
+            .verify_and_unlock(&restarted_st.db, Zeroizing::new("legacy-passphrase-331".into()))
+            .await?;
+        let cookie3 = setup_admin_session(&restarted_st).await;
+        let (st_rev, _, rev_val) = http_json(
+            &restarted_app,
+            Method::PUT,
+            "/api/v1/access-center/keys/client/k-existing",
+            Some(&cookie3),
+            None,
+            Some(json!({
+                "version": 3,
+                "name": "Existing AI Key",
+                "workspace_id": "personal",
+                "run_mode": "unattended",
+                "host_ids": ["h-prod"],
+                "host_preset": "readonly",
+                "host_roles": {"h-prod": {"preset": "readonly", "tools": []}},
+                "cloud_grants": [{"account_id": "cf-prod", "permission_preset": "read"}],
+                "github_grants": []
+            })),
+        )
+        .await;
+        assert_eq!(st_rev, StatusCode::OK, "revoke github grant: {rev_val}");
+        assert_eq!(rev_val["ssh_grants_count"], json!(1));
+        assert_eq!(rev_val["cloud_grants_count"], json!(1));
+        assert_eq!(rev_val["github_grants_count"], json!(0));
+
+        let (st_after, _, after_tools) = http_json(
+            &restarted_app,
+            Method::GET,
+            "/api/v1/client/tools",
+            None,
+            Some(legacy_olk),
+            None,
+        )
+        .await;
+        assert_eq!(st_after, StatusCode::OK);
+        let after_names: Vec<&str> = after_tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(after_names.contains(&"hosts_list"), "SSH host tool must remain intact");
+        assert!(after_names.contains(&"cloud_accounts_list"), "Cloud tool must remain intact");
+        assert!(!after_names.iter().any(|n| n.starts_with("github_")), "GitHub tools must vanish immediately: {after_names:?}");
 
         Ok(())
     }

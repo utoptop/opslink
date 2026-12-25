@@ -154,22 +154,34 @@ export function Advanced({
         </Data>
       )}
       {(page === 'network' || page === 'security') && (
-        <Data load={api.getLanAllowlist}>
-          {({ policy }, reload) => (
-            <Editor
-              save={async (f) => {
-                await api.saveLanAllowlist(lines(value(f, 'addresses')));
-                saved();
-                reload();
-              }}
-            >
-              <label>
-                {zh ? '内网白名单，每行一个地址' : 'LAN allowlist, one address per line'}
-                <textarea name="addresses" rows={6} defaultValue={policy.entries.join('\n')} />
-              </label>
-            </Editor>
-          )}
-        </Data>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="aia-line" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="aia-flex">
+              <strong>{zh ? '面板出站代理（GitHub / 云商 / SSO / AI 全局默认回退）' : 'Panel Outbound Proxy (GitHub / Cloud / SSO / AI fallback)'}</strong>
+              <small>
+                {zh
+                  ? '可在左侧「设置 → 账号与安全 → 网络代理」中为整个面板配置 HTTP/HTTPS/SOCKS5/Shadowsocks 代理、No Proxy 白名单与连通性测试，无需重启且锁库后依然生效。'
+                  : 'Configure panel-wide HTTP/HTTPS/SOCKS5/Shadowsocks proxy, No Proxy bypass, and connectivity tests under Settings → Identity → Panel Proxy.'}
+              </small>
+            </div>
+          </div>
+          <Data load={api.getLanAllowlist}>
+            {({ policy }, reload) => (
+              <Editor
+                save={async (f) => {
+                  await api.saveLanAllowlist(lines(value(f, 'addresses')));
+                  saved();
+                  reload();
+                }}
+              >
+                <label>
+                  {zh ? '内网白名单，每行一个地址' : 'LAN allowlist, one address per line'}
+                  <textarea name="addresses" rows={6} defaultValue={policy.entries.join('\n')} />
+                </label>
+              </Editor>
+            )}
+          </Data>
+        </div>
       )}
       {page === 'memory' && (
         <Data load={api.getUserPreferences}>

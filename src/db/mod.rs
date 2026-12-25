@@ -51,8 +51,26 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_at_version(path: &Path, target: i64) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                AppError::Internal(format!(
+                    "failed to create data dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let conn = Connection::open(path)?;
+        Self::migrate(&conn, target)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            pg: None,
+        })
+    }
+
     fn configure_and_migrate(conn: &Connection) -> AppResult<()> {
-        Self::migrate(conn, 27)
+        Self::migrate(conn, 29)
     }
 
     fn migrate(conn: &Connection, target: i64) -> AppResult<()> {
@@ -561,6 +579,24 @@ impl Database {
                 return Err(AppError::Internal("v27 migration foreign key violation".into()));
             }
             tx.execute("INSERT INTO schema_migrations VALUES(27,?1)", [Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+        }
+        if current_version < 28 && target >= 28 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("v28.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(AppError::Internal("v28 migration foreign key violation".into()));
+            }
+            tx.execute("INSERT INTO schema_migrations VALUES(28,?1)", [Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+        }
+        if current_version < 29 && target >= 29 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("v29.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(AppError::Internal("v29 migration foreign key violation".into()));
+            }
+            tx.execute("INSERT INTO schema_migrations VALUES(29,?1)", [Utc::now().to_rfc3339()])?;
             tx.commit()?;
         }
         Ok(())

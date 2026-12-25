@@ -99,6 +99,15 @@ pub fn api_router() -> Router<AppState> {
             "/hosts/{id}/docker/containers/{container_id}/action",
             post(monitor::docker_action),
         )
+        .route(
+            "/settings/proxy",
+            get(crate::security::proxy::get_settings)
+                .put(crate::security::proxy::update_settings),
+        )
+        .route(
+            "/settings/proxy/test",
+            post(crate::security::proxy::test_settings),
+        )
         // AI Proxy, Providers, Streaming Copilot, L1 Proposals & Audit Logs
         .route(
             "/ai/settings",

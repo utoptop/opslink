@@ -139,9 +139,15 @@ async fn verify_challenge(req: &Credentials) -> AppResult<()> {
         if req.challenge.is_empty() || req.challenge.len() > 2048 {
             return Err(denied());
         }
-        let resp = reqwest::Client::new()
+        let http = crate::security::proxy::apply_to_builder(
+            reqwest::Client::builder().timeout(Duration::from_secs(8)),
+            crate::security::proxy::ProxyScope::SsoAuth,
+        )
+        .map_err(|_| denied())?
+        .build()
+        .map_err(|_| denied())?;
+        let resp = http
             .post("https://challenges.cloudflare.com/turnstile/v0/siteverify")
-            .timeout(Duration::from_secs(8))
             .json(&json!({"secret":secret,"response":req.challenge}))
             .send()
             .await

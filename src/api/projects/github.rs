@@ -630,6 +630,20 @@ async fn store(
              ON CONFLICT(id) DO UPDATE SET label=excluded.label,ciphertext=excluded.ciphertext,
              version=version+1,updated=unixepoch(),verified=unixepoch() RETURNING version",
             params![id,label,ciphertext],|r|r.get::<_,i64>(0))?;
+        tx.execute(
+            "INSERT INTO github_account_meta(account_id,auth_kind,github_login,installation_id,app_id,repository_selection,verified_at,updated_at)
+             VALUES(?,'github_app',?,?,?,?,unixepoch(),unixepoch())
+             ON CONFLICT(account_id) DO UPDATE SET
+               auth_kind='github_app',
+               github_login=excluded.github_login,
+               installation_id=excluded.installation_id,
+               app_id=excluded.app_id,
+               repository_selection=excluded.repository_selection,
+               last_error=NULL,
+               verified_at=unixepoch(),
+               updated_at=unixepoch()",
+            params![id, installation.login, installation.id as i64, app_id.to_string(), installation.selection],
+        )?;
         audit(&tx,"github.install",&id,&actor.username)?;
         tx.commit()?;
         Ok((id,version))

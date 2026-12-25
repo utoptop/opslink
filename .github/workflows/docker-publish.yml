@@ -1,0 +1,279 @@
+name: Build and Publish Docker Image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - 'README.md'
+      - 'CHANGELOG.md'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      tag_override:
+        description: 'Optional extra image tag (e.g. 3.4.0-rc1)'
+        required: false
+        default: ''
+      push_latest:
+        description: 'Also update the :latest tag'
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  prepare:
+    name: Resolve Version & Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      minor: ${{ steps.meta.outputs.minor }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      push_latest: ${{ steps.meta.outputs.push_latest }}
+      tag_override: ${{ steps.meta.outputs.tag_override }}
+      ghcr_repo: ${{ steps.meta.outputs.ghcr_repo }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute version and tags
+        id: meta
+        run: |
+          CARGO_VER=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -n 1)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="${CARGO_VER}"
+          fi
+          MINOR=$(echo "${VERSION}" | awk -F. '{if (NF>=2) print $1"."$2; else print $1}')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OWNER_LOWER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          GHCR_REPO="ghcr.io/${OWNER_LOWER}/opslink"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            PUSH_LATEST="${{ inputs.push_latest }}"
+            TAG_OVERRIDE="${{ inputs.tag_override }}"
+          elif [[ "${VERSION}" == *-* ]]; then
+            PUSH_LATEST="false"
+            TAG_OVERRIDE=""
+          else
+            PUSH_LATEST="true"
+            TAG_OVERRIDE=""
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "minor=${MINOR}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "push_latest=${PUSH_LATEST}" >> "$GITHUB_OUTPUT"
+          echo "tag_override=${TAG_OVERRIDE}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_repo=${GHCR_REPO}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check optional Docker Hub credentials
+        id: dh
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "repo=${DOCKERHUB_USERNAME}/opslink" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "repo=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to Docker Hub (if configured)
+        if: steps.dh.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Determine target image repositories
+        id: targets
+        run: |
+          REPOS="${{ needs.prepare.outputs.ghcr_repo }}"
+          if [[ "${{ steps.dh.outputs.enabled }}" == "true" ]]; then
+            REPOS="${REPOS},docker.io/${{ steps.dh.outputs.repo }}"
+          fi
+          echo "repos=${REPOS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push platform image by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            SOURCE_URL=https://github.com/${{ github.repository }}
+            CARGO_BUILD_JOBS=4
+          cache-from: type=gha,scope=opslink-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=opslink-${{ matrix.arch }}
+          outputs: type=image,"name=${{ steps.targets.outputs.repos }}",push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export platform digest
+        run: |
+          mkdir -p /tmp/digests
+          DIGEST="${{ steps.push.outputs.digest }}"
+          echo "${DIGEST}" > "/tmp/digests/${{ matrix.arch }}.txt"
+          echo "Built ${{ matrix.platform }} digest: ${DIGEST}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}.txt
+          retention-days: 1
+
+  merge:
+    name: Create Multi-Arch Manifest & Tag
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check optional Docker Hub credentials
+        id: dh
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "repo=docker.io/${DOCKERHUB_USERNAME}/opslink" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "repo=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to Docker Hub (if configured)
+        if: steps.dh.outputs.enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Assemble and push multi-arch manifests
+        env:
+          GHCR_REPO: ${{ needs.prepare.outputs.ghcr_repo }}
+          DH_ENABLED: ${{ steps.dh.outputs.enabled }}
+          DH_REPO: ${{ steps.dh.outputs.repo }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MINOR: ${{ needs.prepare.outputs.minor }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          PUSH_LATEST: ${{ needs.prepare.outputs.push_latest }}
+          TAG_OVERRIDE: ${{ needs.prepare.outputs.tag_override }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST=$(cat /tmp/digests/amd64.txt | tr -d '[:space:]')
+          ARM64_DIGEST=$(cat /tmp/digests/arm64.txt | tr -d '[:space:]')
+
+          publish_manifest() {
+            local REPO="$1"
+            local TAG_ARGS=(
+              -t "${REPO}:${VERSION}"
+              -t "${REPO}:sha-${SHORT_SHA}"
+            )
+            if [[ "${MINOR}" != "${VERSION}" ]]; then
+              TAG_ARGS+=(-t "${REPO}:${MINOR}")
+            fi
+            if [[ "${PUSH_LATEST}" == "true" ]]; then
+              TAG_ARGS+=(-t "${REPO}:latest")
+            fi
+            if [[ -n "${TAG_OVERRIDE}" ]]; then
+              TAG_ARGS+=(-t "${REPO}:${TAG_OVERRIDE}")
+            fi
+
+            docker buildx imagetools create "${TAG_ARGS[@]}" \
+              "${REPO}@${AMD64_DIGEST}" \
+              "${REPO}@${ARM64_DIGEST}"
+
+            docker buildx imagetools inspect "${REPO}:${VERSION}"
+          }
+
+          publish_manifest "${GHCR_REPO}"
+
+          {
+            echo "## OpsLink Multi-Arch Docker Image Published"
+            echo ""
+            echo "- **Version**: \`${VERSION}\`"
+            echo "- **Commit**: \`${SHORT_SHA}\`"
+            echo "- **linux/amd64**: \`${AMD64_DIGEST}\`"
+            echo "- **linux/arm64**: \`${ARM64_DIGEST}\`"
+            echo ""
+            echo "### GHCR"
+            echo "\`\`\`bash"
+            echo "docker pull ${GHCR_REPO}:${VERSION}"
+            if [[ "${PUSH_LATEST}" == "true" ]]; then
+              echo "docker pull ${GHCR_REPO}:latest"
+            fi
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${DH_ENABLED}" == "true" ]]; then
+            publish_manifest "${DH_REPO}"
+            {
+              echo "### Docker Hub"
+              echo "\`\`\`bash"
+              echo "docker pull ${DH_REPO#docker.io/}:${VERSION}"
+              if [[ "${PUSH_LATEST}" == "true" ]]; then
+                echo "docker pull ${DH_REPO#docker.io/}:latest"
+              fi
+              echo "\`\`\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "> **Note**: Docker Hub push skipped (add repository secrets \`DOCKERHUB_USERNAME\` and \`DOCKERHUB_TOKEN\` to automatically dual-publish to Docker Hub)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

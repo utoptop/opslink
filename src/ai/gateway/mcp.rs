@@ -269,10 +269,14 @@ pub async fn test_and_discover_mcp_server(state: &AppState, id: &str) -> AppResu
     };
     validate_outbound_url(&state.db, &base_url, true, "mcp_discover").await?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs.clamp(5, 60) as u64))
-        .build()
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let client = crate::security::proxy::apply_to_builder_async(
+        state,
+        reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs.clamp(5, 60) as u64)),
+        crate::security::proxy::ProxyScope::McpExternal,
+    )
+    .await?
+    .build()
+    .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let mut req = client.post(&base_url).json(&json!({
         "jsonrpc": "2.0",

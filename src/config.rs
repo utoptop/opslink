@@ -173,6 +173,9 @@ fn field(section: &str, name: &str) -> Option<(String, Kind)> {
         }
         ("unattended", "enabled") => ("OPSLINK_UNATTENDED_ENABLED", Flag),
         ("unattended", "key_file") => ("OPSLINK_UNATTENDED_KEY_FILE", Text),
+        ("proxy", "mode") => ("OPSLINK_PROXY_MODE", Text),
+        ("proxy", "url") => ("OPSLINK_PROXY_URL", Text),
+        ("proxy", "no_proxy") => ("OPSLINK_NO_PROXY", Text),
         ("backup", "key") => ("OPSLINK_BACKUP_KEY", Text),
         ("diagnostics", "enabled") => ("OPSLINK_DIAGNOSTICS", Flag),
         ("diagnostics", "targets") => ("OPSLINK_DIAGNOSTIC_TARGETS", Object),
@@ -217,6 +220,7 @@ fn parse(source: &str) -> anyhow::Result<Settings> {
                     | "github"
                     | "google"
                     | "unattended"
+                    | "proxy"
                     | "backup"
                     | "agent"
                     | "cloudflare"

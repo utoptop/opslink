@@ -18,6 +18,7 @@ use crate::state::AppState;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .merge(api::client_api::oauth::public_routes())
         .nest("/api/v1", api::api_router())
         .fallback(assets::static_handler)
         .layer(axum::middleware::from_fn(security::access::layer))

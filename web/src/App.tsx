@@ -41,6 +41,9 @@ const AiAdminCenter = lazy(() =>
 );
 const AccessCenter = lazy(() => import('./components/AccessCenter'));
 const ApprovalCenter = lazy(() => import('./components/ApprovalCenter'));
+const OAuthConsent = lazy(() =>
+  import('./components/OAuthConsent').then((m) => ({ default: m.OAuthConsent })),
+);
 import { QuickSwitch } from './components/QuickSwitch';
 import type { FleetSession } from './components/useFleetData';
 import { ThemeLangSwitcher } from './components/ThemeLangSwitcher';
@@ -56,6 +59,9 @@ export function App() {
   const { t, locale } = useI18n();
   const zh = locale === 'zh';
   const [finder, setFinder] = useState<'switch' | 0 | 1 | null>(null);
+  const [oauthConsentActive, setOAuthConsentActive] = useState(
+    () => window.location.pathname === '/oauth/authorize',
+  );
   const [readOnly, setReadOnly] = useState(
     () => new URLSearchParams(location.search).get('sso') === 'readonly',
   );
@@ -776,6 +782,20 @@ export function App() {
     );
   if (!authStatus.initialized || !authStatus.authenticated || !authStatus.vault_unlocked) {
     return <AuthGate monitor={() => setReadOnly(true)} status={authStatus} onStatusChange={setAuthStatus} />;
+  }
+
+  if (oauthConsentActive) {
+    return (
+      <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
+        <OAuthConsent
+          username={authStatus.username}
+          onExitToConsole={() => {
+            history.replaceState(history.state, '', '/');
+            setOAuthConsentActive(false);
+          }}
+        />
+      </Suspense>
+    );
   }
 
   const titles: Record<WorkspaceMode, string> = {

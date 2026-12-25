@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -14,6 +15,7 @@ import {
   GitBranch,
   History,
   KeyRound,
+  Link2,
   Lock,
   Play,
   Plus,
@@ -24,6 +26,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
   Unlock,
   XCircle,
@@ -171,12 +174,52 @@ type HostGrantState = {
   fingerprint_status: 'verified' | 'unverified' | 'changed';
 };
 
+type KeyOAuthSummary = {
+  client_id: string;
+  client_name: string;
+  brand: string;
+  active_sessions: number;
+  last_used_at: number | null;
+};
+
+type OAuthClientItem = {
+  client_id: string;
+  client_name: string;
+  brand: string;
+  redirect_uris: string[];
+  token_endpoint_auth_method: string;
+  registration_source: 'dcr' | 'manual' | 'cimd';
+  client_uri: string;
+  scope: string;
+  created_at: number;
+  last_used_at: number | null;
+  active_sessions: number;
+  linked_keys: number;
+};
+
+type OAuthOverview = {
+  issuer: string;
+  public_url_configured: boolean;
+  public_url_is_https: boolean;
+  mcp_path: string;
+  legacy_mcp_path: string;
+  authorization_path: string;
+  token_path: string;
+  registration_path: string;
+  revocation_path: string;
+  protected_resource_metadata_path: string;
+  authorization_server_metadata_path: string;
+  active_sessions_count: number;
+  clients: OAuthClientItem[];
+};
+
 type AccessKeyItem = {
   kind: 'client' | 'workspace';
   id: string;
   name: string;
   note: string;
   hint: string;
+  oauth?: KeyOAuthSummary | null;
   workspace_id: string;
   workspace_name: string;
   service_id: string | null;
@@ -225,6 +268,7 @@ type OverviewPayload = {
     ready: boolean;
     reason: string | null;
   };
+  oauth?: OAuthOverview;
   workspaces: WorkspaceItem[];
   hosts: HostItem[];
   cloud_accounts: CloudAccountItem[];
@@ -410,12 +454,33 @@ function serializeDraft(d: FormDraft): string {
         .map(([k, v]) => [k, { preset: v.preset, tools: [...v.tools].sort() }]),
     ),
     cloud_grants: Object.fromEntries(
-      Object.entries(d.cloud_grants).sort(([a], [b]) => a.localeCompare(b)),
+      Object.entries(d.cloud_grants)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => [
+          k,
+          {
+            account_id: v.account_id,
+            permission_preset: v.permission_preset,
+            allow_read: v.allow_read,
+            allow_write: v.allow_write,
+            allow_delete: v.allow_delete,
+          },
+        ]),
     ),
     github_grants: Object.fromEntries(
       Object.entries(d.github_grants)
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([k, v]) => [k, { ...v, repo_allowlist: [...(v.repo_allowlist || [])].sort() }]),
+        .map(([k, v]) => [
+          k,
+          {
+            account_id: v.account_id,
+            permission_preset: v.permission_preset,
+            allow_read: v.allow_read,
+            allow_write: v.allow_write,
+            allow_delete: v.allow_delete,
+            repo_allowlist: [...(v.repo_allowlist || [])].sort(),
+          },
+        ]),
     ),
   });
 }
@@ -450,12 +515,26 @@ export default function AccessCenter({
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [topTab, setTopTab] = useState<'keys' | 'approvals' | 'calls'>('keys');
+  const [topTab, setTopTab] = useState<'keys' | 'oauth' | 'approvals' | 'calls'>('keys');
 
   // List filters
   const [search, setSearch] = useState('');
   const [wsFilter, setWsFilter] = useState(initialWorkspaceId);
   const [statusFilter, setStatusFilter] = useState('');
+  const [authSourceFilter, setAuthSourceFilter] = useState<'all' | 'oauth' | 'apikey'>('all');
+
+  // OAuth quick-connect guide & manual OAuth client registration
+  const [mcpGuideOpen, setMcpGuideOpen] = useState(false);
+  const [oauthModalOpen, setOauthModalOpen] = useState(false);
+  const [oauthClientName, setOauthClientName] = useState('');
+  const [oauthRedirectUris, setOauthRedirectUris] = useState('');
+  const [oauthAuthMethod, setOauthAuthMethod] = useState<'client_secret_post' | 'none' | 'client_secret_basic'>('client_secret_post');
+  const [oauthSaving, setOauthSaving] = useState(false);
+  const [issuedOAuthApp, setIssuedOAuthApp] = useState<{
+    client_id: string;
+    client_secret: string | null;
+    client_name: string;
+  } | null>(null);
 
   // Selection & draft state
   const [selectedRef, setSelectedRef] = useState<{ kind: 'client' | 'workspace'; id: string } | 'new' | null>(null);
@@ -642,13 +721,25 @@ export default function AccessCenter({
     return data.keys.filter((k) => {
       if (wsFilter && k.workspace_id !== wsFilter) return false;
       if (statusFilter && k.status !== statusFilter) return false;
+      if (authSourceFilter === 'oauth' && !k.oauth) return false;
+      if (authSourceFilter === 'apikey' && Boolean(k.oauth)) return false;
       if (q) {
-        const hay = [k.name, k.note, k.hint, k.workspace_name, k.run_mode, ...k.scopes].join(' ').toLowerCase();
+        const hay = [
+          k.name,
+          k.note,
+          k.hint,
+          k.workspace_name,
+          k.run_mode,
+          k.oauth?.client_name || '',
+          ...k.scopes,
+        ]
+          .join(' ')
+          .toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [data, search, wsFilter, statusFilter]);
+  }, [data, search, wsFilter, statusFilter, authSourceFilter]);
 
   // Hosts & Cloud Accounts available in the draft's selected workspace
   const workspaceHosts = useMemo(() => {
@@ -1342,6 +1433,11 @@ export default function AccessCenter({
         <pre className="ac-code-pre" dir="ltr">
           {copyableSnippet}
         </pre>
+        {snippet.tip && (
+          <small style={{ color: 'var(--text-muted)', fontSize: 'var(--font-xs)', lineHeight: 1.45 }}>
+            {snippet.tip}
+          </small>
+        )}
         {issuedToken && snippet.text.includes('Bearer YOUR_OPSLINK_KEY') && (
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--font-xs)', cursor: 'pointer' }}>
             <input
@@ -1604,7 +1700,15 @@ export default function AccessCenter({
               onClick={() => setTopTab('keys')}
             >
               <KeyRound size={14} />
-              {t('客户端密钥', 'Access keys')} ({data?.keys.length ?? 0})
+              {t('客户端授权', 'Access Keys')} ({data?.keys.length ?? 0})
+            </button>
+            <button
+              type="button"
+              aria-pressed={topTab === 'oauth'}
+              onClick={() => setTopTab('oauth')}
+            >
+              <Bot size={14} />
+              {t('OAuth 应用', 'OAuth Apps')} ({data?.oauth?.clients.length ?? 0})
             </button>
             <button
               type="button"
@@ -1657,6 +1761,49 @@ export default function AccessCenter({
         </div>
       </header>
 
+      {/* Standard MCP + OAuth 2.1 Quick-Connect Banner */}
+      {topTab === 'keys' && data && (
+        <div className="ac-mcp-banner">
+          <div className="ac-mcp-banner-main">
+            <StatusBadge tone="info" dot={false} label="Standard MCP · OAuth 2.1" />
+            <span className="ac-mcp-url-pill" dir="ltr">
+              <Link2 size={13} />
+              {(data.origin || location.origin).replace(/\/$/, '')}/mcp
+            </span>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={copiedId === 'mcp-url' ? <Check size={13} /> : <Copy size={13} />}
+              onClick={() =>
+                void copyText(
+                  'mcp-url',
+                  `${(data.origin || location.origin).replace(/\/$/, '')}/mcp`,
+                )
+              }
+            >
+              {copiedId === 'mcp-url' ? t('已复制 MCP 地址', 'Copied MCP URL') : t('复制 MCP 地址', 'Copy MCP URL')}
+            </Button>
+            {!data.oauth?.public_url_is_https && (
+              <StatusBadge
+                tone="warning"
+                dot={false}
+                label={t('云端客户端需配置 HTTPS public_url', 'Set HTTPS public_url for cloud clients')}
+              />
+            )}
+          </div>
+          <div className="ui-inline-md">
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={<Sparkles size={13} />}
+              onClick={() => setMcpGuideOpen(true)}
+            >
+              {t('ChatGPT / Antigravity / Claude 直连指南', 'ChatGPT / Antigravity / Claude Connect Guide')}
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Newly Issued Token One-time Banner */}
       {issuedToken && (
         <div className="ac-issued-banner" role="status">
@@ -1699,7 +1846,231 @@ export default function AccessCenter({
         </div>
       )}
 
-      {topTab === 'approvals' ? (
+      {topTab === 'oauth' ? (
+        <div className="ac-scroll" style={{ padding: 18 }}>
+          <div className="ac-oauth-wrap">
+            {issuedOAuthApp && (
+              <div className="ac-issued-banner" style={{ margin: 0 }} role="status">
+                <div className="ui-inline-md">
+                  <ShieldCheck size={17} className="ui-text-success" />
+                  <strong className="ui-text-sm">
+                    {t(
+                      `已注册 OAuth 客户端「${issuedOAuthApp.client_name}」（Client Secret 仅显示一次）：`,
+                      `Registered OAuth client "${issuedOAuthApp.client_name}" (Client Secret shown once):`,
+                    )}
+                  </strong>
+                </div>
+                <div className="ac-issued-token" dir="ltr">
+                  <span>
+                    client_id: {issuedOAuthApp.client_id}
+                    {issuedOAuthApp.client_secret ? `  |  client_secret: ${issuedOAuthApp.client_secret}` : ''}
+                  </span>
+                </div>
+                <div className="ui-inline">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={copiedId === 'oauth-id' ? <Check size={13} /> : <Copy size={13} />}
+                    onClick={() => void copyText('oauth-id', issuedOAuthApp.client_id)}
+                  >
+                    {t('复制 ID', 'Copy ID')}
+                  </Button>
+                  {issuedOAuthApp.client_secret && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={copiedId === 'oauth-sec' ? <Check size={13} /> : <Copy size={13} />}
+                      onClick={() => void copyText('oauth-sec', issuedOAuthApp.client_secret || '')}
+                    >
+                      {t('复制 Secret', 'Copy Secret')}
+                    </Button>
+                  )}
+                  <Button size="sm" variant="ghost" onClick={() => setIssuedOAuthApp(null)}>
+                    {t('关闭', 'Dismiss')}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <section className="ac-card">
+              <div className="ac-card-head">
+                <h2 className="ac-card-title">
+                  <Bot size={16} />
+                  {t('标准 MCP OAuth 2.1 发现端点', 'Standard MCP OAuth 2.1 Discovery Endpoints')}
+                </h2>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Plus size={14} />}
+                  onClick={() => {
+                    setOauthClientName('');
+                    setOauthRedirectUris('');
+                    setOauthAuthMethod('client_secret_post');
+                    setOauthModalOpen(true);
+                  }}
+                >
+                  {t('手动注册 OAuth 客户端', 'Register OAuth Client')}
+                </Button>
+              </div>
+              <p className="ac-subtitle" style={{ margin: 0 }}>
+                {t(
+                  'ChatGPT Connectors、Antigravity、Claude、Cursor、Codex 等支持标准 MCP 规范的客户端只需填写 MCP 地址，将通过下方 RFC 9728 / 8414 / 7591 端点自动完成注册、PKCE 登录与授权。',
+                  'Standards-compliant clients (ChatGPT Connectors, Antigravity, Claude, Cursor, Codex) only need the MCP URL and auto-discover OAuth 2.1 + PKCE via RFC 9728 / 8414 / 7591.',
+                )}
+              </p>
+              <div className="ac-oauth-endpoints">
+                {(
+                  [
+                    ['mcp', t('标准 MCP 端点 (Streamable HTTP)', 'Standard MCP Endpoint'), '/mcp'],
+                    ['prm', 'RFC 9728 Protected Resource Metadata', '/.well-known/oauth-protected-resource/mcp'],
+                    ['asm', 'RFC 8414 Authorization Server Metadata', '/.well-known/oauth-authorization-server'],
+                    ['authz', t('浏览器登录授权端点', 'Authorization Endpoint'), '/oauth/authorize'],
+                    ['token', t('令牌签发与刷新端点', 'Token Endpoint'), '/oauth/token'],
+                    ['dcr', 'RFC 7591 Dynamic Client Registration', '/oauth/register'],
+                  ] as const
+                ).map(([key, label, path]) => {
+                  const fullUrl = `${(data?.origin || location.origin).replace(/\/$/, '')}${path}`;
+                  return (
+                    <div key={key} className="ac-oauth-endpoint-item">
+                      <small>{label}</small>
+                      <div className="ac-oauth-endpoint-row">
+                        <code dir="ltr">{fullUrl}</code>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={copiedId === `ep-${key}` ? <Check size={12} /> : <Copy size={12} />}
+                          onClick={() => void copyText(`ep-${key}`, fullUrl)}
+                        >
+                          {copiedId === `ep-${key}` ? t('已复制', 'Copied') : t('复制', 'Copy')}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            <section className="ac-card">
+              <div className="ac-card-head">
+                <h2 className="ac-card-title">
+                  <ShieldCheck size={16} />
+                  {t('已连接 / 已注册的 OAuth AI 客户端', 'Connected & Registered OAuth AI Clients')} ({data?.oauth?.clients.length ?? 0})
+                </h2>
+                <StatusBadge
+                  tone="info"
+                  dot={false}
+                  label={t(
+                    `活跃令牌会话：${data?.oauth?.active_sessions_count ?? 0}`,
+                    `Active sessions: ${data?.oauth?.active_sessions_count ?? 0}`,
+                  )}
+                />
+              </div>
+              {!(data?.oauth?.clients.length) ? (
+                <EmptyState
+                  icon={<Bot size={20} />}
+                  title={t('暂无 OAuth AI 客户端连接', 'No OAuth AI clients connected yet')}
+                  description={t(
+                    '在 ChatGPT、Antigravity、Claude 或 Cursor 中粘贴上方 /mcp 地址并发起连接，登录授权后将自动显示在这里。',
+                    'Paste the /mcp URL above into ChatGPT, Antigravity, Claude, or Cursor and sign in to connect.',
+                  )}
+                  actions={
+                    <Button size="sm" variant="secondary" onClick={() => setMcpGuideOpen(true)}>
+                      {t('查看连接步骤', 'View Connect Guide')}
+                    </Button>
+                  }
+                />
+              ) : (
+                <div className="ac-oauth-grid">
+                  {(data?.oauth?.clients || []).map((c) => (
+                    <div key={c.client_id} className="ac-oauth-client-card">
+                      <div className="ac-key-row-top">
+                        <strong style={{ fontSize: 'var(--font-md)' }}>{c.client_name}</strong>
+                        <StatusBadge
+                          tone={c.active_sessions > 0 ? 'success' : 'neutral'}
+                          label={
+                            c.active_sessions > 0
+                              ? t(`${c.active_sessions} 活跃会话`, `${c.active_sessions} active`)
+                              : t('无活跃会话', 'Idle')
+                          }
+                        />
+                      </div>
+                      <div className="ac-key-badges">
+                        <span className="ac-mono-chip">{c.registration_source.toUpperCase()}</span>
+                        <span className="ac-mono-chip">{c.token_endpoint_auth_method}</span>
+                        <span className="ac-mono-chip" dir="ltr">
+                          {c.client_id.slice(0, 18)}…
+                        </span>
+                      </div>
+                      <div className="ac-oauth-uris">
+                        {c.redirect_uris.map((u, idx) => (
+                          <code key={idx} dir="ltr">
+                            {u}
+                          </code>
+                        ))}
+                      </div>
+                      <div className="ac-key-meta">
+                        <span>{t('创建：', 'Created: ')}{fmtDate(c.created_at)}</span>
+                        <span>{t('最近使用：', 'Last used: ')}{fmtDate(c.last_used_at)}</span>
+                      </div>
+                      <div className="ui-inline-md" style={{ marginTop: 2 }}>
+                        {c.active_sessions > 0 && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() =>
+                              setConfirmDlg({
+                                title: t(`吊销「${c.client_name}」的全部 OAuth 会话`, `Revoke OAuth sessions for "${c.client_name}"`),
+                                impacts: [
+                                  t(`该客户端当前 ${c.active_sessions} 个访问令牌和刷新令牌将立即失效`, `${c.active_sessions} active access & refresh token(s) will stop working immediately`),
+                                  t('客户端需重新走浏览器授权流程才能再次连接', 'The client must re-authorize in browser to reconnect'),
+                                ],
+                                confirmLabel: t('确认吊销', 'Revoke'),
+                                onConfirm: async () => {
+                                  await request(`/access-center/oauth/clients/${encodeURIComponent(c.client_id)}/revoke-tokens`, {
+                                    method: 'POST',
+                                  });
+                                  toast.push(t('已吊销 OAuth 会话', 'OAuth sessions revoked'), 'success');
+                                  await fetchOverview(true);
+                                },
+                              })
+                            }
+                          >
+                            {t('吊销会话', 'Revoke sessions')}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          icon={<Trash2 size={13} />}
+                          onClick={() =>
+                            setConfirmDlg({
+                              title: t(`删除 OAuth 客户端「${c.client_name}」`, `Delete OAuth client "${c.client_name}"`),
+                              impacts: [
+                                t('将同时吊销该客户端全部活跃 OAuth 令牌', 'All active OAuth tokens for this client will be revoked'),
+                                t('已关联的 Access Key 本身不受删除影响', 'Underlying Access Key records remain in Access Center'),
+                              ],
+                              confirmLabel: t('确认删除', 'Delete'),
+                              onConfirm: async () => {
+                                await request(`/access-center/oauth/clients/${encodeURIComponent(c.client_id)}`, {
+                                  method: 'DELETE',
+                                });
+                                toast.push(t('已删除 OAuth 客户端', 'OAuth client deleted'), 'success');
+                                await fetchOverview(true);
+                              },
+                            })
+                          }
+                        >
+                          {t('删除', 'Delete')}
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      ) : topTab === 'approvals' ? (
         <div className="ac-scroll" style={{ padding: 18 }}>
           <Approvals
             rows={data?.requests || []}
@@ -1778,6 +2149,16 @@ export default function AccessCenter({
                   <option value="expired">{t('已过期', 'Expired')}</option>
                 </Select>
               </div>
+              <Select
+                selectSize="sm"
+                aria-label={t('按连接方式筛选', 'Filter by connection type')}
+                value={authSourceFilter}
+                onChange={(e) => setAuthSourceFilter(e.target.value as 'all' | 'oauth' | 'apikey')}
+              >
+                <option value="all">{t('全部认证方式（OAuth + API Key）', 'All auth types (OAuth + API Key)')}</option>
+                <option value="oauth">{t('仅 OAuth AI 客户端直连', 'OAuth AI clients only')}</option>
+                <option value="apikey">{t('仅静态 API Key', 'Static API keys only')}</option>
+              </Select>
             </div>
 
             <div className="ac-scroll">
@@ -1840,6 +2221,13 @@ export default function AccessCenter({
                         />
                       </div>
                       <div className="ac-key-badges">
+                        {k.oauth && (
+                          <StatusBadge
+                            tone="success"
+                            dot={false}
+                            label={`OAuth · ${k.oauth.client_name}`}
+                          />
+                        )}
                         <StatusBadge
                           tone={k.run_mode === 'unattended' ? 'info' : 'neutral'}
                           dot={false}
@@ -2036,6 +2424,54 @@ export default function AccessCenter({
                     />
                   </FormField>
                 </div>
+
+                {selectedKey?.oauth && (
+                  <div className="ac-oauth-session-strip">
+                    <div className="ui-inline-md" style={{ flexWrap: 'wrap' }}>
+                      <Bot size={15} />
+                      <strong className="ui-text-sm">
+                        {t(
+                          `已通过 OAuth 2.1 直连「${selectedKey.oauth.client_name}」`,
+                          `Connected via OAuth 2.1 ("${selectedKey.oauth.client_name}")`,
+                        )}
+                      </strong>
+                      <StatusBadge
+                        tone="success"
+                        dot={false}
+                        label={t(
+                          `${selectedKey.oauth.active_sessions} 个活跃令牌`,
+                          `${selectedKey.oauth.active_sessions} active token(s)`,
+                        )}
+                      />
+                      <small className="ui-text-muted">
+                        {t('下方权限改动立即对该 OAuth 客户端生效，无需重新登录', 'Permission edits below apply immediately without re-login')}
+                      </small>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() =>
+                        setConfirmDlg({
+                          title: t(`吊销「${selectedKey.name}」的 OAuth 令牌`, `Revoke OAuth tokens for "${selectedKey.name}"`),
+                          impacts: [
+                            t('关联的 ChatGPT / Antigravity / AI 客户端需重新登录授权', 'Connected AI clients must re-authorize via browser'),
+                            t('本密钥的权限配置与静态 API Key 仍将保留', 'Key policy and static API key remain intact'),
+                          ],
+                          confirmLabel: t('吊销 OAuth 会话', 'Revoke OAuth'),
+                          onConfirm: async () => {
+                            await request(`/access-center/oauth/keys/${encodeURIComponent(selectedKey.id)}/revoke-tokens`, {
+                              method: 'POST',
+                            });
+                            toast.push(t('已吊销该密钥的全部 OAuth 会话', 'OAuth sessions revoked'), 'success');
+                            await fetchOverview(true);
+                          },
+                        })
+                      }
+                    >
+                      {t('吊销 OAuth 会话', 'Revoke OAuth')}
+                    </Button>
+                  </div>
+                )}
 
                 {selectedKey && (
                   <div className="ac-lifecycle-row">
@@ -3170,6 +3606,154 @@ key_file = "/etc/opslink/unattended.key"`}
             </div>
           </>
         )}
+      </Modal>
+
+      {/* Standard MCP Quick-Connect Guide Modal */}
+      <Modal
+        open={mcpGuideOpen}
+        onClose={() => setMcpGuideOpen(false)}
+        title={t('标准 MCP 直连指南（免手动填密钥）', 'Standard MCP Direct Connect Guide (OAuth 2.1)')}
+      >
+        <div className="ac-quick-guide-list">
+          <div className="ac-oauth-endpoint-item">
+            <small>{t('复制此标准 MCP 地址并粘贴到任意支持 OAuth 2.1 的 AI 客户端', 'Paste this standard MCP URL into any OAuth 2.1 MCP client')}</small>
+            <div className="ac-oauth-endpoint-row">
+              <code dir="ltr">{(data?.origin || location.origin).replace(/\/$/, '')}/mcp</code>
+              <Button
+                size="sm"
+                variant="primary"
+                icon={copiedId === 'guide-mcp' ? <Check size={12} /> : <Copy size={12} />}
+                onClick={() =>
+                  void copyText(
+                    'guide-mcp',
+                    `${(data?.origin || location.origin).replace(/\/$/, '')}/mcp`,
+                  )
+                }
+              >
+                {copiedId === 'guide-mcp' ? t('已复制', 'Copied') : t('复制', 'Copy')}
+              </Button>
+            </div>
+          </div>
+
+          <div className="ac-quick-guide-item">
+            <strong>ChatGPT (Connectors / Apps)</strong>
+            <p>
+              {t(
+                '打开 ChatGPT → 设置 → Connectors / Apps（开发者模式）→ 添加自定义 MCP 连接器，填入上方 HTTPS /mcp 地址，认证选择 OAuth。点击连接后浏览器将打开 OpsLink 登录与权限勾选页，确认后即直连。',
+                'Open ChatGPT → Settings → Connectors / Apps → Add custom MCP connector, paste the HTTPS /mcp URL, choose OAuth, and approve permissions in the OpsLink consent screen.',
+              )}
+            </p>
+          </div>
+
+          <div className="ac-quick-guide-item">
+            <strong>Antigravity / Cursor / Claude / Codex</strong>
+            <p>
+              {t(
+                '在客户端 MCP 设置中新增远程服务器并填写上方 /mcp 地址（无需填写 API Key）。发起连接时客户端通过 RFC 9728 / 8414 / 7591 自动注册并弹出 OpsLink 授权页；批准后可在「授权中心」随时增减主机/云/GitHub 权限且实时生效。',
+                'Add a remote MCP server pointing to /mcp without hardcoding an API key. The client auto-registers via RFC 9728/8414/7591 + PKCE and opens OpsLink to approve access.',
+              )}
+            </p>
+          </div>
+
+          <div className="ac-quick-guide-item">
+            <strong>{t('后台独立运行（锁库后持续可用）', 'Unattended Mode (Works When Vault Locked)')}</strong>
+            <p>
+              {t(
+                '在浏览器授权确认页选择「后台独立运行」后，OAuth 令牌自动刷新与已授权主机/云/GitHub 调用在关闭网页、锁库或重启容器后均可无缝持续工作。',
+                'Choose "Unattended" on the consent page so OAuth token refresh and authorized SSH/Cloud/GitHub calls keep working after closing the browser or container restarts.',
+              )}
+            </p>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Manual OAuth Client Registration Modal */}
+      <Modal
+        open={oauthModalOpen}
+        onClose={() => !oauthSaving && setOauthModalOpen(false)}
+        title={t('手动注册 OAuth 客户端', 'Register OAuth Client Manually')}
+        footer={
+          <div className="ui-inline-md">
+            <Button size="sm" variant="ghost" disabled={oauthSaving} onClick={() => setOauthModalOpen(false)}>
+              {t('取消', 'Cancel')}
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              loading={oauthSaving}
+              onClick={async () => {
+                const uris = oauthRedirectUris
+                  .split(/\r?\n/)
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                if (!oauthClientName.trim() || !uris.length) {
+                  toast.push(t('请填写客户端名称和至少一个 Redirect URI', 'Enter client name and at least one Redirect URI'), 'danger');
+                  return;
+                }
+                setOauthSaving(true);
+                try {
+                  const res = await request<{
+                    client_id: string;
+                    client_secret: string | null;
+                    client_name: string;
+                  }>('/access-center/oauth/clients', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      client_name: oauthClientName.trim(),
+                      redirect_uris: uris,
+                      token_endpoint_auth_method: oauthAuthMethod,
+                    }),
+                  });
+                  setIssuedOAuthApp(res);
+                  setOauthModalOpen(false);
+                  toast.push(t('OAuth 客户端已注册', 'OAuth client registered'), 'success');
+                  await fetchOverview(true);
+                } catch (err) {
+                  toast.push(err instanceof Error ? err.message : String(err), 'danger');
+                } finally {
+                  setOauthSaving(false);
+                }
+              }}
+            >
+              {t('创建客户端', 'Register')}
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <FormField label={t('客户端名称', 'Client name')} required>
+            <Input
+              value={oauthClientName}
+              onChange={(e) => setOauthClientName(e.target.value)}
+              placeholder="e.g. Custom GPT / Internal Plugin"
+            />
+          </FormField>
+          <FormField
+            label={t('回调地址 Redirect URIs（每行一个）', 'Redirect URIs (one per line)')}
+            hint={t('支持 https://、http://localhost/... 或桌面端协议（如 antigravity://、cursor://）', 'Supports https://, http://localhost/..., or custom desktop URI schemes')}
+            required
+          >
+            <textarea
+              className="ui-textarea"
+              rows={3}
+              value={oauthRedirectUris}
+              onChange={(e) => setOauthRedirectUris(e.target.value)}
+              placeholder="https://chatgpt.com/connector_platform_oauth_redirect"
+            />
+          </FormField>
+          <FormField label={t('令牌端点认证方式', 'Token endpoint auth method')}>
+            <Select
+              value={oauthAuthMethod}
+              onChange={(e) =>
+                setOauthAuthMethod(e.target.value as 'client_secret_post' | 'none' | 'client_secret_basic')
+              }
+            >
+              <option value="client_secret_post">client_secret_post ({t('生成 Client Secret', 'Issues Client Secret')})</option>
+              <option value="client_secret_basic">client_secret_basic (HTTP Basic Auth)</option>
+              <option value="none">none ({t('公开客户端 · 强制 PKCE S256', 'Public client · PKCE S256 required')})</option>
+            </Select>
+          </FormField>
+        </div>
       </Modal>
 
       {/* Unified Confirm Modal */}

@@ -392,12 +392,16 @@ async fn inspect(
         let model = env("OPSLINK_INSPECT_MODEL")
             .ok_or_else(|| AppError::BadRequest("Set inspection.model in opslink.toml".into()))?;
         (
-            reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(45))
-                .build()
-                .map_err(|_| AppError::Internal("Inspection client".into()))?,
+            crate::security::proxy::apply_to_builder_async(
+                st,
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(45)),
+                crate::security::proxy::ProxyScope::AiFallback,
+            )
+            .await?
+            .build()
+            .map_err(|_| AppError::Internal("Inspection client".into()))?,
             key,
             base,
             model,
@@ -550,11 +554,16 @@ fn channels() -> Vec<(&'static str, String)> {
         .collect()
 }
 async fn notify(st: &AppState, duration: i64) -> AppResult<()> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| AppError::Internal("HTTP".into()))?;
+    let client = crate::security::proxy::apply_to_builder_async(
+        st,
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none()),
+        crate::security::proxy::ProxyScope::Notifications,
+    )
+    .await?
+    .build()
+    .map_err(|_| AppError::Internal("HTTP".into()))?;
     for (channel, url) in channels() {
         let items=st.db.with_conn(move|c|{
         let mut q=c.prepare("SELECT i.id,h.name,i.message,i.resolved_at IS NOT NULL FROM monitor_incidents i JOIN hosts h ON h.id=i.host_id LEFT JOIN alerts_sent a ON a.id=i.id AND a.channel=?

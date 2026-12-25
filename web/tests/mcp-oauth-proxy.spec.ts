@@ -1,0 +1,409 @@
+import { test, expect, type Page } from '@playwright/test';
+
+const NOW = Math.floor(Date.now() / 1000);
+
+async function installCommonMocks(page: Page) {
+  await page.addInitScript(() => {
+    localStorage.setItem('aegis.locale', 'zh');
+    localStorage.setItem('aegis.theme', 'obsidian');
+  });
+
+  await page.route('**/api/v1/**', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const method = req.method();
+
+    if (path === '/api/v1/auth/status') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          initialized: true,
+          managed: true,
+          authenticated: true,
+          vault_unlocked: true,
+          username: 'admin',
+          role: 'admin',
+          seconds_until_auto_lock: 1800,
+        }),
+      });
+    }
+    if (path === '/api/v1/hosts') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([
+          {
+            id: 'h-1',
+            name: 'prod-node-1',
+            hostname: '10.0.0.10',
+            port: 22,
+            username: 'ops',
+            auth_type: 'private_key',
+            has_password: false,
+            has_private_key: true,
+            has_passphrase: false,
+            jump_host_id: null,
+            tags: ['prod'],
+            notes: '',
+            connected: false,
+            active_channels: 0,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]),
+      });
+    }
+    if (path === '/api/v1/snippets' || path === '/api/v1/monitor/incidents' || path === '/api/v1/ai/proposals') {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+    }
+    if (path === '/api/v1/monitor/fleet') {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ hosts: [] }) });
+    }
+    if (path === '/api/v1/auth/users') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([{ username: 'admin', role: 'admin', mfa: true, disabled: false }]),
+      });
+    }
+    if (path === '/api/v1/auth/methods') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ totp: true, linked: [], providers: { google: false, github: false } }),
+      });
+    }
+    if (path === '/api/v1/ops/reviews') {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [] }) });
+    }
+    if (path === '/api/v1/workspaces/plans') {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ items: [] }) });
+    }
+    if (path === '/api/v1/access-center/overview') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          version: '3.4.0',
+          origin: 'https://ops.example.com',
+          server_time: NOW,
+          vault_unlocked: true,
+          unattended: { configured: true, ready: true, reason: null },
+          oauth: {
+            issuer: 'https://ops.example.com',
+            public_url_configured: true,
+            public_url_is_https: true,
+            mcp_path: '/mcp',
+            legacy_mcp_path: '/api/v1/client/mcp',
+            authorization_path: '/oauth/authorize',
+            token_path: '/oauth/token',
+            registration_path: '/oauth/register',
+            revocation_path: '/oauth/revoke',
+            protected_resource_metadata_path: '/.well-known/oauth-protected-resource/mcp',
+            authorization_server_metadata_path: '/.well-known/oauth-authorization-server',
+            active_sessions_count: 1,
+            clients: [
+              {
+                client_id: 'omc_antigravity_001',
+                client_name: 'Antigravity IDE',
+                brand: 'antigravity',
+                redirect_uris: ['antigravity://oauth/callback'],
+                token_endpoint_auth_method: 'none',
+                registration_source: 'dcr',
+                client_uri: '',
+                scope: 'mcp:tools',
+                created_at: NOW - 3600,
+                last_used_at: NOW - 30,
+                active_sessions: 1,
+                linked_keys: 1,
+              },
+            ],
+          },
+          workspaces: [{ id: 'personal', name: 'Personal', kind: 'personal', organization: '', groups: [] }],
+          hosts: [
+            {
+              id: 'h-1',
+              name: 'prod-node-1',
+              hostname: '10.0.0.10',
+              port: 22,
+              username: 'ops',
+              tags: ['prod'],
+              jump_host_id: null,
+              workspace_ids: ['personal'],
+              workspace_groups: { personal: 'default' },
+              known_host_algorithm: 'ssh-ed25519',
+              known_host_fingerprint: 'SHA256:verifiedFp12345678',
+              fingerprint_status: 'verified',
+            },
+          ],
+          cloud_accounts: [],
+          github_accounts: [],
+          tool_catalog: [
+            { name: 'hosts_list', scope: '', category: 'host', uses_ssh: false, mutating: false, description: 'List hosts' },
+          ],
+          host_presets: {
+            readonly: { label_zh: '只读监控', label_en: 'Read-only', tools: ['hosts_list'] },
+            standard: { label_zh: '标准运维', label_en: 'Standard Ops', tools: ['hosts_list'] },
+            full: { label_zh: '完整执行', label_en: 'Full Execution', tools: ['hosts_list'] },
+          },
+          keys: [
+            {
+              kind: 'client',
+              id: 'k-oauth-1',
+              name: 'Antigravity IDE · MCP',
+              note: 'OAuth 2.1',
+              hint: 'olk_ag12',
+              oauth: {
+                client_id: 'omc_antigravity_001',
+                client_name: 'Antigravity IDE',
+                brand: 'antigravity',
+                active_sessions: 1,
+                last_used_at: NOW - 30,
+              },
+              workspace_id: 'personal',
+              workspace_name: 'Personal',
+              service_id: null,
+              service_name: null,
+              run_mode: 'unattended',
+              has_profile: true,
+              status: 'active',
+              disabled: false,
+              revoked: null,
+              created: NOW - 3600,
+              expires: NOW + 86400 * 90,
+              last_used: NOW - 30,
+              version: 1,
+              previous_until: null,
+              previous_hint: null,
+              turbo_until: null,
+              direct: true,
+              priority: 1,
+              scopes: ['monitor'],
+              host_ids: ['h-1'],
+              host_tags: [],
+              tools: [],
+              actions: {},
+              effective_tools: ['hosts_list'],
+              host_preset: 'readonly',
+              host_roles: { 'h-1': { preset: 'readonly', tools: [] } },
+              host_grants: {},
+              cloud_scope_mode: 'explicit',
+              cloud_grants: [],
+              github_grants: [],
+              guardrails: { delete_cloud: 'approval', force_container: 'approval', dangerous_shell: 'approval' },
+              workspace_permissions: [],
+              workspace_group_ids: [],
+              authorized_host_count: 1,
+              authorized_cloud_count: 0,
+              authorized_github_count: 0,
+            },
+          ],
+          requests: [],
+        }),
+      });
+    }
+    if (path === '/api/v1/access-center/oauth/clients' && method === 'POST') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          client_id: 'omc_manual_999',
+          client_secret: 'oms_secret_xyz',
+          client_name: 'ChatGPT Custom',
+          redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+          token_endpoint_auth_method: 'client_secret_post',
+          registration_source: 'manual',
+          created_at: NOW,
+        }),
+      });
+    }
+    if (path === '/api/v1/oauth/authorize/inspect' && method === 'POST') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          client: {
+            client_id: 'omc_chatgpt_1',
+            client_name: 'ChatGPT',
+            brand: 'chatgpt',
+            registration_source: 'dcr',
+            token_endpoint_auth_method: 'none',
+            redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+            client_uri: '',
+            logo_uri: '',
+            requested_scope: 'mcp:tools',
+            resource: 'https://ops.example.com/mcp',
+            pkce_enabled: true,
+          },
+          overview: {
+            unattended: { configured: true, ready: true, reason: null },
+            workspaces: [{ id: 'personal', name: 'Personal', kind: 'personal', organization: '' }],
+            hosts: [
+              {
+                id: 'h-1',
+                name: 'prod-node-1',
+                hostname: '10.0.0.10',
+                port: 22,
+                workspace_ids: ['personal'],
+                fingerprint_status: 'verified',
+              },
+            ],
+            cloud_accounts: [],
+            github_accounts: [],
+            keys: [],
+          },
+        }),
+      });
+    }
+    if (path === '/api/v1/oauth/authorize/decision' && method === 'POST') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          approved: true,
+          key_id: 'k-new-1',
+          redirect_to: '#authorized-ok',
+        }),
+      });
+    }
+    if (path === '/api/v1/settings/proxy' && method === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          mode: 'env',
+          effective_mode: 'direct',
+          has_proxy: false,
+          proxy_masked: null,
+          env_proxy_masked: null,
+          config_source: 'direct',
+          no_proxy: 'localhost,127.0.0.1,::1',
+          apply_to: {
+            github: true,
+            cloud: true,
+            sso_auth: true,
+            notifications: true,
+            ai_fallback: true,
+            mcp_external: true,
+          },
+          updated_at: null,
+        }),
+      });
+    }
+    if (path === '/api/v1/settings/proxy' && method === 'PUT') {
+      const body = req.postDataJSON() as Record<string, unknown>;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          mode: body.mode || 'custom',
+          effective_mode: body.mode === 'direct' ? 'direct' : 'custom',
+          has_proxy: body.mode !== 'direct',
+          proxy_masked: body.mode === 'direct' ? null : 'socks5h://127.0.0.1:1080',
+          env_proxy_masked: null,
+          config_source: body.mode === 'direct' ? 'panel_direct' : 'panel',
+          no_proxy: (body.no_proxy as string) || 'localhost,127.0.0.1,::1',
+          apply_to: body.apply_to,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+    }
+    if (path === '/api/v1/settings/proxy/test' && method === 'POST') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          latency_ms: 42,
+          status_code: 200,
+          target_url: 'https://api.github.com/zen',
+          masked_proxy: 'socks5h://127.0.0.1:1080',
+          bypassed_by_no_proxy: false,
+          message: 'Connected (HTTP 200)',
+        }),
+      });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  });
+}
+
+test('Access Center displays standard MCP quick-connect bar, OAuth apps tab, and manual registration', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await installCommonMocks(page);
+
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await page.goto('/');
+  await page.getByRole('button', { name: '授权中心' }).click();
+
+  // Standard MCP quick-connect banner visible
+  await expect(page.getByText('https://ops.example.com/mcp', { exact: true })).toBeVisible();
+  await expect(page.getByText('Standard MCP · OAuth 2.1')).toBeVisible();
+  await expect(page.getByText('OAuth · Antigravity IDE')).toBeVisible();
+
+  // Quick-Connect Guide modal opens cleanly
+  await page.getByRole('button', { name: /直连指南/ }).click();
+  await expect(page.getByText('ChatGPT (Connectors / Apps)')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // Switch to OAuth Apps tab & register a manual OAuth client
+  await page.getByRole('button', { name: /OAuth 应用/ }).click();
+  await expect(page.getByText('RFC 9728 Protected Resource Metadata')).toBeVisible();
+  await expect(page.getByText('Antigravity IDE')).toBeVisible();
+
+  await page.getByRole('button', { name: '手动注册 OAuth 客户端' }).click();
+  await page.getByPlaceholder('e.g. Custom GPT / Internal Plugin').fill('ChatGPT Custom');
+  await page.getByPlaceholder('https://chatgpt.com/connector_platform_oauth_redirect').fill(
+    'https://chatgpt.com/connector_platform_oauth_redirect',
+  );
+  await page.getByRole('button', { name: '创建客户端' }).click();
+  await expect(page.getByText(/omc_manual_999/)).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('OAuth 2.1 consent page inspects ChatGPT client and submits authorization', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await installCommonMocks(page);
+
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.goto(
+    '/oauth/authorize?client_id=omc_chatgpt_1&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fconnector_platform_oauth_redirect&response_type=code&state=st123&code_challenge=abc12345678901234567890123456789012345678901&code_challenge_method=S256',
+  );
+
+  await expect(page.getByText(/授权「ChatGPT」访问 OpsLink MCP/)).toBeVisible();
+  await expect(page.getByText('PKCE S256')).toBeVisible();
+  await expect(page.getByText('prod-node-1')).toBeVisible();
+
+  await page.getByRole('button', { name: '批准并授权连接' }).click();
+  await expect(page).toHaveURL(/#authorized-ok$/);
+  expect(errors).toEqual([]);
+});
+
+test('Panel Outbound Proxy settings save custom proxy and run connectivity test on desktop & mobile', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await installCommonMocks(page);
+
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto('/');
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '账号与安全' }).click();
+  await page.getByRole('button', { name: '网络代理' }).click();
+
+  await expect(page.getByText(/面板出站代理/)).toBeVisible();
+  await page.getByRole('button', { name: /自定义代理/ }).click();
+  await page.getByPlaceholder(/socks5h/).fill('socks5h://127.0.0.1:1080');
+  await page.getByRole('button', { name: '保存并立即生效' }).click();
+  await expect(page.getByText('socks5h://127.0.0.1:1080', { exact: true })).toBeVisible();
+
+  await page.getByRole('button', { name: 'GitHub API' }).click();
+  await expect(page.getByText('Connected (HTTP 200)')).toBeVisible();
+  await expect(page.getByText('42 ms')).toBeVisible();
+
+  // Check mobile viewport (375px) has no console errors
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(page.getByText(/面板出站代理/)).toBeVisible();
+  expect(errors).toEqual([]);
+});

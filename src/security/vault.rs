@@ -381,7 +381,7 @@ impl VaultManager {
     }
 }
 
-fn encrypt_with_key(key: &[u8; 32], aad: &[u8], plaintext: &str) -> AppResult<String> {
+pub(super) fn encrypt_with_key(key: &[u8; 32], aad: &[u8], plaintext: &str) -> AppResult<String> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::Internal(format!("cipher init error: {e}")))?;
     let mut nonce_bytes = [0u8; 12];

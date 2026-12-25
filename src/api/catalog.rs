@@ -373,12 +373,18 @@ async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppRe
         return Err(stale());
     }
     let fail = || bad("GitHub App 注册失败，请重新发起");
-    let resp = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(18))
-        .user_agent("OpsLink")
-        .build()
-        .map_err(|_| fail())?
+    let resp = crate::security::proxy::apply_to_builder_async(
+        &st,
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(18))
+            .user_agent("OpsLink"),
+        crate::security::proxy::ProxyScope::Github,
+    )
+    .await
+    .map_err(|_| fail())?
+    .build()
+    .map_err(|_| fail())?
         .post(format!(
             "https://api.github.com/app-manifests/{}/conversions",
             query.code

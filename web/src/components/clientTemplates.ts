@@ -1,10 +1,13 @@
 // Configuration payloads are generated only on demand. Never persist a resolved template.
 export const modes = [
-  'Gemini CLI',
+  'ChatGPT MCP',
   'Antigravity',
-  'GPT Actions',
+  'Claude',
+  'Cursor',
   'Codex',
+  'Gemini CLI',
   'MCP',
+  'GPT Actions',
   'OpenAI',
   'Gemini',
   'REST',
@@ -13,66 +16,132 @@ export type Mode = (typeof modes)[number];
 export type Translate = (zh: string, en: string) => string;
 
 export function clientMode(name: string): Mode {
-  const match = modes.find((m) => name.toLowerCase().includes(m.toLowerCase()));
+  const lower = name.toLowerCase();
+  if (lower.includes('chatgpt')) return 'ChatGPT MCP';
+  if (lower.includes('antigravity')) return 'Antigravity';
+  if (lower.includes('claude')) return 'Claude';
+  if (lower.includes('cursor')) return 'Cursor';
+  if (lower.includes('codex')) return 'Codex';
+  if (lower.includes('gemini cli')) return 'Gemini CLI';
+  const match = modes.find((m) => lower.includes(m.toLowerCase()));
   if (match) return match;
-  if (/gpt/i.test(name)) return 'GPT Actions';
-  return 'Gemini CLI';
+  if (/gpt/i.test(name)) return 'ChatGPT MCP';
+  return 'MCP';
 }
 
 export function template(mode: Mode, origin: string, t: Translate) {
-  const mcp = `${origin}/api/v1/client/mcp`;
+  const mcp = `${origin}/mcp`;
+  const legacyMcp = `${origin}/api/v1/client/mcp`;
   const base = `${origin}/api/v1/client`;
   const auth = 'Bearer YOUR_OPSLINK_KEY';
   const json = (obj: object) => JSON.stringify(obj, null, 2);
-  if (mode === 'GPT Actions')
+
+  if (mode === 'ChatGPT MCP') {
+    return {
+      url: mcp,
+      oauthSupported: true,
+      file: 'ChatGPT · Connectors / Apps (MCP)',
+      text: mcp,
+      tip: t(
+        '在 ChatGPT → 设置 → 连接器 / Apps（开发者模式）中新建 MCP 连接器，直接粘贴此 URL 并选择 OAuth 认证。点击连接后将自动跳转至 OpsLink 登录与授权页面，无需手动复制密钥。',
+        'In ChatGPT → Settings → Connectors / Apps, create an MCP connector, paste this URL, and select OAuth. ChatGPT discovers OAuth 2.1 automatically and opens OpsLink to sign in and authorize.',
+      ),
+    };
+  }
+  if (mode === 'Claude') {
+    return {
+      url: mcp,
+      oauthSupported: true,
+      file: 'Claude · Custom Connectors (MCP)',
+      text: mcp,
+      tip: t(
+        '在 Claude → Settings → Connectors → Add custom connector 中粘贴此 MCP URL，无需填写 Client ID/Secret，点击 Connect 即可通过标准 OAuth 2.1 登录授权。',
+        'Paste this MCP URL into Claude → Settings → Connectors → Add custom connector. OAuth 2.1 + Dynamic Client Registration works automatically on Connect.',
+      ),
+    };
+  }
+  if (mode === 'Cursor') {
+    return {
+      url: mcp,
+      oauthSupported: true,
+      file: '~/.cursor/mcp.json',
+      text: json({ mcpServers: { opslink: { url: mcp } } }),
+      tip: t(
+        '加入 mcp.json 后无需硬编码密钥，Cursor 将自动通过 OAuth 2.1 打开浏览器完成登录与范围授权；如需使用固定密钥，可改加 headers.Authorization。',
+        'Add to mcp.json without hardcoding a key — Cursor opens your browser for OAuth 2.1 login automatically (or add headers.Authorization for static API key auth).',
+      ),
+    };
+  }
+  if (mode === 'GPT Actions') {
     return {
       url: base + '/openapi.json',
+      oauthSupported: false,
       file: 'OpenAPI 3.1',
       text: base + '/openapi.json',
       tip: t(
-        '在支持 Actions 的自定义 GPT 中从链接导入，认证选 API Key → Bearer。密钥单独粘贴在认证字段。',
-        'Import this URL in a custom GPT that supports Actions. Select API Key → Bearer and paste the key separately.',
+        '在旧版 Custom GPT Actions 中从链接导入；认证可选 API Key → Bearer，或选 OAuth（在「OAuth 应用」标签页手动注册客户端）。新版 ChatGPT 推荐直接使用「ChatGPT MCP」。',
+        'Import this URL in legacy Custom GPT Actions (Bearer key or manual OAuth client). For modern ChatGPT Connectors, prefer "ChatGPT MCP".',
       ),
     };
-  if (mode === 'Codex')
+  }
+  if (mode === 'Codex') {
     return {
       url: mcp,
+      oauthSupported: true,
       file: '~/.codex/config.toml',
-      text: `[mcp_servers.opslink]\nurl = "${mcp}"\nbearer_token_env_var = "OPSLINK_API_KEY"`,
+      text: `[mcp_servers.opslink]\nurl = "${mcp}"\n# OAuth 2.1 direct login (or uncomment static key):\n# bearer_token_env_var = "OPSLINK_API_KEY"`,
       tip: t(
-        '合并到个人配置，将密钥设为启动 Codex 时的 OPSLINK_API_KEY 环境变量。',
-        'Merge into your config and set OPSLINK_API_KEY in the environment used to launch Codex.',
+        '支持标准 MCP OAuth 2.1 直接登录（codex mcp login opslink），也可取消注释使用 OPSLINK_API_KEY 静态密钥。',
+        'Supports standard MCP OAuth 2.1 login (codex mcp login opslink), or uncomment bearer_token_env_var to use a static OPSLINK_API_KEY.',
       ),
     };
-  if (mode === 'Gemini CLI' || mode === 'Antigravity' || mode === 'MCP') {
-    const server =
-      mode === 'Antigravity'
-        ? { serverUrl: mcp }
-        : { httpUrl: mcp, ...(mode === 'Gemini CLI' ? { trust: false } : {}) };
+  }
+  if (mode === 'Antigravity') {
     return {
       url: mcp,
-      file:
-        mode === 'Gemini CLI'
-          ? '~/.gemini/settings.json'
-          : mode === 'Antigravity'
-            ? 'mcp_config.json'
-            : 'Streamable HTTP',
-      text: json({ mcpServers: { opslink: { ...server, headers: { Authorization: auth } } } }),
+      oauthSupported: true,
+      file: 'mcp_config.json',
+      text: json({
+        mcpServers: {
+          opslink: {
+            serverUrl: mcp,
+          },
+        },
+      }),
+      tip: t(
+        '标准 MCP 直连模式：填入 serverUrl 后点击认证即可自动跳转至 OpsLink 完成 OAuth 2.1 登录与授权；如需固定密钥可添加 headers: { Authorization: "Bearer YOUR_OPSLINK_KEY" }（同时兼容 /api/v1/client/mcp）。',
+        'Standard MCP OAuth mode: add serverUrl and click authenticate to sign in directly via OpsLink OAuth 2.1; or add headers.Authorization for a static key (both /mcp and /api/v1/client/mcp are supported).',
+      ),
+    };
+  }
+  if (mode === 'Gemini CLI' || mode === 'MCP') {
+    const server =
+      mode === 'Gemini CLI'
+        ? { httpUrl: mcp, trust: false }
+        : { url: mcp, headers: { Authorization: auth } };
+    return {
+      url: mcp,
+      oauthSupported: true,
+      file: mode === 'Gemini CLI' ? '~/.gemini/settings.json' : 'Streamable HTTP (MCP)',
+      text: json({
+        mcpServers: {
+          opslink: mode === 'Gemini CLI' ? { ...server, headers: { Authorization: auth } } : server,
+        },
+      }),
       tip:
         mode === 'Gemini CLI'
           ? t(
-              '合并到个人配置的 mcpServers 后，运行 gemini mcp list 检查连接。',
-              'Merge into mcpServers in your settings and check with gemini mcp list.',
+              '合并到 mcpServers 后运行 gemini mcp list 检查连接；支持 OAuth 2.1 自动发现或 Bearer 密钥（兼容 ' +
+                legacyMcp +
+                '）。',
+              'Merge into mcpServers and run gemini mcp list. Supports OAuth 2.1 discovery or Bearer key (also compatible with ' +
+                legacyMcp +
+                ').',
             )
-          : mode === 'MCP'
-            ? t(
-                '远程 MCP 客户端使用上方地址并设置 Bearer 认证。示例适用于 httpUrl 格式。',
-                'Use this URL with Bearer authentication. The sample uses httpUrl.',
-              )
-            : t(
-                '将 opslink 合并到个人配置的 mcpServers 中，保存后重新加载客户端。',
-                'Merge opslink into mcpServers in your personal configuration, then reload the client.',
-              ),
+          : t(
+              '标准 Streamable HTTP MCP 端点：支持 OAuth 2.1 自动发现（RFC 9728 / 8414 / 7591 + PKCE）或直接附带 Bearer 密钥调用。',
+              'Standard Streamable HTTP MCP endpoint supporting OAuth 2.1 auto-discovery (RFC 9728 / 8414 / 7591 + PKCE) or static Bearer key.',
+            ),
     };
   }
   const url = base + (mode === 'REST' ? '/tools' : '/' + mode.toLowerCase());
@@ -85,6 +154,7 @@ export function template(mode: Mode, origin: string, t: Translate) {
         : {};
   return {
     url,
+    oauthSupported: false,
     file: 'HTTP · JSON',
     text: json({
       definitions: url,
@@ -146,7 +216,7 @@ export async function probe(
     if (!res.ok) throw res.status;
     return res.status === 202 ? (undefined as T) : res.json();
   }
-  const useMcp = ['Gemini CLI', 'Antigravity', 'Codex', 'MCP'].includes(mode);
+  const useMcp = ['ChatGPT MCP', 'Antigravity', 'Claude', 'Cursor', 'Codex', 'Gemini CLI', 'MCP'].includes(mode);
   const localOnly = origin ? new URL(origin).origin !== location.origin : useMcp;
   const warning = localOnly
     ? t(

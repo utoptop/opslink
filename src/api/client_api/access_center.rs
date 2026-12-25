@@ -465,7 +465,7 @@ pub(super) fn verify_runtime_host_workspace(
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct CloudGrantInput {
+pub(super) struct CloudGrantInput {
     account_id: String,
     #[serde(default = "default_cloud_preset")]
     permission_preset: String, // "read" | "read_write" | "delete_approval" | "custom"
@@ -516,7 +516,7 @@ impl CloudGrantInput {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct GithubGrantInput {
+pub(super) struct GithubGrantInput {
     account_id: String,
     #[serde(default = "default_cloud_preset")]
     permission_preset: String, // "read" | "read_write" | "delete_approval" | "custom"
@@ -592,49 +592,49 @@ impl GithubGrantInput {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct ConfirmFingerprintItem {
-    host_id: String,
-    algorithm: String,
-    fingerprint: String,
+pub(super) struct ConfirmFingerprintItem {
+    pub(super) host_id: String,
+    pub(super) algorithm: String,
+    pub(super) fingerprint: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct SaveAccessKeyRequest {
-    version: Option<i64>,
-    name: String,
+pub(super) struct SaveAccessKeyRequest {
+    pub(super) version: Option<i64>,
+    pub(super) name: String,
     #[serde(default)]
-    note: String,
+    pub(super) note: String,
     #[serde(default = "default_personal")]
-    workspace_id: String,
-    days: Option<u32>,
+    pub(super) workspace_id: String,
+    pub(super) days: Option<u32>,
     #[serde(default = "default_manual")]
-    run_mode: String, // "unattended" | "manual"
+    pub(super) run_mode: String, // "unattended" | "manual"
     #[serde(default = "default_true")]
-    direct: bool,
+    pub(super) direct: bool,
     #[serde(default = "access::normal")]
-    priority: u8,
+    pub(super) priority: u8,
     #[serde(default)]
-    host_ids: Vec<String>,
+    pub(super) host_ids: Vec<String>,
     #[serde(default)]
-    host_tags: Vec<String>,
+    pub(super) host_tags: Vec<String>,
     #[serde(default = "default_custom")]
-    host_preset: String,
+    pub(super) host_preset: String,
     #[serde(default)]
-    host_roles: BTreeMap<String, HostRoleConfig>,
+    pub(super) host_roles: BTreeMap<String, HostRoleConfig>,
     #[serde(default)]
-    actions: access::Actions,
+    pub(super) actions: access::Actions,
     #[serde(default)]
-    cloud_grants: Vec<CloudGrantInput>,
+    pub(super) cloud_grants: Vec<CloudGrantInput>,
     #[serde(default)]
-    github_grants: Vec<GithubGrantInput>,
+    pub(super) github_grants: Vec<GithubGrantInput>,
     #[serde(default)]
-    guardrails: Guardrails,
+    pub(super) guardrails: Guardrails,
     #[serde(default)]
-    workspace_permissions: Vec<String>,
+    pub(super) workspace_permissions: Vec<String>,
     #[serde(default)]
-    workspace_group_ids: Vec<String>,
+    pub(super) workspace_group_ids: Vec<String>,
     #[serde(default)]
-    confirm_fingerprints: Vec<ConfirmFingerprintItem>,
+    pub(super) confirm_fingerprints: Vec<ConfirmFingerprintItem>,
 }
 
 fn default_personal() -> String {
@@ -836,13 +836,17 @@ fn validate_basic_save_input(req: &mut SaveAccessKeyRequest, is_create: bool) ->
 }
 
 async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
+    Ok(Json(overview_value(&st, auth).await?))
+}
+
+pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResult<Value> {
     let owner = auth.session.identity.username.clone();
     let grant_epoch = auth.session.identity.grant.clone();
-    let _ = crate::api::workspaces::migrate_legacy_cloudflare_keys(&st, &owner).await;
+    let _ = crate::api::workspaces::migrate_legacy_cloudflare_keys(st, &owner).await;
     let (unattended_configured, unattended_ready, unattended_reason) =
-        unattended::check_readiness(&st).await;
+        unattended::check_readiness(st).await;
 
-    let (workspaces, hosts, cloud_accounts, github_accounts, github_sso, keys, mut requests) = st
+    let (workspaces, hosts, cloud_accounts, github_accounts, github_sso, oauth_summary, keys, mut requests) = st
         .db
         .with_conn(move |c| {
             cleanup(c)?;
@@ -1059,6 +1063,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
 
             let github_accounts = github::list_bound_accounts_conn(c)?;
             let github_sso = github::sso_separation_summary(c)?;
+            let (oauth_summary, oauth_key_map) = super::oauth::load_oauth_summary_conn(c, &owner)?;
 
             // 4. Unified Keys: olk_ (`client_keys`) + ows_ (`ws_keys`)
             let now_ts = chrono::Utc::now().timestamp();
@@ -1269,7 +1274,8 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                     0
                 };
 
-                keys_out.push(json!({
+                let key_oauth = oauth_key_map.get(&id);
+                let mut key_obj = json!({
                     "kind": "client",
                     "id": id,
                     "name": name,
@@ -1311,7 +1317,9 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                     "authorized_host_count": host_ids.len(),
                     "authorized_cloud_count": auth_cloud_count,
                     "authorized_github_count": github_grants.len(),
-                }));
+                });
+                key_obj["oauth"] = json!(key_oauth);
+                keys_out.push(key_obj);
             }
 
             // 4b. Workspace keys (`ows_`) from all workspaces where admin has owner/admin role
@@ -1509,7 +1517,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
-            Ok((workspaces, hosts_out, cloud_accounts, github_accounts, github_sso, keys_out, items))
+            Ok((workspaces, hosts_out, cloud_accounts, github_accounts, github_sso, oauth_summary, keys_out, items))
         })
         .await?;
 
@@ -1518,7 +1526,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
         r["state"] = policy::state(r);
         if r["status"] == "pending" {
             let id = r["id"].as_str().unwrap_or_default();
-            let Ok(scope) = policy::for_record(&st, r).await else {
+            let Ok(scope) = policy::for_record(st, r).await else {
                 r["result_locked"] = json!(true);
                 continue;
             };
@@ -1574,7 +1582,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
         })
         .collect();
 
-    Ok(Json(json!({
+    Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "origin": origin(),
         "server_time": chrono::Utc::now().timestamp(),
@@ -1584,6 +1592,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
             "ready": unattended_ready,
             "reason": unattended_reason,
         },
+        "oauth": oauth_summary,
         "workspaces": workspaces,
         "hosts": hosts,
         "cloud_accounts": cloud_accounts,
@@ -1609,7 +1618,7 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
         },
         "keys": keys,
         "requests": requests,
-    })))
+    }))
 }
 
 struct PreparedHostSeal {
@@ -1658,7 +1667,7 @@ async fn update_key(
     }
 }
 
-async fn save_client_key(
+pub(super) async fn save_client_key(
     st: AppState,
     auth: UnlockedAuth,
     existing_id: Option<String>,

@@ -2,11 +2,13 @@ import { FullscreenButton } from './FullscreenButton';
 import { Maintenance } from './Maintenance';
 import { Authenticator, randomSecret } from './Authenticator';
 import { SecurityMethods } from './SecurityMethods';
+import { PanelProxySettings } from './PanelProxySettings';
 import { Suspense, useEffect, useState, lazy, type FormEvent } from 'react';
 import {
   Activity,
   Lock,
   LogOut,
+  Network,
   RefreshCw,
   ShieldCheck,
   Users as MemberIcon,
@@ -749,11 +751,12 @@ function Settings({ done, onOpenApprovals }: { done: () => void; onOpenApprovals
 
 function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props) {
   const zh = useI18n().locale === 'zh';
-  const [section, showSection] = useState<'signin' | 'users' | 'policy'>('signin');
+  const [section, showSection] = useState<'signin' | 'users' | 'policy' | 'proxy'>('signin');
   const pages = [
     ['signin', Fingerprint, zh ? '登录与恢复' : 'Sign-in & recovery'],
     ['users', MemberIcon, zh ? '团队成员' : 'Members'],
     ['policy', Bot, zh ? 'AI 权限' : 'AI permissions'],
+    ['proxy', Network, zh ? '网络代理' : 'Panel Proxy'],
   ] as const;
   useEffect(() => {
     if (openClients && onOpenAccessCenter) {
@@ -1209,6 +1212,7 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
           </div>
         </section>
       )}
+      {section === 'proxy' && <PanelProxySettings />}
       {userConfirm && (
         <ConfirmModal
           open

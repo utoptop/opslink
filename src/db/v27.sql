@@ -1,6 +1,6 @@
 -- OpsLink 3.3.0 Unified GitHub account metadata & per-key GitHub API grants with unattended sealing.
 -- Reuses project_keys (kind='github') without altering existing rowids for PostgreSQL sync.
-CREATE TABLE github_account_meta (
+CREATE TABLE IF NOT EXISTS github_account_meta (
     account_id TEXT PRIMARY KEY REFERENCES project_keys(id) ON DELETE CASCADE,
     auth_kind TEXT NOT NULL DEFAULT 'pat' CHECK(auth_kind IN ('pat', 'oauth', 'github_app')),
     github_login TEXT NOT NULL DEFAULT '',
@@ -17,7 +17,7 @@ CREATE TABLE github_account_meta (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
-CREATE TABLE access_key_github_grants (
+CREATE TABLE IF NOT EXISTS access_key_github_grants (
     key_kind TEXT NOT NULL CHECK(key_kind IN ('client', 'workspace')),
     key_id TEXT NOT NULL,
     account_id TEXT NOT NULL REFERENCES project_keys(id) ON DELETE CASCADE,
@@ -33,10 +33,10 @@ CREATE TABLE access_key_github_grants (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (key_kind, key_id, account_id)
 );
-CREATE INDEX idx_access_github_grants_account ON access_key_github_grants(account_id);
+CREATE INDEX IF NOT EXISTS idx_access_github_grants_account ON access_key_github_grants(account_id);
 
 -- Invalidate sealed unattended GitHub grants whenever the underlying project_keys credential rotates.
-CREATE TRIGGER access_github_grant_key_rotate
+CREATE TRIGGER IF NOT EXISTS access_github_grant_key_rotate
 AFTER UPDATE OF ciphertext ON project_keys
 WHEN OLD.ciphertext IS NOT NEW.ciphertext
 BEGIN
@@ -46,7 +46,7 @@ BEGIN
 END;
 
 -- Invalidate sealed GitHub grants when a client key is revoked or retired.
-CREATE TRIGGER access_github_client_key_revoked
+CREATE TRIGGER IF NOT EXISTS access_github_client_key_revoked
 AFTER UPDATE OF revoked, digest ON client_keys
 WHEN NEW.revoked IS NOT NULL OR NEW.digest = 'deleted:' || NEW.id
 BEGIN
@@ -55,14 +55,14 @@ BEGIN
     WHERE key_kind = 'client' AND key_id = OLD.id;
 END;
 
-CREATE TRIGGER access_github_client_key_deleted
+CREATE TRIGGER IF NOT EXISTS access_github_client_key_deleted
 AFTER DELETE ON client_keys
 BEGIN
     DELETE FROM access_key_github_grants WHERE key_kind = 'client' AND key_id = OLD.id;
 END;
 
 -- Invalidate sealed GitHub grants when a workspace key is revoked, disabled, or deleted.
-CREATE TRIGGER access_github_ws_key_revoked
+CREATE TRIGGER IF NOT EXISTS access_github_ws_key_revoked
 AFTER UPDATE OF revoked, disabled ON ws_keys
 WHEN NEW.revoked IS NOT NULL OR NEW.disabled = 1
 BEGIN
@@ -71,7 +71,7 @@ BEGIN
     WHERE key_kind = 'workspace' AND key_id = OLD.id;
 END;
 
-CREATE TRIGGER access_github_ws_key_deleted
+CREATE TRIGGER IF NOT EXISTS access_github_ws_key_deleted
 AFTER DELETE ON ws_keys
 BEGIN
     DELETE FROM access_key_github_grants WHERE key_kind = 'workspace' AND key_id = OLD.id;

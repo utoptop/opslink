@@ -126,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    aegis_ssh::security::proxy::load_from_db(&state).await?;
     aegis_ssh::api::client_api::reconcile(&state.db).await?;
     aegis_ssh::api::projects::reconcile(&state.db).await?;
     aegis_ssh::api::postgres_service::reconcile(&state.db).await?;

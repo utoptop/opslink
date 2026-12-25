@@ -278,13 +278,17 @@ async fn exchange_code(
     code: &str,
     verifier: &str,
 ) -> AppResult<(reqwest::Client, Value)> {
-    let http = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("OpsLink SSO")
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|_| denied())?;
+    let http = crate::security::proxy::apply_to_builder(
+        reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("OpsLink SSO")
+            .timeout(std::time::Duration::from_secs(12)),
+        crate::security::proxy::ProxyScope::SsoAuth,
+    )
+    .map_err(|_| denied())?
+    .build()
+    .map_err(|_| denied())?;
     let credentials = json_response(
         http.post(provider.exchange)
             .header("Accept", "application/json")

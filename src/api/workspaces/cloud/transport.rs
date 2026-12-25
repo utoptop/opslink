@@ -20,16 +20,19 @@ pub(super) struct Live<'a> {
     pub client: Client,
 }
 pub(super) fn client() -> AppResult<Client> {
-    Client::builder()
+    let builder = Client::builder()
         .https_only(true)
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(9))
-        .pool_max_idle_per_host(1)
-        .build()
-        .map_err(|_| upstream())
+        .pool_max_idle_per_host(1);
+    let builder = crate::security::proxy::apply_to_builder(
+        builder,
+        crate::security::proxy::ProxyScope::Cloud,
+    )
+    .map_err(|_| upstream())?;
+    builder.build().map_err(|_| upstream())
 }
 impl Live<'_> {
     pub(super) async fn check(&self) -> AppResult<()> {
