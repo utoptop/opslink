@@ -45,10 +45,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Prepare placeholder web/dist for rust-embed
+      - name: Prepare web/dist entry for rust-embed
         run: |
           mkdir -p web/dist
-          printf '<!doctype html><html><body>OpsLink CI</body></html>\n' > web/dist/index.html
+          cp web/index.html web/dist/index.html
 
       - name: Run Rust test suite
         run: cargo test --locked --quiet
