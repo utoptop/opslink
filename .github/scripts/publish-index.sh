@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run only for a checked-out release tag, after the platform scans have passed.
-set -euo pipefail
+set -Eeuo pipefail
+# Surface the failing check in GitHub annotations without echoing commands or tokens.
+trap 'echo "::error::Image promotion failed at publish-index.sh line $LINENO (exit $?)" >&2' ERR
 [[ "$GITHUB_REF" == "refs/tags/v$VERSION" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
 identity="https://github.com/$GITHUB_WORKFLOW_REF"
 stage="candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
