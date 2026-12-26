@@ -26,6 +26,14 @@ type Provider = {
   fields: string[];
   capabilities: string[];
   optional: string[];
+  modes?: {
+    id: string;
+    fields: string[];
+    capabilities: string[];
+    optional: string[];
+    workspace_writes: string[];
+    expiry: 'required' | 'optional' | 'with_token';
+  }[];
 };
 type CloudShare = {
   target_ws: string;
@@ -285,6 +293,9 @@ export function Clouds() {
   const provider =
     data?.providers.find((p) => p.provider === (account?.provider ?? vendor)) || data?.providers[0];
   const scp = provider?.provider === 'netcup' && (account ? account.region === 'scp' : serverPanel);
+  const modeId = provider?.provider === 'netcup' ? (scp ? 'netcup_scp' : 'netcup_ccp') : provider?.provider;
+  const connector = provider?.modes?.find((m) => m.id === modeId);
+  const optional = connector?.optional ?? provider?.optional ?? [];
   const manage = auth.role === 'admin' && !auth.workspace_only && can('cloud.manage');
 
   useEffect(() => {
@@ -344,6 +355,12 @@ export function Clouds() {
     balance: t('余额', 'Balance'),
     billing: t('本月账单', 'Monthly billing'),
     budgets: t('预算', 'Budgets'),
+    dns_create: t('新增 DNS 记录', 'Create DNS record'),
+    dns_update: t('修改 DNS 记录', 'Edit DNS record'),
+    dns_delete: t('删除 DNS 记录', 'Delete DNS record'),
+    instance_start: t('开机', 'Start'),
+    instance_stop: t('关机', 'Stop'),
+    instance_reboot: t('重启', 'Reboot'),
   };
   const messages: Record<string, string> = {
     test: t(
@@ -1026,11 +1043,11 @@ export function Clouds() {
                       <input name="region" placeholder={region[provider.provider]} required />
                     </label>
                   )}
-                  {!!provider.optional?.length && (
+                  {!!optional.length && (
                     <fieldset>
                       <legend>{t('额外读取权限', 'Optional inventory')}</legend>
                       <div className="ws-checks">
-                        {provider.optional.map((x) => (
+                        {optional.map((x) => (
                           <label key={x}>
                             <input type="checkbox" name="extra" value={x} />
                             {capabilities[x] || x}
@@ -1049,7 +1066,17 @@ export function Clouds() {
                   )}
                 </p>
               )}
-              {(scp ? ['token'] : provider.fields).map((raw) => {
+              {connector && (
+                <div role="status" className="ws-stack">
+                  <small>{t('支持同步', 'Available inventory')} · {connector.capabilities.map((x) => capabilities[x] || x).join(' / ')}</small>
+                  <small>
+                    {t('工作空间可申请的变更', 'Available workspace changes')} · {' '}
+                    {connector.workspace_writes.map((x) => capabilities[x] || x).join(' / ') || t('无', 'None')}
+                  </small>
+                  <small>{t('实际操作还需工作空间授权和云账号权限。', 'Operations require workspace and provider permissions.')}</small>
+                </div>
+              )}
+              {(connector?.fields ?? (scp ? ['token'] : provider.fields)).map((raw) => {
                 const key = raw.replace('?', '');
                 return (
                   <label key={raw}>
@@ -1094,7 +1121,7 @@ export function Clouds() {
               )}
               <label>
                 {t('凭据到期时间（本地时间）', 'Expiry (local time)')}
-                <input type="datetime-local" name="expires" required={scp && !account} />
+                <input type="datetime-local" name="expires" required={(connector ? connector.expiry === 'required' : scp) && !account} />
               </label>
             </div>
           )}

@@ -3337,11 +3337,11 @@ mod tests {
                 .await?;
         }
 
-        // 2. Open with normal Database::open -> auto-migrates v26 -> v27 -> v28 -> v29 non-destructively!
+        // 2. Open with normal Database::open -> auto-migrates v26 to the current schema.
         let db = Database::open(&db_path)?;
         db.with_conn(move |c| {
             let ver: i64 = c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
-            assert_eq!(ver, 29);
+            assert_eq!(ver, Database::VERSION);
             // Existing settings & ai_settings preserved intact
             let flag: String = c.query_row("SELECT value FROM settings WHERE key='legacy.flag'", [], |r| r.get(0))?;
             assert_eq!(flag, "keep-me");

@@ -1,5 +1,7 @@
 //! Cloud inventory and approval-bound provider operations. A sync is published in one transaction only after every page succeeds.
 pub(in crate::api) mod client;
+mod metadata;
+use metadata::{Expiry, ModeId, mode, providers};
 mod providers;
 mod scheduler;
 pub(super) mod writes;
@@ -65,15 +67,6 @@ fn shape() -> AppError {
             .into(),
     )
 }
-fn providers() -> Value {
-    json!([
-     {"provider":"cloudflare","label":"Cloudflare","fields":["token"],"capabilities":["zones","dns"],"optional":["r2"]},
-     {"provider":"netcup","label":"Netcup CCP / SCP","fields":["customer","key","secret"],"capabilities":["dns","scp_instances"],"optional":[]},
-     {"provider":"aliyun","label":"Alibaba Cloud ECS","fields":["key","secret","token?"],"capabilities":["instances","attached_networks"],"optional":["disks","quota"]},
-     {"provider":"tencent","label":"Tencent Cloud CVM","fields":["key","secret","token?"],"capabilities":["instances","attached_networks"],"optional":["disks","balance","billing","budgets"]}
-    ])
-}
-
 #[derive(Default, Deserialize, Serialize, Zeroize)]
 #[serde(deny_unknown_fields)]
 #[zeroize(drop)]
@@ -88,44 +81,45 @@ struct Credential {
     customer: String,
 }
 impl Credential {
-    fn check(&self, provider: &str, expires: Option<i64>) -> AppResult<()> {
+    fn check(&self, provider: &str, region: &str, expires: Option<i64>) -> AppResult<()> {
+        let connector = mode(provider, region)?;
+        let needs_expiry = match connector.expiry {
+            Expiry::Optional => false,
+            Expiry::Required => true,
+            Expiry::WithToken => !self.token.is_empty(),
+        };
+        if needs_expiry && expires.is_none() {
+            return Err(bad());
+        }
         let valid =
             |s: &str| (8..=4096).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic());
         if expires.is_some_and(|ts| ts <= Utc::now().timestamp() || ts > 253402300799) {
             return Err(bad());
         }
-        let good = match provider {
-            "cloudflare" | "netcup" if provider == "cloudflare" || !self.token.is_empty() => {
-                (provider != "netcup" || expires.is_some())
-                    && valid(&self.token)
+        let good = match connector.id {
+            ModeId::Cloudflare | ModeId::NetcupScp => {
+                valid(&self.token)
                     && self.key.is_empty()
                     && self.secret.is_empty()
                     && self.customer.is_empty()
             }
-            "netcup" => {
+            ModeId::NetcupCcp => {
                 valid(&self.key)
                     && valid(&self.secret)
                     && self.token.is_empty()
                     && (1..=20).contains(&self.customer.len())
                     && self.customer.bytes().all(|b| b.is_ascii_digit())
             }
-            "aliyun" | "tencent" => {
+            ModeId::Aliyun | ModeId::Tencent => {
                 valid(&self.key)
                     && self.key.len() <= 128
                     && self.key.bytes().all(|b| b.is_ascii_alphanumeric())
                     && valid(&self.secret)
                     && self.customer.is_empty()
-                    && (self.token.is_empty() || (valid(&self.token) && expires.is_some()))
+                    && (self.token.is_empty() || valid(&self.token))
             }
-            _ => false,
         };
         if good { Ok(()) } else { Err(bad()) }
-    }
-    fn matches_region(&self, provider: &str, region: &str) -> AppResult<()> {
-        if provider == "netcup" && ((region == "scp") != !self.token.is_empty()) {
-            return Err(bad());
-        }
-        Ok(())
     }
     fn contains(&self, s: &str) -> bool {
         [&self.key, &self.secret, &self.token]
@@ -180,9 +174,16 @@ impl Create {
         {
             return Err(bad());
         }
-        self.credential.check(&self.provider, self.expires)?;
         self.credential
-            .matches_region(&self.provider, &self.region)?;
+            .check(&self.provider, &self.region, self.expires)?;
+        let connector = mode(&self.provider, &self.region)?;
+        if self
+            .extra
+            .iter()
+            .any(|s| !connector.optional.contains(&s.as_str()))
+        {
+            return Err(bad());
+        }
         self.extra.sort();
         self.extra.dedup();
         let r = &self.region;
@@ -195,8 +196,8 @@ impl Create {
                 && p.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         };
-        let valid = match self.provider.as_str() {
-            "cloudflare" => {
+        let valid = match connector.id {
+            ModeId::Cloudflare => {
                 if !matches!(self.token_type.as_str(), "" | "user" | "account") {
                     return Err(bad());
                 }
@@ -209,31 +210,16 @@ impl Create {
                     ));
                 }
                 r.is_empty()
-                    && self.extra.iter().all(|s| s == "r2")
                     && ((aid.is_empty() && !requires_aid)
                         || (aid.len() == 32 && aid.bytes().all(|b| b.is_ascii_hexdigit())))
             }
-            "netcup" => {
-                aid.is_empty()
-                    && self.extra.is_empty()
-                    && (r == "scp"
-                        || (r.len() <= 253 && r.contains('.') && r.split('.').all(label)))
+            ModeId::NetcupCcp => {
+                aid.is_empty() && r.len() <= 253 && r.contains('.') && r.split('.').all(label)
             }
-            "aliyun" | "tencent" => {
-                aid.is_empty()
-                    && r.len() <= 40
-                    && r.contains('-')
-                    && label(r)
-                    && self.extra.iter().all(|s| {
-                        s == "disks"
-                            || if self.provider == "aliyun" {
-                                s == "quota"
-                            } else {
-                                matches!(s.as_str(), "balance" | "billing" | "budgets")
-                            }
-                    })
+            ModeId::NetcupScp => aid.is_empty(),
+            ModeId::Aliyun | ModeId::Tencent => {
+                aid.is_empty() && r.len() <= 40 && r.contains('-') && label(r)
             }
-            _ => false,
         };
         if !valid {
             return Err(bad());
@@ -396,7 +382,7 @@ pub(in crate::api) async fn migrate_legacy_cloudflare_keys(
         };
         let mut cred = Credential::default();
         cred.token = token.trim().to_owned();
-        if cred.check("cloudflare", None).is_err() {
+        if cred.check("cloudflare", "", None).is_err() {
             continue;
         }
         let base_name = {
@@ -653,7 +639,8 @@ async fn test_credentials(
         req.account_id = std::mem::take(&mut req.region);
     }
     req.account_id = req.account_id.trim().to_owned();
-    req.credential.check(&req.provider, req.expires)?;
+    req.credential
+        .check(&req.provider, &req.region, req.expires)?;
     if req.provider == "cloudflare"
         && !req.account_id.is_empty()
         && (req.account_id.len() != 32 || !req.account_id.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -872,13 +859,13 @@ async fn update(
             if change.action == "sync" {
                 let credential: Credential =
                     serde_json::from_str(&plain).map_err(|_| AppError::VaultLocked)?;
-                credential.check(&account.provider, account.expires)?;
+                credential.check(&account.provider, &account.region, account.expires)?;
                 return sync(st, actor, account, credential).await.map(Json);
             }
             if change.action == "test" {
                 let credential: Credential =
                     serde_json::from_str(&plain).map_err(|_| AppError::VaultLocked)?;
-                credential.check(&account.provider, account.expires)?;
+                credential.check(&account.provider, &account.region, account.expires)?;
                 if account.provider == "cloudflare" {
                     let client = transport::client()?;
                     let mut verifier = transport::LiveCfVerify { client };
@@ -931,8 +918,7 @@ async fn update(
             change.expires = change.expires.or(account.expires);
             target.expires = change.expires;
             let credential = change.credential.as_ref().ok_or_else(bad)?;
-            credential.check(&target.provider, target.expires)?;
-            credential.matches_region(&target.provider, &target.region)?;
+            credential.check(&target.provider, &target.region, target.expires)?;
             if credential.contains(&target.name)
                 || credential.contains(&target.region)
                 || credential.contains(&target.account_id)

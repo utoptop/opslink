@@ -130,13 +130,12 @@ pub(super) async fn collect(a: &Account, rpc: &mut impl Rpc) -> AppResult<Invent
         items: BTreeMap::new(),
         summary: json!({}),
     };
-    match a.provider.as_str() {
-        "cloudflare" => cloudflare(a, rpc, &mut inv).await?,
-        "netcup" if a.region == "scp" => scp(rpc, &mut inv).await?,
-        "netcup" => netcup(a, rpc, &mut inv).await?,
-        "aliyun" => alibaba(a, rpc, &mut inv).await?,
-        "tencent" => tencent(a, rpc, &mut inv).await?,
-        _ => return Err(bad()),
+    match mode(&a.provider, &a.region)?.id {
+        ModeId::Cloudflare => cloudflare(a, rpc, &mut inv).await?,
+        ModeId::NetcupScp => scp(rpc, &mut inv).await?,
+        ModeId::NetcupCcp => netcup(a, rpc, &mut inv).await?,
+        ModeId::Aliyun => alibaba(a, rpc, &mut inv).await?,
+        ModeId::Tencent => tencent(a, rpc, &mut inv).await?,
     };
     let mut counts = BTreeMap::new();
     for i in inv.items.values() {

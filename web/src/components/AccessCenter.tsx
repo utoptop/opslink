@@ -35,6 +35,7 @@ import { ApiError, request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import type { HostDto } from '../types';
 import { Approvals, Calls, type Change } from './ClientActivity';
+import { ClientConnectionTest } from './ClientConnectionTest';
 import { modes, template, type Mode } from './clientTemplates';
 import {
   Button,
@@ -353,11 +354,11 @@ function makeEmptyDraft(workspaceId: string, unattendedReady: boolean): FormDraf
     workspace_id: workspaceId || 'personal',
     days: '30',
     run_mode: unattendedReady ? 'unattended' : 'manual',
-    direct: true,
+    direct: false,
     priority: 1,
     host_ids: [],
     host_tags: '',
-    host_preset: 'standard',
+    host_preset: 'readonly',
     host_roles: {},
     cloud_grants: {},
     github_grants: {},
@@ -553,7 +554,7 @@ export default function AccessCenter({
   // Save / token / modals
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
-  const [issuedToken, setIssuedToken] = useState<{ token: string; name: string } | null>(null);
+  const [issuedToken, setIssuedToken] = useState<{ token: string; name: string; id: string } | null>(null);
   const [copiedId, setCopiedId] = useState('');
   const [cfgMode, setCfgMode] = useState<Mode>('MCP');
   const [embedTokenInCopy, setEmbedTokenInCopy] = useState(false);
@@ -688,6 +689,7 @@ export default function AccessCenter({
 
   const openExistingKey = (item: AccessKeyItem) => {
     selectWithGuard(() => {
+      if (issuedToken?.id !== item.id) setIssuedToken(null);
       const d = keyToDraft(item, data?.cloud_accounts || []);
       setSelectedRef({ kind: item.kind, id: item.id });
       setDraft(d);
@@ -702,6 +704,7 @@ export default function AccessCenter({
 
   const openNewKey = () => {
     selectWithGuard(() => {
+      setIssuedToken(null);
       const targetWs = wsFilter || 'personal';
       const d = makeEmptyDraft(targetWs, Boolean(data?.unattended.ready));
       setSelectedRef('new');
@@ -850,7 +853,7 @@ export default function AccessCenter({
         delete nextRoles[hostId];
         return { ...prev, host_ids: prev.host_ids.filter((id) => id !== hostId), host_roles: nextRoles };
       }
-      const preset: HostPreset = prev.host_preset === 'custom' ? 'standard' : prev.host_preset;
+      const preset: HostPreset = prev.host_preset === 'custom' ? 'readonly' : prev.host_preset;
       return {
         ...prev,
         host_ids: [...prev.host_ids, hostId],
@@ -913,7 +916,7 @@ export default function AccessCenter({
       for (const id of nextIds) {
         if (!nextRoles[id]) {
           nextRoles[id] = {
-            preset: prev.host_preset === 'custom' ? 'standard' : prev.host_preset,
+            preset: prev.host_preset === 'custom' ? 'readonly' : prev.host_preset,
             tools: [],
           };
         }
@@ -1155,7 +1158,7 @@ export default function AccessCenter({
       });
       setTofuModal(null);
       if (res.token) {
-        setIssuedToken({ token: res.token, name: draft.name.trim() });
+        setIssuedToken({ token: res.token, name: draft.name.trim(), id: res.id });
       }
       const ghCount = res.github_grants_count ?? 0;
       const ghSuffixZh = ghCount > 0 ? ` / ${ghCount} GitHub` : '';
@@ -1208,8 +1211,9 @@ export default function AccessCenter({
         body: JSON.stringify({ action, version: item.version, grace_seconds: graceSeconds }),
       });
       if (res.token) {
-        setIssuedToken({ token: res.token, name: item.name });
+        setIssuedToken({ token: res.token, name: item.name, id: item.id });
       }
+      if (action === 'revoke' || action === 'delete' || action === 'disable') setIssuedToken(null);
       const msgMap: Record<typeof action, string> = {
         rotate: t('密钥已完成轮换，请尽快复制新令牌', 'Key rotated — copy the new token now'),
         end_overlap: t('已立即结束旧令牌并行期', 'Previous token overlap ended'),
@@ -1307,10 +1311,8 @@ export default function AccessCenter({
 
   const origin = data?.origin || location.origin;
   const snippet = useMemo(() => template(cfgMode, origin, t), [cfgMode, origin, t]);
-  const copyableSnippet =
-    embedTokenInCopy && issuedToken
-      ? snippet.text.replace('Bearer YOUR_OPSLINK_KEY', `Bearer ${issuedToken.token}`)
-      : snippet.text;
+  const issuedForSelection = selectedKey && issuedToken?.id === selectedKey.id ? issuedToken.token : undefined;
+  useEffect(() => setEmbedTokenInCopy(false), [issuedForSelection, cfgMode, topTab]);
 
   const hostNameLookup = (id: string) =>
     data?.hosts.find((h) => h.id === id)?.name ||
@@ -1431,14 +1433,14 @@ export default function AccessCenter({
           </Select>
         </div>
         <pre className="ac-code-pre" dir="ltr">
-          {copyableSnippet}
+          {snippet.text}
         </pre>
         {snippet.tip && (
           <small style={{ color: 'var(--text-muted)', fontSize: 'var(--font-xs)', lineHeight: 1.45 }}>
             {snippet.tip}
           </small>
         )}
-        {issuedToken && snippet.text.includes('Bearer YOUR_OPSLINK_KEY') && (
+        {issuedForSelection && snippet.text.includes('Bearer YOUR_OPSLINK_KEY') && (
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--font-xs)', cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -1452,10 +1454,28 @@ export default function AccessCenter({
           size="sm"
           variant="secondary"
           icon={copiedId === 'cfg' ? <Check size={13} /> : <Copy size={13} />}
-          onClick={() => void copyText('cfg', copyableSnippet)}
+          onClick={() => {
+            const payload = embedTokenInCopy && issuedForSelection
+              ? snippet.text.replace('Bearer YOUR_OPSLINK_KEY', `Bearer ${issuedForSelection}`)
+              : snippet.text;
+            setEmbedTokenInCopy(false);
+            void copyText('cfg', payload);
+          }}
         >
-          {copiedId === 'cfg' ? t('已复制配置', 'Copied') : t('一键复制配置片段', 'Copy config snippet')}
+          {embedTokenInCopy
+            ? t('复制含密钥配置', 'Copy config with key')
+            : copiedId === 'cfg' ? t('已复制配置', 'Copied') : t('一键复制配置片段', 'Copy config snippet')}
         </Button>
+        {selectedKey?.kind === 'client' && selectedKey.status === 'active' && (
+          <ClientConnectionTest
+            key={`${selectedKey.id}:${cfgMode}:${Boolean(issuedForSelection)}`}
+            mode={cfgMode}
+            origin={origin}
+            clientId={selectedKey.id}
+            issued={issuedForSelection}
+            t={t}
+          />
+        )}
       </section>
 
       {/* Built-in Permission Simulator (Dry-Run) */}
@@ -2323,6 +2343,7 @@ export default function AccessCenter({
                   loading={saving}
                   disabled={
                     saving ||
+                    !draft.name.trim() ||
                     (Boolean(selectedKey) && (selectedKey!.status === 'revoked' || selectedKey!.status === 'expired')) ||
                     (Boolean(draft.id) && !isDirty)
                   }
@@ -2534,27 +2555,29 @@ export default function AccessCenter({
                         {t('撤销', 'Revoke')}
                       </Button>
                     )}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      icon={<Trash2 size={13} />}
-                      disabled={saving}
-                      onClick={() =>
-                        setConfirmDlg({
-                          title: t(`删除密钥「${selectedKey.name}」`, `Delete "${selectedKey.name}"`),
-                          description: t('此操作不可撤销；历史审计与调用日志将保留。', 'Permanent deletion; audit logs remain preserved.'),
-                          impacts: [
-                            t(`永久移除密钥「${selectedKey.name}」(${selectedKey.hint}…)`, `Removes key "${selectedKey.name}" (${selectedKey.hint}…)`),
-                            t('清除所有关联的主机与云账户授权副本', 'Purges all host and cloud delegation copies'),
-                          ],
-                          confirmLabel: t('确认删除', 'Delete key'),
-                          danger: true,
-                          onConfirm: () => runLifecycle(selectedKey, 'delete'),
-                        })
-                      }
-                    >
-                      {t('删除', 'Delete')}
-                    </Button>
+                    {selectedKey.status === 'revoked' && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Trash2 size={13} />}
+                        disabled={saving}
+                        onClick={() =>
+                          setConfirmDlg({
+                            title: t(`删除密钥「${selectedKey.name}」`, `Delete "${selectedKey.name}"`),
+                            description: t('此操作不可撤销；历史审计与调用日志将保留。', 'Permanent deletion; audit logs remain preserved.'),
+                            impacts: [
+                              t(`永久移除密钥「${selectedKey.name}」(${selectedKey.hint}…)`, `Removes key "${selectedKey.name}" (${selectedKey.hint}…)`),
+                              t('清除所有关联的主机与云账户授权副本', 'Purges all host and cloud delegation copies'),
+                            ],
+                            confirmLabel: t('确认删除', 'Delete key'),
+                            danger: true,
+                            onConfirm: () => runLifecycle(selectedKey, 'delete'),
+                          })
+                        }
+                      >
+                        {t('删除', 'Delete')}
+                      </Button>
+                    )}
                   </div>
                 )}
               </section>
@@ -2725,7 +2748,7 @@ key_file = "/etc/opslink/unattended.key"`}
                               if (allPicked) return { ...prev, host_ids: [], host_roles: {} };
                               const roles = { ...prev.host_roles };
                               for (const id of allIds) {
-                                if (!roles[id]) roles[id] = { preset: 'standard', tools: [] };
+                                if (!roles[id]) roles[id] = { preset: 'readonly', tools: [] };
                               }
                               return { ...prev, host_ids: allIds, host_roles: roles };
                             });
@@ -2778,7 +2801,7 @@ key_file = "/etc/opslink/unattended.key"`}
                         <div className="ac-resource-list">
                           {workspaceHosts.map((h) => {
                             const checked = draft.host_ids.includes(h.id);
-                            const role = draft.host_roles[h.id] || { preset: 'standard' as HostPreset, tools: [] };
+                            const role = draft.host_roles[h.id] || { preset: draft.host_preset, tools: [] };
                             const fpStatus = hostFingerprintStatus(h);
                             const isExpanded = checked && (expandedHost === h.id || role.preset === 'custom');
                             return (

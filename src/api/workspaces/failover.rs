@@ -608,7 +608,8 @@ mod tests {
                 observe(c,"k","fixture","w",if index<2{"p"}else{"b"},family,&v)?;
             }
             assert_eq!(c.query_row("SELECT json_extract(state,'$.rounds') FROM ws_failover",[],|r|r.get::<_,i64>(0))?,1);
-            c.execute("UPDATE ws_cloud_accounts SET last_sync=unixepoch()-901",[])?;
+            // Use the same clock as evidence(), even when the fixture crosses a second boundary.
+            c.execute("UPDATE ws_cloud_accounts SET last_sync=?1-901",[t])?;
             assert_eq!(check()?.blocked,Some("dns_stale_or_drift"));
             c.execute("UPDATE client_keys SET revoked=unixepoch()",[])?;
             assert!(check().is_err());

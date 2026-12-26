@@ -192,7 +192,9 @@ fn request<'a>(
         return Err(invalid(id, "Expected an object in _meta"));
     }
     if headers.contains_key("mcp-session-id")
-        && !single(headers, "mcp-session-id").is_some_and(super::public_id)
+        && !single(headers, "mcp-session-id").is_some_and(|id| {
+            id.as_bytes().iter().all(u8::is_ascii_graphic) && super::public_id(id)
+        })
     {
         return Err(invalid(id, "Invalid session header"));
     }
@@ -425,7 +427,11 @@ pub(super) async fn mcp(
                 && input["method"] == "notifications/cancelled"
             {
                 let rid = &input["params"]["requestId"];
-                if rid.is_i64() || rid.is_u64() || rid.as_str().is_some_and(super::public_id) {
+                // Invalid notifications and unknown IDs have the same empty
+                // acknowledgement. Never act on a malformed cancellation.
+                if (rid.is_i64() || rid.is_u64() || rid.as_str().is_some_and(super::public_id))
+                    && input["params"].get("reason").is_none_or(Value::is_string)
+                {
                     transport::cancel(st, key, headers, rid);
                 }
             }

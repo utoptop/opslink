@@ -1416,3 +1416,75 @@ async fn independent_cloud_execution_survives_vault_lock_and_service_restart() -
     assert_eq!(locked_err.code(), "VAULT_LOCKED");
     Ok(())
 }
+
+#[test]
+fn provider_discovery_preserves_legacy_fields_and_separates_netcup_modes() -> AppResult<()> {
+    let catalog = providers();
+    let providers = catalog.as_array().unwrap();
+    assert!(
+        providers
+            .iter()
+            .all(|p| p["capability_scope"] == "implementation")
+    );
+    let netcup = providers
+        .iter()
+        .find(|p| p["provider"] == "netcup")
+        .unwrap();
+    assert_eq!(netcup["fields"], json!(["customer", "key", "secret"]));
+    assert_eq!(netcup["capabilities"], json!(["dns", "scp_instances"]));
+    let ccp = json!(mode("netcup", "example.org")?);
+    let scp = json!(mode("netcup", "scp")?);
+    assert_eq!(netcup["modes"], json!([ccp, scp]));
+    assert_eq!(ccp["workspace_writes"], json!([]));
+    assert_eq!(ccp["api_style"], "action");
+    assert_eq!(scp["api_style"], "rest");
+    assert_eq!(scp["fields"], json!(["token"]));
+    assert_eq!(scp["expiry"], "required");
+    assert_eq!(
+        scp["workspace_writes"],
+        json!(["instance_start", "instance_stop"])
+    );
+    assert!(mode("unknown", "scp").is_err());
+
+    let mut req: Create = serde_json::from_value(json!({
+        "provider":"netcup", "region":"scp", "name":"Fixture", "group_id":"default",
+        "credential":{"token":"fixture-only"}
+    }))?;
+    assert!(req.validate().is_err());
+    req.expires = Some(Utc::now().timestamp() + 3600);
+    req.validate()?;
+    req.extra.push("disks".into());
+    assert!(req.validate().is_err());
+    req.extra.clear();
+    req.region = "example.org".into();
+    assert!(req.validate().is_err());
+    req.credential = serde_json::from_value(json!({
+        "customer":"123", "key":"fixture-key", "secret":"fixture-secret"
+    }))?;
+    req.expires = None;
+    req.validate()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_workspace_writes_fail_before_provider_io() {
+    let mut rpc = Mock::new(vec![]);
+    for (provider, region, operation) in [
+        ("netcup", "example.org", "instance_start"),
+        ("netcup", "example.org", "dns_create"),
+        ("netcup", "scp", "instance_reboot"),
+        ("aliyun", "cn-hangzhou", "instance_unknown"),
+        ("tencent", "ap-hongkong", "dns_delete"),
+        ("cloudflare", "", "instance_start"),
+    ] {
+        let mut a = account(provider, &[]);
+        a.region = region.into();
+        let change = json!({"provider":provider,"region":region,"operation":operation});
+        assert!(
+            writes::apply(&a, &Credential::default(), &mut rpc, &change)
+                .await
+                .is_err()
+        );
+    }
+    assert!(rpc.calls.is_empty());
+}

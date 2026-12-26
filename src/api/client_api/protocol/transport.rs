@@ -23,6 +23,7 @@ struct Scope {
     generation: i64,
     serial: i64,
     oauth_token: Option<String>,
+    workspace_credential: Option<[u8; 32]>,
     session: Option<String>,
     id: String,
 }
@@ -34,6 +35,13 @@ impl Scope {
             generation: key.generation,
             serial: key.serial,
             oauth_token: key.oauth_token_id.clone(),
+            // Rotating workspace keys retain their ID and have no serial.
+            // During overlap, distinguish the two credentials without
+            // retaining either proof in the in-flight table.
+            workspace_credential: key
+                .workspace_proof
+                .as_ref()
+                .map(|proof| *blake3::hash(proof.as_bytes()).as_bytes()),
             session: single(headers, "mcp-session-id").map(str::to_owned),
             // Retain JSON types so request IDs 1 and "1" cannot collide.
             id: id.to_string(),
@@ -264,6 +272,45 @@ mod tests {
         ] {
             assert!(!cancellable(name));
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_notifications_respect_overlapping_workspace_keys()
+    -> crate::error::AppResult<()> {
+        let state = AppState::new(
+            crate::config::Config::from_env(),
+            crate::db::Database::open_in_memory()?,
+        );
+        let active = Key {
+            id: "workspace:shared".into(),
+            scopes: vec!["github.read".into()],
+            workspace_proof: Some("current-proof".into()),
+            ..Default::default()
+        };
+        let previous = Key {
+            workspace_proof: Some("previous-proof".into()),
+            ..active.clone()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-session-id", "same-session".parse().unwrap());
+        let scope = Scope::new(&active, &headers, &json!(42));
+        let (_guard, mut rx) = Inflight::register(&state.client_traffic, scope).unwrap();
+        let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":42,"reason":"no longer needed"}});
+        let mut malformed = cancel.clone();
+        malformed["params"]["reason"] = json!({"text":"unexpected object"});
+        for (caller, message) in [(&previous, cancel.clone()), (&active, malformed)] {
+            let response = super::super::mcp(&state, caller, &headers, message).await?;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let response = super::super::mcp(&state, &active, &headers, cancel).await?;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(rx.try_recv(), Ok(()));
+        Ok(())
     }
 
     #[tokio::test]

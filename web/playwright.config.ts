@@ -7,7 +7,13 @@ export default defineConfig({
   expect: { timeout: 8_000 },
   use: {
     baseURL: 'http://127.0.0.1:4173',
-    channel: 'chrome',
+    channel: process.env.OPSLINK_CHROMIUM ? undefined : 'chrome',
+    launchOptions: {
+      executablePath: process.env.OPSLINK_CHROMIUM || undefined,
+      args: process.env.OPSLINK_CONSTRAINED === '1'
+        ? ['--disable-gpu', '--disable-software-rasterizer']
+        : [],
+    },
     headless: true,
     trace: 'off',
   },

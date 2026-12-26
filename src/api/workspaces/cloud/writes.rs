@@ -101,6 +101,7 @@ pub(in crate::api::workspaces) fn preview(
     let mut before = Value::Null;
     let mut after = Value::Null;
     let op = field(v, "operation");
+    check_supported(&a, op)?;
     match a.provider.as_str() {
         "cloudflare" => {
             let zone = field(&details, "zone_id");
@@ -149,7 +150,6 @@ pub(in crate::api::workspaces) fn preview(
                 || !instance_id(&a.provider, id)
                 || source != format!("cloud_instance:{id}")
                 || r["state"] != desired_state(&a.provider, !start)
-                || a.provider == "netcup" && (a.region != "scp" || op == "instance_reboot")
             {
                 return Err(bad());
             }
@@ -163,6 +163,16 @@ pub(in crate::api::workspaces) fn preview(
         "version":a.version,"source":source,"previous_modified":details["modified_on"],
         "operation":op,"before":before,"after":after}),
     )
+}
+
+fn check_supported(a: &Account, operation: &str) -> AppResult<()> {
+    if !mode(&a.provider, &a.region)?
+        .workspace_writes
+        .contains(&operation)
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 fn check_current(inv: &Inventory, change: &Value) -> AppResult<()> {
@@ -380,6 +390,14 @@ pub(super) async fn apply(
     rpc: &mut impl Rpc,
     change: &Value,
 ) -> AppResult<Inventory> {
+    if field(change, "provider") != a.provider
+        || change
+            .get("region")
+            .is_some_and(|region| region.as_str() != Some(a.region.as_str()))
+    {
+        return Err(conflict());
+    }
+    check_supported(a, field(change, "operation"))?;
     let prior = providers::collect(a, rpc).await?;
     prior.reject_echo(cred)?;
     check_current(&prior, change)?;
@@ -424,8 +442,7 @@ pub(in crate::api::workspaces) async fn execute(st: &AppState, w: &str, id: &str
         let raw = st.vault.decrypt(a.aad().as_bytes(), &cipher).await?;
         serde_json::from_str(&raw).map_err(|_| AppError::VaultLocked)?
     };
-    cred.check(&a.provider, a.expires)?;
-    cred.matches_region(&a.provider, &a.region)?;
+    cred.check(&a.provider, &a.region, a.expires)?;
     let client = transport::client()?;
     let (account, key) = (a.clone(), id.to_owned());
     st.db.with_conn(move|c|{

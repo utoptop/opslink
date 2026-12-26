@@ -44,7 +44,7 @@ async fn run(st: AppState, actor: Actor, account: Account, sealed: String) -> Ap
         let raw = vault.decrypt(account.aad().as_bytes(), &sealed).await?;
         let credential: Credential =
             serde_json::from_str(&raw).map_err(|_| AppError::VaultLocked)?;
-        credential.check(&account.provider, account.expires)?;
+        credential.check(&account.provider, &account.region, account.expires)?;
         Ok::<Credential, AppError>(credential)
     }
     .await;

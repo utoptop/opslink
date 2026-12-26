@@ -776,8 +776,9 @@ fn build_audit_details(account: &Account, args: &Value, is_write: bool, is_high_
 }
 
 pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppResult<CloudCallPlan> {
-    let (spec, is_write, is_high_risk) = match account.provider.as_str() {
-        "cloudflare" => {
+    let connector = mode(&account.provider, &account.region).map_err(|_| denied())?;
+    let (spec, is_write, is_high_risk) = match connector.id {
+        ModeId::Cloudflare => {
             if opt_str(args, "service").is_some() {
                 return Err(AppError::BadRequest(
                     "Cloudflare does not accept custom service/endpoint hosts; use relative path"
@@ -808,7 +809,7 @@ pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppRe
                 is_high_risk,
             )
         }
-        "netcup" if account.region == "scp" => {
+        ModeId::NetcupScp => {
             if opt_str(args, "service").is_some() {
                 return Err(AppError::BadRequest(
                     "Netcup SCP does not accept custom service/endpoint hosts; use relative path"
@@ -839,7 +840,7 @@ pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppRe
                 is_high_risk,
             )
         }
-        "netcup" => {
+        ModeId::NetcupCcp => {
             if opt_str(args, "path").is_some() || opt_str(args, "service").is_some() {
                 return Err(AppError::BadRequest(
                     "Netcup CCP uses action and body/query; custom path or host is not allowed"
@@ -884,7 +885,7 @@ pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppRe
                 is_high_risk,
             )
         }
-        "aliyun" => {
+        ModeId::Aliyun => {
             let action = opt_str(args, "action")
                 .filter(|a| is_valid_action(a))
                 .ok_or_else(|| AppError::BadRequest("Aliyun requires a valid Action name".into()))?;
@@ -1028,7 +1029,7 @@ pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppRe
                 is_high_risk,
             )
         }
-        "tencent" => {
+        ModeId::Tencent => {
             if opt_str(args, "path").is_some() {
                 return Err(AppError::BadRequest(
                     "Tencent Cloud API 3.0 uses service and action; custom path is not allowed"
@@ -1124,7 +1125,6 @@ pub(super) fn plan_call(account: &Account, args: &Value, stamp: String) -> AppRe
                 is_high_risk,
             )
         }
-        _ => return Err(denied()),
     };
     if is_write && account.shared_allow_write == Some(false) {
         return Err(AppError::Structured {
@@ -1614,8 +1614,7 @@ pub(in crate::api) async fn execute_cloud_call_v2(
     };
 
     let cred: Credential = serde_json::from_str(&plain).map_err(|_| AppError::VaultLocked)?;
-    cred.check(&account.provider, account.expires)?;
-    cred.matches_region(&account.provider, &account.region)?;
+    cred.check(&account.provider, &account.region, account.expires)?;
 
     if plan.is_write && ctx.key_kind == "client" {
         crate::api::client_api::write_boundary(

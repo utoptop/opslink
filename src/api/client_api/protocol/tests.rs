@@ -316,6 +316,12 @@ async fn post_negotiates_version_and_streams_a_scoped_tool_error() -> AppResult<
         ..Default::default()
     };
     let mut headers = HeaderMap::new();
+    headers.insert("mcp-session-id", "bad session".parse().unwrap());
+    let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
+    assert_eq!(reply(&headers, ping.clone()).await["error"]["code"], -32602);
+    headers.insert("mcp-session-id", "client-chosen".parse().unwrap());
+    headers.append("mcp-session-id", "second".parse().unwrap());
+    assert_eq!(reply(&headers, ping).await["error"]["code"], -32602);
     headers.insert("mcp-session-id", "client-chosen".parse().unwrap());
     let init = mcp(
         &state,
