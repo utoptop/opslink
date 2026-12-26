@@ -62,7 +62,7 @@ jobs:
       packages: write
     runs-on: ${{ matrix.runner }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - arch: amd64
@@ -97,12 +97,31 @@ jobs:
           cache-to: type=gha,mode=max,scope=opslink-${{ matrix.arch }}
           outputs: type=image,name=${{ env.GHCR }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
       - name: Scan the exact platform image
+        id: scan
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
           image-ref: ${{ env.GHCR }}@${{ steps.build.outputs.digest }}
           scanners: vuln
+          format: json
+          output: image-findings.json
           severity: HIGH,CRITICAL
           exit-code: '1'
+      - name: Report blocking package versions in check annotations
+        if: failure() && steps.scan.outcome == 'failure'
+        run: |
+          if [[ ! -s image-findings.json ]]; then
+            echo "::error::Trivy failed before generating an image report"
+            exit 1
+          fi
+          jq -r '.Results[]?.Vulnerabilities[]? |
+            [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "unfixed")] |
+            join(" ") | gsub("[^a-zA-Z0-9._+ ~:-]"; "_") | "::error::" + .' image-findings.json
+      - name: Verify non-root startup, readiness and source revision
+        env:
+          IMAGE: ${{ env.GHCR }}@${{ steps.build.outputs.digest }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: bash .github/scripts/smoke-image.sh
       - name: Export verified platform digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}

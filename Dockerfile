@@ -24,7 +24,9 @@ RUN npm run build
 # ==============================================================================
 # Stage 2: Build single-binary Rust Edition 2024 backend with embedded web/dist
 # ==============================================================================
-FROM rust:1-bookworm AS dependency-builder
+# Native musl builds for both Linux architectures. The runtime has no dynamic loader.
+FROM rust:1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS dependency-builder
+RUN apk add --no-cache build-base pkgconf
 WORKDIR /app
 
 ARG CARGO_BUILD_JOBS=3
@@ -51,21 +53,20 @@ COPY --from=frontend-builder /app/web/dist ./web/dist
 RUN touch src/lib.rs src/main.rs \
     && cargo build --release --locked \
     && test "$(stat -c%s target/release/aegis-ssh)" -gt 3000000 \
+    && readelf -l -d target/release/aegis-ssh > /tmp/elf-headers \
+    && ! grep -Eq 'INTERP|NEEDED' /tmp/elf-headers \
     && mkdir -p /data \
     && chown 65532:65532 /data
 
 # ==============================================================================
 # Stage 3: Minimal distroless nonroot runtime image
 # ==============================================================================
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
-FROM scratch
-# Omit libstdc++'s GDB Python helpers even from the underlying image layers.
-COPY --from=runtime --exclude=**/*.py --exclude=**/*.pyc / /
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /home/nonroot
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ARG VCS_REF=unversioned
 ARG SOURCE_URL
-ARG VERSION=3.5.0
+ARG VERSION=3.5.1
 LABEL org.opencontainers.image.title="OpsLink" org.opencontainers.image.version="${VERSION}" org.opencontainers.image.source="${SOURCE_URL}" org.opencontainers.image.revision="${VCS_REF}"
 ENV MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=131072 TOKIO_WORKER_THREADS=3
 
