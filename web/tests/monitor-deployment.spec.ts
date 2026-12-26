@@ -159,8 +159,8 @@ test('Generate single-use Docker templates in bulk, display first reports and pr
     await modal.screenshot({ path: info.outputPath('agent-live.png') });
     await modal.getByLabel('cache-02').check();
     await docker.check();
-    page.once('dialog', (d) => d.accept());
     await modal.getByRole('button', { name: '生成替换配置' }).click();
+    await page.getByRole('button', { name: '确认生成替换配置', exact: true }).click();
     await modal.getByRole('button', { name: 'Docker Compose' }).click();
     await expect(modal).toContainText('OPSLINK_DOCKER_GID');
     await page.setViewportSize({ width: 390, height: 844 });

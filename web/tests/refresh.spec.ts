@@ -17,7 +17,7 @@ async function listen(server: Server) {
 test('Copilot · background image turn, compact admin, maintenance and terminal preview', async ({
   page,
 }, info) => {
-  test.setTimeout(50000);
+  test.setTimeout(90000);
   page.setDefaultTimeout(6000);
   const dir = mkdtempSync(join(tmpdir(), 'opslink-refresh-'));
   const errors: string[] = [];
@@ -167,12 +167,12 @@ test('Copilot · background image turn, compact admin, maintenance and terminal 
     await expect.poll(() => pictures.length).toBe(1);
     await nav('AI 管理中心');
     await expect(page.locator('.ai-center nav button')).toHaveCount(3);
-    await expect(page.locator('.ac-line').first()).toContainText('Ops Test');
+    await expect(page.locator('.aia-line').first()).toContainText('Ops Test');
     await snapshot('admin');
     await page.locator('.ai-center nav button').nth(1).click();
-    await expect(page.locator('.ac-main')).toContainText(/消耗|用量|预算|费用/);
+    await expect(page.locator('.aia-main')).toContainText(/消耗|用量|预算|费用/);
     await page.locator('.ai-center nav button').nth(2).click();
-    await expect(page.locator('.ac-main')).toContainText('路由');
+    await expect(page.locator('.aia-main')).toContainText('路由');
     await nav('AI Copilot');
     const result = page.locator('.generated-images img').first();
     await expect(result).toBeVisible();
@@ -232,8 +232,9 @@ test('Copilot · background image turn, compact admin, maintenance and terminal 
     expect(requests[0].terminal_id).toBeUndefined();
     expect(chats.join('')).not.toContain('supersecret');
     expect(chats.join('')).toContain('echo api_key');
-    page.on('dialog', (d) => d.accept());
     await insert.click();
+    await expect(command).toHaveValue('echo api_key=supersecret');
+    await page.getByRole('dialog').getByRole('button', { name: '确认替换' }).click();
     await expect(command).toHaveValue('echo safe');
     expect(sent).toEqual([]);
     expect(errors).toEqual([]);

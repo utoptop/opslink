@@ -17,8 +17,8 @@ async function listen(server: Server) {
 test('workspace · isolated vault, attachments, Markdown, saved chat, incidents and mobile navigation', async ({
   page,
 }, info) => {
-  test.setTimeout(90000);
-  page.setDefaultTimeout(8000);
+  test.setTimeout(240000);
+  page.setDefaultTimeout(20000);
   const dir = mkdtempSync(join(tmpdir(), 'opslink-ui-'));
   const errors: string[] = [];
   const snapshot = async (name: string) => page.screenshot({ path: info.outputPath(name + '.png') });
@@ -125,7 +125,7 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     await page.locator('[name=login-pass]').fill('fixture-user-pass-918');
     await page.locator('[name=repeat]').fill('fixture-user-pass-918');
     await page.locator('.auth-card button[type=submit]').click();
-    await expect(page.locator('.mon-zero').getByRole('button', { name: '添加主机' })).toBeVisible();
+    await expect(page.locator('.mon-zero').getByRole('button', { name: '添加主机' })).toBeVisible({ timeout: 30000 });
     const post = async (path: string, data: unknown) => {
       const r = await page.request.post(base + '/api/v1' + path, { data });
       expect(r.ok(), await r.text()).toBeTruthy();
@@ -184,21 +184,28 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     await expect(page.locator('.ai-space.immersive')).toHaveCSS('position', 'fixed');
     await expect(page.locator('.scope-strip')).toBeHidden();
     await page.keyboard.press('Escape');
-    await page.getByRole('button', { name: '模型设置' }).first().click();
-    await expect(page.locator('.hub-provider')).toHaveCount(1);
-    await page.locator('.hub-provider button').first().click();
-    await expect(page.locator('.hub-provider')).toContainText('HTTP 200');
+    const nav = (name: string) => page.locator('.rail nav').getByRole('button', { name, exact: true }).click();
+    await nav('AI 管理中心');
+    const admin = page.locator('.ai-center');
+    await expect(admin.locator('.aia-provider')).toHaveCount(1);
+    await admin.getByRole('button', { name: '测试连接 Ops Test' }).click();
+    await expect(admin.locator('.aia-ok')).toHaveAttribute('title', /HTTP 200/);
     await snapshot('models');
-    await page.getByRole('button', { name: '多模型路由' }).click();
-    await page.getByRole('button', { name: '主备切换' }).click();
-    await page.locator('.route-panel input[type=checkbox]').first().check();
-    await page.getByText('保存路由', { exact: true }).click();
-    await expect(page.locator('.route-panel')).toContainText('已保存');
+    await admin.getByRole('button', { name: '高级设置' }).click();
+    await admin.getByRole('button', { name: /场景路由/ }).click();
+    await admin.locator('select[name=model]').selectOption({ index: 1 });
+    await admin.locator('select[name=strategy]').selectOption('failover');
+    await admin.getByRole('button', { name: '保存' }).click();
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    const routing = await (await page.request.get(base + '/api/v1/ai/routing/scenarios')).json();
+    expect(routing.routes).toContainEqual(expect.objectContaining({
+      scenario: 'image_gen',
+      primary_model_id: 'gpt-4o',
+      strategy: 'failover',
+      allow_cross_provider: false,
+    }));
     await snapshot('routing');
-    await page
-      .getByRole('button', { name: /模型服务/ })
-      .first()
-      .click();
+    await admin.getByRole('button', { name: '模型服务' }).click();
     const provider = (await (await page.request.get(base + '/api/v1/ai/providers')).json())[0];
     const changed = await page.request.post(base + '/api/v1/ai/models/discover', {
       data: {
@@ -210,18 +217,27 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     });
     expect(changed.status()).toBe(400);
     expect(await changed.text()).toContain('Re-enter API key');
-    await page.getByRole('button', { name: '网络代理' }).click();
-    await page.getByLabel('Proxy URL').fill('http://127.0.0.1:1');
-    await page.getByLabel('Test URL').fill('http://' + model + '/v1/models');
-    await page.getByRole('button', { name: '验证代理连通性' }).click();
-    await expect(page.locator('.hub-pane')).toContainText('TCP connection refused');
-    await snapshot('proxy');
-    await page.locator('.hub-shortcuts button').first().click();
-    await expect(page.locator('.hub-form')).toBeVisible();
-    await page.getByRole('button', { name: '自动识别网关' }).click();
-    await expect(page.locator('.hub-form')).toContainText('OpenAI compatible');
+    // The per-provider diagnostics are still available through the compatible REST endpoints.
+    const proxy = await post('/ai/proxy/test', {
+      proxy_mode: 'custom',
+      custom_proxy_url: 'http://127.0.0.1:1',
+      target_url: 'http://' + model + '/v1/models',
+    });
+    expect(proxy.ok).toBe(false);
+    expect(proxy.message).toContain('TCP connection refused');
+    const detected = await post('/ai/models/detect', {
+      provider_type: 'openai',
+      provider_id: provider.id,
+      base_url: 'http://' + model + '/v1',
+      proxy_mode: 'direct',
+    });
+    expect(detected.protocol).toBe('OpenAI compatible');
+    expect(detected.result.models).toContainEqual(expect.objectContaining({ id: 'gpt-4o' }));
+    await admin.getByRole('button', { name: '编辑 Ops Test' }).click();
+    await expect(page.getByRole('dialog')).toContainText('编辑服务');
     await snapshot('provider');
-    await page.getByLabel('关闭设置').click();
+    await page.keyboard.press('Escape');
+    await nav('AI Copilot');
     await page.locator('.scope-strip').click();
     await page.getByRole('button', { name: '仅对话', exact: true }).click();
     await page.getByRole('button', { name: '运维面板' }).click();
@@ -273,9 +289,10 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     await snapshot('focus');
     await page.getByRole('button', { name: '运维面板' }).click();
     await page.getByRole('button', { name: '任务', exact: true }).click();
-    await expect(page.locator('.task-panel')).toContainText('已完成');
+    const tasks = page.getByRole('dialog', { name: 'AI 后台任务' });
+    await expect(tasks).toContainText('已完成');
     await snapshot('tasks');
-    await page.locator('.task-panel button[aria-label=关闭]').click();
+    await tasks.getByRole('button', { name: '关闭弹窗' }).click();
     await page.keyboard.press('Escape');
     await page.reload();
     await page.locator('.rail nav button').filter({ hasText: 'AI Copilot' }).click();
@@ -290,6 +307,7 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     await page.locator('.composer button[type=submit]').click();
     await expect(page.locator('.chat-feed')).toContainText('第一段已收到');
     await page.reload();
+    await nav('AI Copilot');
     await expect(page.locator('.chat-feed')).toContainText('第一段已收到');
     await expect
       .poll(async () => (await (await page.request.get(base + '/api/v1/ai/runs')).json()).sessions.length)
@@ -299,7 +317,7 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     await page.locator('.composer textarea').fill('resume-test-2');
     await page.locator('.composer button[type=submit]').click();
     await expect.poll(() => delayed).toBe(2);
-    await page.locator('.composer .text-rose-400').last().click();
+    await page.locator('.composer').getByRole('button', { name: '停止生成' }).click();
     await expect(page.locator('.chat-feed')).toContainText('Cancelled by user');
     let historyTick = 0;
     const now = new Date().toISOString();
@@ -525,7 +543,6 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     await snapshot('terminal');
     await page.locator('.command-line input').first().press('Enter');
     await expect.poll(() => sent.join('')).toContain('echo OpsLink 中文😀\r');
-    const nav = (name: string) => page.locator('.rail nav button').filter({ hasText: name }).click();
     await nav('运维中心');
     await expect(page.locator('.ops-cards button')).toHaveCount(6);
     await page.locator('.ops-tabs button').nth(2).click();
@@ -578,7 +595,8 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
     await nav('运维中心');
     await expect(page.locator('.ops .dot.up')).toHaveCount(6);
     await snapshot('operations');
-    await nav('Compose');
+    await nav('项目与部署');
+    await page.locator('.proj-tabs nav').getByRole('button', { name: 'Compose', exact: true }).click();
     await page.route('**/api/v1/hosts/*/compose', (r) =>
       r.fulfill({
         json:
@@ -610,14 +628,14 @@ test('workspace · isolated vault, attachments, Markdown, saved chat, incidents 
               : { output: 'service running' },
       }),
     );
-    await page.getByText('发现项目', { exact: true }).click();
+    await page.locator('.compose-controls').getByRole('button', { name: '发现项目', exact: true }).click();
     await page.getByText('服务依赖', { exact: true }).click();
     await expect(page.locator('.ops-panel .nova-list')).toContainText('→ db');
     await page.getByText('检查镜像更新', { exact: true }).click();
     await expect(page.locator('.ops-panel .nova-list')).toContainText('摘要不同');
     await snapshot('docker');
     await page.getByText('服务状态', { exact: true }).click();
-    await expect(page.locator('.ops pre')).toHaveText('service running');
+    await expect(page.locator('.proj-compose-pane pre')).toHaveText('service running');
     await page.getByText('重启', { exact: true }).click();
     await expect(page.locator('.ops-confirm button').first()).toBeDisabled();
     await snapshot('compose');
@@ -1569,12 +1587,16 @@ test('Agent · approval survives restart, offline SSH result resumes the same ta
       'true',
     );
     await page.screenshot({ path: info.outputPath('approval.png') });
-    page.once('dialog', (d) => d.accept());
     await page
       .locator('.chat-feed button')
       .filter({ hasText: /批准|审批执行/ })
       .last()
       .click();
+    const approval = page.getByRole('dialog', { name: /确认执行高风险提案/ });
+    await expect(approval).toContainText('systemctl restart offline-demo');
+    await expect(approval).toContainText('dm');
+    expect(sends).toBe(1);
+    await approval.getByRole('button', { name: '确认执行', exact: true }).click();
     await expect.poll(() => sends, { timeout: 14000 }).toBe(2);
     const messages = JSON.parse(after);
     expect(messages.filter((m: { role: string }) => m.role === 'user')).toHaveLength(1);

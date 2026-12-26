@@ -192,7 +192,7 @@ Turbo 跳过该密钥新提交操作的逐次审批。开启前的待审操作�
 
 ## 协议与排错
 
-- MCP 支持 [初始化式连接](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 以及 [2026-07-28 按请求传递版本的连接](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)。使用 HTTP POST，返回 JSON 或空的 202 通知回执。无需订阅 GET 事件流。
+- MCP 支持 [初始化式连接](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 以及 [2026-07-28 按请求传递版本的连接](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)。使用 HTTP POST，支持 JSON、按需 SSE 进度与空的 202 通知回执。详见[工具分页、资源、提示模板与取消](control-plane/mcp.md)。
 - HTTP 401 优先核对 Bearer、有效期和密钥是否已撤销。403 核对主机、权限、Origin 与上游网络策略。429 请降低频率。423 表示缺少可用的 SSH 或项目凭据。手动模式请管理员解锁，服务模式请对照[授权手册](2.9.0/UNATTENDED.md)检查该密钥和目标。
 - 现代 MCP 请求必须保持 `MCP-Protocol-Version`、`Mcp-Method` 和调用工具时的 `Mcp-Name` 与正文一致。代理丢弃这些请求头将导致 `-32020`。协议版本不受支持时查看 `-32022` 的候选版本。
 - 使用 `cargo build --locked` 后可运行 `python3 -I -B scripts/client_protocol_smoke.py`。该脚本只使用临时数据库、随机测试密钥和本机回环地址。安装测试依赖 `asyncssh` 后追加 `--ssh` 还会通过临时 SSH 服务和 WebSocket PTY 验证审批、重复请求、直控、终端共享、撤销和回读。模拟器只响应预定义文本，不会执行 shell。测试不需要真实模型账户或远程服务器。

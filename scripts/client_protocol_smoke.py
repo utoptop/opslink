@@ -97,7 +97,7 @@ def rpc(method, rid, params=None):
     return msg
 
 
-LOG_TOOLS = {"container_logs", "service_logs", "task_logs"}
+LOG_TOOLS = {"container_logs", "service_logs", "task_logs", "job_logs"}
 
 
 def check_protocol(s, key, target, other):
@@ -111,7 +111,22 @@ def check_protocol(s, key, target, other):
     assert s.api("/client/mcp", b"{", token=token, status=400)["error"]["code"] == -32700
 
     schema = s.api("/client/openapi.json")
-    assert len(schema["paths"]) == 31
+    # The public reference grows with the tool registry. Check the shape and
+    # identity of each operation, then compare the authenticated view to the
+    # actual grant rather than freezing an obsolete number of paths.
+    prefix = "/api/v1/client/tools/"
+    assert schema["security"] == [{"OpsLinkKey": []}]
+    public_tools = set()
+    for path, methods in schema["paths"].items():
+        assert set(methods) == {"post"}
+        op = methods["post"]
+        name = op["operationId"]
+        assert name and name not in public_tools and path == prefix + name
+        public_tools.add(name)
+        assert op["requestBody"]["content"]["application/json"]["schema"]["type"] == "object"
+        assert op["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "object"
+    assert {"hosts_list", "host_metrics", "server_exec", "cloud_api_call", "github_api_call"} <= public_tools
+    assert LOG_TOOLS <= public_tools
     assert schema["openapi"] == "3.1.0" and schema["servers"][0]["url"] == ORIGIN
     assert schema["components"]["securitySchemes"]["OpsLinkKey"]["scheme"] == "bearer"
     assert schema["paths"]["/api/v1/client/tools/server_exec"]["post"]["x-openai-isConsequential"]
@@ -123,6 +138,15 @@ def check_protocol(s, key, target, other):
     assert "hosts_list" in names and "host_metrics" in names and "server_exec" not in names
     assert len(names) == len(set(names))
     assert LOG_TOOLS.isdisjoint(names)
+    assert set(names) == set(me["effective_tools"]) < public_tools
+    scoped = s.api("/client/openapi.json", token=token)
+    assert set(scoped["paths"]) == {prefix + name for name in names}
+    for tool in catalog:
+        operation = scoped["paths"][prefix + tool["name"]]["post"]
+        assert operation["operationId"] == tool["name"]
+        assert operation["requestBody"]["content"]["application/json"]["schema"] == tool["inputSchema"]
+        assert operation["responses"]["200"]["content"]["application/json"]["schema"] == tool["outputSchema"]
+        assert operation["x-openai-isConsequential"] is False
     exported = s.api("/client/openai", token=token)
     assert exported == s.api("/client/openai?format=responses", token=token)
     wrapped = s.api("/client/openai?format=chat", token=token)
@@ -171,7 +195,17 @@ def check_protocol(s, key, target, other):
     assert mcp(init)["result"]["protocolVersion"] == "2025-11-25"
     assert mcp(notify, status=202) is None
     assert mcp(listing)["result"]["tools"] == catalog
-    mcp(listing, status=403, headers={"Origin": "https://other.example.org"})
+    # Remote MCP uses a Bearer credential without ambient browser cookies.
+    # A cross-origin request carrying both must never inherit admin access.
+    foreign = {"Origin": "https://other.example.org"}
+    mcp(listing, status=403, headers=foreign, admin=True)
+    for origin in ("null", "https://other.example.org/path"):
+        mcp(listing, status=403, headers={"Origin": origin})
+    assert mcp(listing, headers=foreign)["result"]["tools"] == catalog
+    outside = rpc("tools/call", "outside", {"name": "host_metrics", "arguments": {"host_id": other}})
+    denied = mcp(outside, headers=foreign)["result"]
+    assert denied["isError"] and denied["structuredContent"]["error"]["code"] == "CLIENT_SCOPE"
+    s.api("/client/mcp", listing, admin=True, headers=foreign, status=403)
     hidden = rpc("tools/call", "no", {"name": "server_exec", "arguments": {"host_id": target}})
     hidden_error = mcp(hidden, status=400)["error"]
     assert hidden_error["code"] == -32602 and hidden_error["data"]["status"] == 403
@@ -447,8 +481,16 @@ def main():
             db.close()
             cached=s.api("/monitor/fleet?cached=true",admin=True)
             assert cached["online_hosts"]==0 and cached["total_hosts"]==2
-            assert all(not row["error"] for row in cached["hosts"])
-            assert next(row for row in cached["hosts"] if row["host_id"]==hosts[0])["snapshot"]["cpu_percent"]==37.5
+            history = {row["host_id"]: row for row in cached["hosts"]}
+            assert set(history) == set(hosts)
+            assert history[hosts[0]]["freshness"] == "stale" and history[hosts[0]]["snapshot"]["cpu_percent"] == 37.5
+            assert history[hosts[1]]["freshness"] == "missing" and history[hosts[1]]["snapshot"] is None
+            # An earlier scheduler pass may already have reported the offline fixtures.
+            for row in history.values():
+                if row["collection_status"] in {"ssh_unreachable", "collection_failed"}:
+                    assert row["error"] and row["error"] == row["error_reason"]
+                else:
+                    assert row["collection_status"] in {"stale", "unknown"} and not row["error"]
             current=s.api("/monitor/fleet?refresh=true&host_ids="+hosts[0],admin=True)["hosts"][0]
             assert current["error"] and current["snapshot"]["cpu_percent"]==37.5
             [machine]=s.api("/client/tools/fleet_status",{},token=key["token"])["hosts"]

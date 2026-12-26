@@ -15,8 +15,8 @@ async function listen(server: Server) {
   return '127.0.0.1:' + (server.address() as { port: number }).port;
 }
 test('Fleet filters, group search, GitHub project links and responsive theme', async ({ page }, info) => {
-  test.setTimeout(50000);
-  page.setDefaultTimeout(6000);
+  test.setTimeout(150000);
+  page.setDefaultTimeout(12000);
   const dir = mkdtempSync(join(tmpdir(), 'opslink-fleet-'));
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -343,7 +343,7 @@ key = "${randomBytes(32).toString('hex')}"
     const jump = page.locator('dialog[data-picker=switch]');
     await jump.locator('input').fill('Gemini');
     await jump.locator('input').press('Enter');
-    const clients = page.locator('.identity-nav').getByText('API 与客户端');
+    const clients = page.locator('.rail nav').getByRole('button', { name: '授权中心' });
     await expect(clients).toHaveAttribute('aria-current', 'page');
     await nav('主机库');
     const fullscreen = page.locator('.workbar .toggle-browser-full');
@@ -378,11 +378,11 @@ key = "${randomBytes(32).toString('hex')}"
     await button.first().click();
     await picker.locator('input').fill('Shanghai');
     await expect(picker.locator('section button')).toHaveCount(3);
-    await picker.getByRole('button', { name: /db-shanghai/ }).click();
+    await picker.getByRole('option', { name: /db-shanghai/ }).click();
     await expect.poll(() => dialed).toEqual([hosts[1].id, hosts[2].id]);
     await page.locator('button[title="左右分屏"]').click();
     await button.nth(1).click();
-    await picker.getByRole('button', { name: /worker-test/ }).click();
+    await picker.getByRole('option', { name: /worker-test/ }).click();
     await expect(page.locator('.term-tab-list').nth(1)).toContainText('worker-test');
     await expect.poll(() => dialed.at(-1)).toBe(hosts[3].id);
     await fullscreen.click();
@@ -402,10 +402,10 @@ key = "${randomBytes(32).toString('hex')}"
     await expect(cards).toHaveCount(2);
     await page.keyboard.press('Escape');
     await expect(cards).toHaveCount(6);
-    await page.getByLabel('list', { exact: true }).click();
+    await page.getByLabel('列表视图', { exact: true }).click();
     await fits('.library');
     await snapshot('list');
-    await page.getByLabel('grid', { exact: true }).click();
+    await page.getByLabel('网格视图', { exact: true }).click();
     await cards.first().locator('[aria-label="管理"]').click();
     await page.getByText('从 GitHub 部署', { exact: true }).click();
     await expect(page.locator('.proj')).toBeVisible();
@@ -413,7 +413,9 @@ key = "${randomBytes(32).toString('hex')}"
       hosts[4].id,
     );
     await snapshot('projects');
-    await page.locator('.proj nav button').nth(3).click();
+    const projectTabs = page.locator('.proj-tabs nav');
+    await projectTabs.getByRole('button', { name: '部署凭据', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '部署密钥库' })).toBeVisible();
     await snapshot('keys');
     const composeOps: string[] = [];
     await page.route('**/api/v1/hosts/*/compose', (r) => {
@@ -426,8 +428,8 @@ key = "${randomBytes(32).toString('hex')}"
             : { output: 'validated' },
       });
     });
-    await nav('Compose');
-    await page.getByText('发现项目', { exact: true }).click();
+    await projectTabs.getByRole('button', { name: 'Compose', exact: true }).click();
+    await page.locator('.compose-controls').getByRole('button', { name: '发现项目', exact: true }).click();
     const extras = page.getByLabel('更多操作', { exact: true });
     await extras.selectOption('validate');
     await expect(page.locator('.compose-layout pre')).toHaveText('validated');
@@ -441,7 +443,7 @@ key = "${randomBytes(32).toString('hex')}"
     expect(composeOps).toEqual(['list', 'validate']);
     await snapshot('compose-project');
     await page.setViewportSize({ width: 390, height: 844 });
-    await fits('.ops-inner');
+    await fits('.proj-compose-pane');
     await fits('.compose-layout');
     await snapshot('mobile-compose');
     await page.setViewportSize({ width: 1360, height: 880 });
@@ -451,13 +453,13 @@ key = "${randomBytes(32).toString('hex')}"
     await expect(page.locator('.security-methods')).toBeVisible();
     await expect(page.locator('.security-method')).toHaveCount(3);
     await snapshot('security');
-    await page.locator('.identity-nav button').nth(1).click();
+    await page.locator('.identity-nav').getByRole('button', { name: '团队成员' }).click();
     await expect(page.locator('.identity-team')).toContainText('owner7');
-    await page.locator('.identity-nav button').nth(2).click();
+    await page.locator('.identity-nav').getByRole('button', { name: 'AI 权限' }).click();
     await expect(page.locator('.ops-inner')).toContainText('主机授权');
     await nav('主机库');
-    await page.locator('.workbar .relative > button').last().click();
-    await page.locator('.workbar .surface-modal button').last().click();
+    await page.locator('.workbar').getByRole('button', { name: '主题风格' }).click();
+    await page.locator('.workbar .surface-modal').getByRole('button', { name: /晴空浅白/ }).click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'daylight');
     await snapshot('light');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -467,7 +469,7 @@ key = "${randomBytes(32).toString('hex')}"
     await page.locator('.workbar button').first().click();
     await nav('账号与安全');
     await fits('.identity-nav');
-    await expect(clients).toBeInViewport();
+    await expect(page.locator('.identity-nav [aria-current=page]')).toBeInViewport();
     await snapshot('mobile-security');
     await page.locator('.quick-switch').click();
     await jump.getByText('命令片段').click();

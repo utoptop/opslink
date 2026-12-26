@@ -881,7 +881,7 @@ test.describe('OpsLink 3.2.0 Comprehensive Verification', () => {
 
     // Switch to obsidian and verify theme tokens switch cleanly
     await page.locator('.workbar button[title="主题风格"]').click();
-    await page.getByRole('button', { name: /深海薄荷/ }).click();
+    await page.getByRole('button', { name: /石墨薄荷/ }).click();
     const obsidianCheck = await page.evaluate(() => ({
       theme: document.documentElement.dataset.theme,
       canvas: getComputedStyle(document.documentElement).getPropertyValue('--bg-canvas').trim(),
@@ -892,4 +892,49 @@ test.describe('OpsLink 3.2.0 Comprehensive Verification', () => {
     expect(tracker.nativeDialogs).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+});
+
+test('Control navigation · account favorites, bilingual commands, recent pages and mobile focus', async ({ page }, info) => {
+  const tracker: MockTracker = { resealCalls: [], approvalCalls: [], mkdirCalls: [], nativeDialogs: [] };
+  await installFullMocks(page, tracker);
+  await page.setViewportSize({ width: 1366, height: 860 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.addInitScript(() => localStorage.setItem('aegis_locale', 'en'));
+  await page.goto('/');
+  const nav = page.getByRole('navigation', { name: 'Main navigation' });
+  await expect(nav.getByRole('group')).toHaveCount(7);
+  const groups = ['Overview', 'Infrastructure', 'Integrations', 'AI & MCP', 'Operations', 'Security', 'Settings'];
+  for (const name of groups) await expect(nav.getByRole('group', { name, exact: true })).toHaveCount(1);
+  await nav.getByRole('button', { name: 'Hosts', exact: true }).click();
+  await expect(page.locator('.workbar-trail')).toContainText('Infrastructure');
+  await expect(page.locator('.library')).toBeVisible();
+  await page.getByRole('button', { name: 'Add page to favorites' }).click();
+  await expect(page.locator('.page-favorite')).toHaveAttribute('aria-pressed', 'true');
+  await page.screenshot({ path: info.outputPath('infrastructure.png'), animations: 'disabled' });
+  await nav.getByRole('button', { name: 'Monitoring', exact: true }).click();
+  await page.reload();
+  await expect(nav).toBeVisible();
+  await nav.getByRole('button', { name: 'Identity', exact: true }).click();
+  await page.keyboard.press('Control+j');
+  const dialog = page.getByRole('dialog', { name: 'Quick switch' });
+  const results = dialog.getByRole('option');
+  await expect(results.first()).toContainText('Hosts');
+  await expect(results.nth(1)).toContainText('Monitoring');
+  await dialog.getByRole('combobox').fill('授权中心');
+  await expect(results).toHaveCount(1);
+  await expect(results).toContainText('Access Center');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.ac-shell')).toBeVisible();
+  await expect(nav.locator('[aria-current=page]')).toHaveAccessibleName('Access Center');
+  await page.setViewportSize({ width: 375, height: 812 });
+  const toggle = page.locator('header.workbar button[aria-keyshortcuts="Alt+B"]');
+  await toggle.click();
+  await expect(nav.locator('[aria-current=page]')).toBeFocused();
+  await expect(nav.getByRole('button', { name: 'AI Admin', exact: true })).toBeInViewport();
+  await page.screenshot({ path: info.outputPath('mobile-navigation.png'), animations: 'disabled' });
+  await page.keyboard.press('Escape');
+  await expect(nav).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  expect(await page.locator('header.workbar').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  expect(tracker.nativeDialogs).toEqual([]);
 });

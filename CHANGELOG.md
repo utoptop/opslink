@@ -1,5 +1,16 @@
 # 变更记录
 
+## 未发布 · 控制平面与授权边界（数据库 v30）
+
+- OAuth 授权收紧至所选范围、资源与当前策略版本。签发新密钥时在同一事务内创建授权码。刷新、撤销、修改授权和密钥轮换后重新检查。**升级后旧 OAuth 会话需要重新授权**。原 API Key 和客户端注册保留。
+- MCP 按权限筛选和分页发现，增加工具 Schema 资源、只作审查的提示模板、请求进度和限定会话的只读取消。未授权目标统一拒绝。外部目录探测加入协商、分页和冲突处理。[协议说明](docs/control-plane/mcp.md)
+- 个人密钥写入可暂停。已排队和待审批的个人写入取消，恢复要求重新验证身份且不重放任务。工作空间服务密钥、其他执行入口与已发出的命令不受此开关控制。[控制接口](docs/control-plane/control.md)
+- 云账户连接模式、采集能力、到期规则和工作空间变更类型统一从 Rust 注册表读取。补全云账户测试、迁移与共享相关的 [OpenAPI 契约](docs/3.0.2/workspaces.openapi.json)。四家云只测本地夹具。
+- 新建个人密钥的主机预设改为只读，写入默认使用面板审批。支持同源连接测试，切换其他密钥时清除新签发的令牌展示。界面在撤销后才提供删除按钮。
+- 新增七组导航、命令面板收藏与历史、个人调用路径和按游标重连的状态流。Docker 套接字采集改为显式选择。[界面说明](docs/control-plane/navigation.md)
+- 新增就绪探测和追踪标识。配置备份密钥后，升级旧 SQLite 库前生成加密快照并解密校验。[升级与回滚](docs/control-plane/upgrade.md)
+- 调整镜像发布流程。正式发布要求匹配代码版本的新标签，通过 CI、架构扫描、SBOM、来源和签名检查。未验证远端发布或生产升级。
+
 ## 3.4.0
 
 - **标准 MCP Streamable HTTP + OAuth 2.1 直接登录授权（schema v29）**：新增标准根路径 `/mcp`（与既有 `/api/v1/client/mcp` 100% 互通并完全兼容既有 `olk_`/`ows_` 密钥），完整实现 RFC 9728（Protected Resource Metadata + 401 `WWW-Authenticate`）、RFC 8414（Authorization Server Metadata + OpenID Discovery 别名）、RFC 7591 动态客户端注册（`/oauth/register`）、MCP Client ID Metadata Documents（CIMD）、PKCE S256、RFC 8707 Resource Indicators、令牌轮换刷新（`/oauth/token`，锁库后仍可自动刷新）及 RFC 7009 吊销（`/oauth/revoke`）。ChatGPT Connectors / Apps、Antigravity、Claude、Cursor、Codex 等 AI 客户端只需粘贴 `/mcp` 地址即可自动唤起 OpsLink 浏览器登录与细粒度权限确认页（`/oauth/authorize`）。

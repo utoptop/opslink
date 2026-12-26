@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/badge/license-MIT-16a34a?style=flat-square)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-f97316?style=flat-square)](Cargo.toml)
 [![Docker](https://img.shields.io/badge/docker-amd64%20%7C%20arm64-0284c7?style=flat-square)](https://hub.docker.com/r/utoptop/opslink)
-[![Schema](https://img.shields.io/badge/schema-v29%20%7C%20SQLite%20%2F%20PG19-6366f1?style=flat-square)](src/db/v29.sql)
+[![Schema](https://img.shields.io/badge/schema-v30%20%7C%20SQLite%20%2F%20PG19-6366f1?style=flat-square)](src/db/v30.sql)
 
 [Quick Start](#quick-start) · [Core Capabilities](#core-capabilities) · [AI & MCP Gateway](#ai-client--protocol-gateway) · [Security Model](#security-model) · [Configuration](#configuration) · [Changelog](CHANGELOG.md)
 
@@ -17,6 +17,8 @@
 ---
 
 ## Overview
+
+> **Unreleased schema 30** requires existing OAuth clients to repeat consent. Keep the previous binary, back up the entire volume and key material, and test [upgrade and rollback](docs/control-plane/upgrade.md) before switching. Configure a backup key to enable verified pre-upgrade SQLite snapshots. The 3.4.0 release sources predate these changes.
 
 OpsLink consolidates fleet SSH management, real-time server and container telemetry, SFTP file operations, Git/Compose deployments, multi-cloud management, GitHub API access, and AI agent tool execution into a **single hardened Rust binary** with an embedded React frontend.
 
@@ -229,7 +231,7 @@ OpsLink reads a single read-only TOML configuration file (`--config /etc/opslink
 # 1. Build embedded React frontend
 (cd web && npm ci && npm run build)
 
-# 2. Build Rust binary and run full unit + integration test suite (167 tests)
+# 2. Build Rust binary and run unit and integration tests
 cargo build --locked
 cargo test --locked
 
@@ -242,14 +244,19 @@ cargo test --locked
 ```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=3.4.0 \
-  -t utoptop/opslink:3.4.0 \
-  --push .
+  --build-arg VERSION=3.4.0-dev \
+  --build-arg VCS_REF="$(git rev-parse HEAD)" \
+  -t opslink:dev \
+  --output type=oci,dest=/tmp/opslink-dev.oci.tar .
 ```
 
 ---
 
 ## Documentation
+
+[Control plane](docs/control-plane/architecture.md) · [Streamable HTTP](docs/control-plane/mcp.md) · [Client write controls](docs/control-plane/control.md) · [Screenshots](docs/control-plane/navigation.md) · [Validation and limits](docs/control-plane/results.md)
+
+The local OCI build requires a multi-platform Buildx builder. Registry releases use the [tag-driven CI workflow](.github/workflows/docker-publish.yml). Use a new version matching both manifests and validate the immutable digest before deployment.
 
 - **Releases & Upgrades**: [Changelog](CHANGELOG.md) · [Upgrade & Rollback Guide](docs/3.0.0/UPGRADE.md) · [Release Baseline](docs/3.0.1/RELEASE.md)
 - **Architecture & Security**: [Architecture Overview](ARCHITECTURE.md) · [Authentication & SSO](docs/AUTHENTICATION.md) · [Unattended SSH Design](docs/2.9.0/UNATTENDED.md)

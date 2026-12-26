@@ -239,7 +239,15 @@ async function installCommonMocks(page: Page) {
           },
           overview: {
             unattended: { configured: true, ready: true, reason: null },
-            workspaces: [{ id: 'personal', name: 'Personal', kind: 'personal', organization: '' }],
+            workspaces: [
+              { id: 'personal', name: 'Personal', kind: 'personal', organization: '' },
+              { id: 'testing', name: 'Testing', kind: 'team', organization: 'QA' },
+            ],
+            host_presets: {
+              readonly: { tools: ['hosts_list', 'host_metrics'] },
+              standard: { tools: ['hosts_list', 'container_action'] },
+              full: { tools: ['hosts_list', 'server_exec'] },
+            },
             hosts: [
               {
                 id: 'h-1',
@@ -250,9 +258,18 @@ async function installCommonMocks(page: Page) {
                 fingerprint_status: 'verified',
               },
             ],
-            cloud_accounts: [],
-            github_accounts: [],
-            keys: [],
+            cloud_accounts: [{
+              account_id: 'cloud-1', name: 'Cloud A', provider: 'test', owner_ws: 'personal',
+              visible_in_workspaces: [{ workspace_id: 'personal', allow_write: true }],
+            }],
+            github_accounts: [{ account_id: 'git-1', label: 'Git A', github_login: 'example' }],
+            keys: [{
+              id: 'k-1', name: 'Selected key', kind: 'client', status: 'active',
+              version: 4, workspace_id: 'personal', workspace_name: 'Personal',
+              host_ids: ['h-1'], host_tags: [], scopes: ['monitor'], authorized_host_count: 1,
+              authorized_cloud_count: 0, authorized_github_count: 0,
+              cloud_grants: [], github_grants: [], run_mode: 'manual', hint: 'example',
+            }],
           },
         }),
       });
@@ -377,7 +394,27 @@ test('OAuth 2.1 consent page inspects ChatGPT client and submits authorization',
   await expect(page.getByText('PKCE S256')).toBeVisible();
   await expect(page.getByText('prod-node-1')).toBeVisible();
 
-  await page.getByRole('button', { name: '批准并授权连接' }).click();
+  const approve = page.getByRole('button', { name: '批准并授权连接' });
+  await expect(approve).toBeDisabled();
+  await expect(page.getByLabel('主机权限预设')).toHaveValue('readonly');
+  await page.getByLabel('Git A').check();
+  await page.getByLabel('Cloud A').check();
+  await page.getByLabel('作用域空间').selectOption('testing');
+  await expect(approve).toBeDisabled();
+  await page.getByLabel('作用域空间').selectOption('personal');
+  await expect(page.getByLabel('Git A')).not.toBeChecked();
+  await expect(page.getByLabel('Cloud A')).not.toBeChecked();
+  await page.getByRole('checkbox', { name: /prod-node-1/ }).check();
+  await page.getByLabel('Cloud A').check();
+  await page.getByLabel('Cloud A').locator('..').getByRole('combobox').selectOption('read_write');
+  const request = page.waitForRequest((req) => req.url().endsWith('/oauth/authorize/decision'));
+  await approve.click();
+  expect((await request).postDataJSON().new_key).toMatchObject({
+    host_ids: ['h-1'], host_roles: { 'h-1': { preset: 'readonly', tools: [] } },
+    workspace_id: 'personal', days: 30, run_mode: 'manual', direct: false,
+    cloud_grants: [{ account_id: 'cloud-1', permission_preset: 'custom', allow_read: true, allow_write: true, allow_delete: 'deny' }],
+    github_grants: [],
+  });
   await expect(page).toHaveURL(/#authorized-ok$/);
   expect(errors).toEqual([]);
 });
@@ -406,4 +443,20 @@ test('Panel Outbound Proxy settings save custom proxy and run connectivity test 
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(page.getByText(/面板出站代理/)).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+
+test('OAuth reuse requires an explicit versioned key selection', async ({ page }) => {
+  await installCommonMocks(page);
+  await page.goto('/oauth/authorize?client_id=omc_chatgpt_1&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fconnector_platform_oauth_redirect&response_type=code&state=st123&code_challenge=abc12345678901234567890123456789012345678901&code_challenge_method=S256');
+  await page.getByRole('button', { name: /复用已有密钥/ }).click();
+  const approve = page.getByRole('button', { name: '批准并授权连接' });
+  await expect(approve).toBeDisabled();
+  await page.getByRole('combobox').selectOption('k-1');
+  await expect(page.getByText('prod-node-1')).toBeVisible();
+  const request = page.waitForRequest((req) => req.url().endsWith('/oauth/authorize/decision'));
+  await approve.click();
+  const payload = (await request).postDataJSON();
+  expect(payload).toMatchObject({ approved: true, existing_key_id: 'k-1', existing_key_version: 4 });
+  expect(payload).not.toHaveProperty('new_key');
 });

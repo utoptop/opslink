@@ -105,7 +105,12 @@ client_secret = "private-google"
     const wrong = await post('/login/start', { ...account, password: 'wrong' });
     expect(missing.status()).toBe(401);
     expect(wrong.status()).toBe(401);
-    expect(await missing.json()).toEqual(await wrong.json());
+    const { request_id: unknownId, ...unknownAccount } = await missing.json();
+    const { request_id: failedId, ...badPassword } = await wrong.json();
+    expect(unknownId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(failedId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(unknownId).not.toBe(failedId);
+    expect(unknownAccount).toEqual(badPassword);
     expect((await status()).login_pending).toBe(false);
     const signIn = async () => {
       await page.locator('.auth-card [name=username]').fill(account.username);

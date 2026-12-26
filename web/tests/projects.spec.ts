@@ -69,7 +69,11 @@ client_secret = "test-application-secret"
       tags: ['staging'],
     });
     const fixture = 'temporary-api-key-123';
-    await post('/projects/keys', { kind: 'cloudflare', label: 'Cloudflare · DNS', token: fixture });
+    const cloudKey = await page.request.post(api + '/projects/keys', {
+      data: { kind: 'cloudflare', label: 'Cloudflare · DNS', token: fixture },
+    });
+    expect(cloudKey.status()).toBe(400);
+    expect((await cloudKey.json()).error).toContain('工作空间 → 云账户');
     await page.goto(base);
     await page.locator('.rail nav').getByRole('button', { name: /^项目/ }).click();
     const view = page.locator('.proj');
@@ -245,12 +249,13 @@ client_secret = "test-application-secret"
     await page.unroute('**/api/v1/projects');
 
     await page.reload();
-    await tab('密钥库').click();
+    await tab('部署凭据').click();
     await view.getByRole('button', { name: '添加密钥' }).click();
     await view.locator('input[name=label]').fill('GitHub · Staging');
     await view.locator('input[name=token]').fill(fixture);
     await view.getByRole('button', { name: '加密保存' }).click();
-    await expect(view.locator('.proj-key')).toHaveCount(2);
+    await expect(view.locator('.proj-key')).toHaveCount(1);
+    await expect(view.locator('.proj-key')).not.toContainText('Cloudflare · DNS');
     await photo('project-keys');
     const key = view.locator('.proj-key').filter({ hasText: 'GitHub · Staging' });
     await key.getByRole('button', { name: '轮换' }).click();
@@ -342,9 +347,12 @@ client_secret = "test-application-secret"
     await expect(view.getByLabel('分支、标签或 SHA')).toHaveValue('a'.repeat(40));
     expect(launches).toBe(1);
     await page.unroute('**/api/v1/projects');
-    await tab('密钥库').click();
-    page.once('dialog', (d) => d.accept('GitHub · Staging'));
+    await tab('部署凭据').click();
     await key.getByRole('button', { name: /移除/ }).click();
+    const remove = page.getByRole('dialog', { name: /移除本地部署凭据/ });
+    await expect(remove.getByRole('button', { name: '确认移除' })).toBeDisabled();
+    await remove.getByPlaceholder('GitHub · Staging').fill('GitHub · Staging');
+    await remove.getByRole('button', { name: '确认移除' }).click();
     await expect(key).toHaveCount(0);
     await post('/auth/lock', {});
     expect([401, 403, 423]).toContain((await connect()).status());

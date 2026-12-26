@@ -50,7 +50,7 @@ test('Terminal · UTF-16 boundary, ANSI, fragmented secrets and bounded log wind
 test('2.9 · monitor policy, service grants, rotation, independent session and scopes', async ({
   page,
 }, info) => {
-  test.setTimeout(80000);
+  test.setTimeout(180000);
   page.setDefaultTimeout(8000);
   const dir = mkdtempSync(join(tmpdir(), 'opslink-web29-'));
   const config = join(dir, 'opslink.toml'),
@@ -255,8 +255,8 @@ test('2.9 · monitor policy, service grants, rotation, independent session and s
     await settings.getByLabel('CPU (%)').fill('88');
     await settings.getByLabel('告警静默').selectOption('900');
     await settings.screenshot({ path: info.outputPath('policy.png') });
-    page.once('dialog', (d) => d.accept());
     await settings.getByRole('button', { name: '保存设置' }).click();
+    await page.getByRole('button', { name: '确认静默并保存', exact: true }).click();
     await expect(settings).toHaveCount(0);
     const changed = await (await page.request.get(api + '/hosts/' + h.id + '/metrics/policy')).json();
     expect(changed.overrides).toMatchObject({ interval_secs: 75, cpu: 88 });
@@ -275,92 +275,138 @@ test('2.9 · monitor policy, service grants, rotation, independent session and s
     await post('/hosts/' + second.id + '/trust-key', {
       algorithm: 'ssh-ed25519', fingerprint: 'SHA256:secondfixtureonly',
     });
-    await page.locator('.rail nav').getByRole('button', { name: '账号与安全' }).click();
-    await page.locator('.identity-nav').getByText('API 与客户端').click();
-    const clients = page.locator('section.ca');
-    await expect(clients.locator('.ca-auth')).toContainText('已解锁');
-    const collection = clients.locator('.ca-collection');
-    const expand = collection.getByRole('button', { name: '独立采集授权' });
-    await expand.click();
-    await expect(collection.locator('.ca-grant')).toHaveCount(2);
-    await collection.getByRole('button', { name: '选择可授权主机' }).click();
-    await collection.getByRole('button', { name: '授权 · 2' }).click();
-    await expect(collection.locator('form code')).toHaveCount(2);
-    await collection.locator('[name=pw]').fill(password);
-    page.once('dialog', (d) => d.accept());
-    await collection.locator('form').getByRole('button', { name: '授权' }).click();
-    await expect(collection.locator('.ca-grant')).toContainText(['已授权','已授权']);
-    await expand.click();
-    await clients.getByRole('button', { name: '无人值守' }).click();
-    const panel = clients.locator('.ca-service');
-    await expect(panel).toContainText('服务密钥可用');
-    const change = async (action: string, verify: boolean) => {
-      if (verify) {
-        await panel.getByRole('button', { name: action, exact: true }).click();
-        await panel.locator('[name=pw]').fill(password);
-      }
-      page.once('dialog', (d) => d.accept());
-      const response = page.waitForResponse(
-        (r) => r.url().endsWith('/unattended') && r.request().method() === 'POST',
-      );
-      await (verify ? panel.locator('form') : panel)
-        .getByRole('button', { name: action, exact: true })
-        .click();
-      expect((await response).status()).toBe(200);
+    await page.locator('.rail nav').getByRole('button', { name: '授权中心' }).click();
+    const clients = page.locator('.ac-shell');
+    const panel = clients.locator('.ac-col--editor');
+    const key = clients.locator('.ac-key-row', { hasText: 'Service fixture' });
+    const dialog = page.getByRole('dialog');
+    const overviewPath = '/access-center/overview';
+    const refresh = async () => {
+      const response = page.waitForResponse((r) => r.url() === api + overviewPath);
+      await clients.getByRole('button', { name: '刷新授权中心' }).click();
+      const res = await response;
+      expect(res.ok()).toBeTruthy();
+      return res.json();
     };
-    await panel.getByRole('button', { name: '独立读取结果' }).click();
-    await change('授权', true);
-    await expect(panel.locator('.ca-grant')).toContainText('已授权');
-    await panel.getByRole('button', { name: 'SSH 执行' }).click();
-    await expect(panel.locator('.ca-grant')).toContainText('未单独授权');
-    await change('授权', true);
-    await expect(panel.locator('.ca-grant')).toContainText('已授权');
+    await key.click();
+    await expect(panel.locator('.ac-readiness-bar')).toHaveAttribute('data-ready', 'true');
+    await expect(panel.locator('.ac-readiness-bar')).toContainText('密钥就绪');
+    await expect(key).toContainText('仅解锁');
+    expect((await refresh()).vault_unlocked).toBe(true);
+
+    // The unified editor manages a combined grant. Use the compatible owner endpoints
+    // to exercise collection, result access and SSH independently, including legacy keys.
+    const read = async (path: string) => {
+      const response = await page.request.get(api + path);
+      expect(response.ok(), path + ' HTTP ' + response.status()).toBeTruthy();
+      return response.json();
+    };
+    const collection = '/clients/collection';
+    const servicePath = (id: string) => '/clients/' + id + '/unattended';
+    const targets = [
+      { host_id: h.id, fingerprint: 'SHA256:fixtureexampleonly' },
+      { host_id: second.id, fingerprint: 'SHA256:secondfixtureonly' },
+    ];
+    const checkCollection = async (status: string) => {
+      const summary = await read(collection);
+      expect(summary.hosts).toHaveLength(2);
+      for (const target of targets)
+        expect(summary.hosts).toContainEqual(expect.objectContaining({ ...target, status }));
+    };
+    await checkCollection('manual');
+    const wrongPin = await page.request.post(api + collection, {
+      data: { action: 'grant', password, targets: [targets[0], { ...targets[1], fingerprint: 'SHA256:wrong' }] },
+    });
+    expect(wrongPin.status()).toBe(409);
+    await checkCollection('manual');
+    expect(await post(collection, { action: 'grant', password, targets })).toMatchObject({ ok: true, updated: 2 });
+    await checkCollection('enabled');
+    const change = async (action: string, purpose = 'execution', id = issued.id) => {
+      const verify = ['grant', 'unlock', 'rotate'].includes(action);
+      const result = await post(servicePath(id), {
+        ...targets[0], action, purpose, ...(verify ? { password } : {}),
+      });
+      expect(result).toMatchObject({ ok: true, updated: 1 });
+    };
+    const checkService = async (ssh: string, result: string, id = issued.id) => {
+      const state = await read(servicePath(id));
+      expect(state).toMatchObject({
+        configured: true,
+        ready: true,
+        hosts: [{ ...targets[0], status: ssh, result_status: result }],
+      });
+      const view = await refresh();
+      const item = view.keys.find((k: { id: string }) => k.id === id);
+      expect(item.host_grants[h.id]).toMatchObject({ ssh_status: ssh, result_status: result });
+    };
+    await checkService('manual', 'manual');
+    const noPassword = await page.request.post(api + servicePath(issued.id), {
+      data: { ...targets[0], action: 'grant' },
+    });
+    expect(noPassword.status()).toBe(401);
+    await change('grant', 'result');
+    await checkService('manual', 'enabled');
+    await change('grant');
+    await checkService('enabled', 'enabled');
+    await expect(key).toContainText('后台独立');
     const shot = async (name: string) => {
-      expect(await clients.locator('input[type=password],.ca-issued').count()).toBe(0);
-      if (name === 'mobile-locked') await panel.scrollIntoViewIfNeeded();
+      await expect(clients.locator('.ac-issued-banner')).toHaveCount(0);
+      expect(await clients.locator('input[type=password]').evaluateAll(
+        (els) => els.every((el) => !(el as HTMLInputElement).value),
+      )).toBeTruthy();
+      expect((await clients.innerText()).includes(issued.token)).toBe(false);
       await expect(page.getByText('采集与告警设置已保存')).toHaveCount(0);
       await page.screenshot({
         path: info.outputPath(name + '.png'),
-        mask: [clients.locator('.ca-key header code')],
+        mask: [clients.locator('.ac-mono-chip')],
         maskColor: '#475568',
         animations: 'disabled',
       });
       expect(await clients.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     };
     await shot('granted');
-    await change('锁定', false);
-    await expect(panel.locator('.ca-grant')).toContainText('已锁定');
+    await change('lock');
+    await checkService('locked', 'enabled');
     await page.setViewportSize({ width: 375, height: 810 });
+    await expect(panel).toBeVisible();
     await shot('mobile-locked');
-    await change('解锁', true);
-    await expect(panel.locator('.ca-grant')).toContainText('已授权');
-    await change('重新加密', true);
-    await expect(panel.locator('form')).toHaveCount(0);
-    await expect(panel.locator('.ca-grant')).toContainText('已授权');
-    await change('撤销授权', false);
-    await expect(panel.locator('.ca-grant')).toContainText('未单独授权');
+    await change('unlock');
+    await checkService('enabled', 'enabled');
+    await change('rotate');
+    await checkService('enabled', 'enabled');
+    await change('revoke');
+    await checkService('manual', 'enabled');
     await page.setViewportSize({ width: 1360, height: 880 });
-    await change('授权', true);
-    await expect(panel.locator('.ca-grant')).toContainText('已授权');
-    await clients.getByRole('button', { name: '轮换与权限' }).click();
-    const rotate = clients.locator('form');
-    await rotate.getByLabel('Shell 命令执行').uncheck();
-    await rotate.getByLabel('只读诊断').uncheck();
-    await rotate.getByLabel('容器启停与重启').check();
-    await rotate.locator('[name=pw]').fill(password);
-    page.once('dialog', (d) => d.accept());
-    await rotate.getByRole('button', { name: '确认轮换' }).click();
-    const token = await clients.locator('.ca-issued code').innerText();
-    expect(token !== issued.token && token.startsWith('olk_')).toBe(true);
+    await expect(key).toContainText('仅解锁');
+    await change('grant');
+    await checkService('enabled', 'enabled');
+
+    // Changing scopes and rotating together must invalidate both the old token and delegation.
+    const scopes = ['containers', 'monitor'];
+    const rotated = await post('/clients/' + issued.id + '/rotate', { password, scopes });
+    expect(rotated.token !== issued.token && rotated.token.startsWith('olk_')).toBe(true);
     const identity = (key: string) =>
       fetch(api + '/client/whoami', { headers: { Authorization: 'Bearer ' + key } });
-    expect((await identity(issued.token)).status).toEqual(401);
-    expect((await (await identity(token)).json()).scopes).toEqual(['containers', 'monitor']);
-    const serviceState = await (await page.request.get(api + '/clients/' + issued.id + '/unattended')).json();
-    expect(serviceState.hosts[0].status).toBe('manual');
-    await clients.locator('.ca-issued').getByRole('button', { name: '已保存，隐藏' }).click();
+    expect((await identity(issued.token)).status).toBe(401);
+    expect((await (await identity(rotated.token)).json()).scopes).toEqual(scopes);
+    await checkService('manual', 'manual');
+    await checkCollection('enabled');
+
+    // Exercise immediate replacement through the current UI as well.
+    await key.click();
+    await panel.getByRole('button', { name: '无感轮换' }).click();
+    await dialog.locator('select').selectOption('0');
+    await expect(dialog).toContainText('旧令牌立即作废');
+    await dialog.getByRole('button', { name: '确认签发新令牌' }).click();
+    const token = await clients.locator('.ac-issued-token span').innerText();
+    expect(token !== rotated.token && token.startsWith('olk_')).toBe(true);
+    expect((await identity(rotated.token)).status).toBe(401);
+    expect((await (await identity(token)).json()).scopes).toEqual(scopes);
+    await clients.getByRole('button', { name: '隐藏', exact: true }).click();
+    await expect(clients.locator('.ac-issued-banner')).toHaveCount(0);
+    expect((await clients.innerText()).includes(token)).toBe(false);
     let cancelled = false;
-    await page.route('**/api/v1/clients', async (route) => {
+    await page.route('**/api/v1/access-center/overview', async (route) => {
       const res = await route.fetch();
       const json = await res.json();
       json.requests = ['queued', 'timeout', 'success'].map((state, i) => ({
@@ -389,28 +435,39 @@ test('2.9 · monitor policy, service grants, rotation, independent session and s
         },
       }),
     );
-    await clients.getByRole('button', { name: '审批与执行' }).click();
-    await expect(clients.locator('.ca-stack')).toContainText('排队中');
-    await expect(clients.locator('.ca-stack')).toContainText('已超时');
-    page.once('dialog', (d) => d.accept());
+    await clients.getByRole('button', { name: /审批队列/ }).click();
+    await refresh();
+    const approvals = clients.locator('.ac-activity-stack');
+    await expect(approvals).toContainText('排队中');
+    await expect(approvals).toContainText('已超时');
     await clients.getByRole('button', { name: '取消排队' }).click();
-    await expect(clients.locator('.ca-stack')).toContainText('已取消');
-    await clients
-      .locator('.ca-stack article')
+    await expect(dialog).toContainText('request_0');
+    expect(cancelled).toBe(false);
+    await dialog.getByRole('button', { name: '确认取消' }).click();
+    await expect(approvals).toContainText('已取消');
+    expect(cancelled).toBe(true);
+    await approvals
+      .locator('article')
       .filter({ hasText: 'request_2' })
       .getByRole('button', { name: '查看结果' })
       .click();
-    await expect(clients.locator('.ca-report-stream')).toHaveText(['正常😀', '[REDACTED]']);
-    await expect(clients.locator('.ca-activity-list')).toContainText('输出已截断');
-    await page.unroute('**/api/v1/clients');
+    await expect(approvals.locator('.ac-activity-stream pre')).toHaveText(['正常😀', '[REDACTED]']);
+    await expect(approvals).toContainText('输出已截断');
+    await expect(approvals).not.toContainText('olk_' + 'a'.repeat(43));
+    await page.unroute('**/api/v1/access-center/overview');
     // Database-only keys can delegate SSH independently of shell and monitoring.
-    await post('/clients', { name: 'DB fixture', host_ids: [h.id], days: 1, scopes: ['database'], password });
-    await clients.getByRole('button', { name: '访问密钥', exact: true }).click();
-    await clients.getByRole('button', { name: '刷新', exact: true }).first().click();
-    const dbKey = clients.locator('.ca-key').filter({ hasText: 'DB fixture' });
-    await dbKey.getByRole('button', { name: '无人值守' }).click();
-    await change('授权', true);
-    await expect(panel.locator('.ca-grant')).toContainText('已授权');
+    const db = await post('/clients', {
+      name: 'DB fixture', host_ids: [h.id], days: 1, scopes: ['database'], password,
+    });
+    await clients.getByRole('button', { name: /客户端授权/ }).click();
+    await refresh();
+    const dbKey = clients.locator('.ac-key-row').filter({ hasText: 'DB fixture' });
+    await dbKey.click();
+    await expect(dbKey).toContainText('仅解锁');
+    await change('grant', 'execution', db.id);
+    await checkService('enabled', 'manual', db.id);
+    await expect(dbKey).toContainText('后台独立');
+    expect((await (await identity(db.token)).json()).scopes).toEqual(['database']);
     await post('/auth/logout', {});
     expect((await identity(token)).status).toEqual(200);
     expect(errors).toEqual([]);

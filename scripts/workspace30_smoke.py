@@ -10,6 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 from client_benchmark import Service, fixture, BINARY
+from monitor30_smoke import SAMPLE
 
 
 def test():
@@ -30,9 +31,12 @@ def test():
         seen = []
 
         async def responder(proc):
-            if '===AEGIS' not in proc.command:
+            # The collector runs independently of reviewed SSH diagnostics.
+            if '===AEGIS_MEM===' in proc.command:
+                proc.stdout.write((SAMPLE + 'DOCKER_NONE').encode())
+            else:
                 seen.append(proc.command)
-            proc.stdout.write(b'private fixture command output\n')
+                proc.stdout.write(b'private fixture command output\n')
             proc.exit(0)
 
         def login(u):
@@ -106,7 +110,9 @@ def test():
             assert call(w+'/monitor',token=token)['hosts'][0]['host_id']==host
             assert call(w+'/resources',token=token)['items'][0]['id']==resource
             assert not call(w,token=token)['keys']
-            s.api('/client/tools/hosts_list',{},token=token,status=401)
+            # Workspace tokens authenticate for cloud and GitHub tools only.
+            denied = s.api('/client/tools/hosts_list', {}, token=token, status=403)
+            assert denied['code'] == 'CLIENT_SCOPE' and host not in json.dumps(denied)
             s.api('/clients',token=token,status=401)
             first=call(w+'/resources',token=read['token'])
             def asset(name,group=g):
@@ -173,6 +179,9 @@ def test():
             call(w+'/workflows',dict(action='run',id=fid),409)
             call(w+'/workflows',dict(action='disable',id=fid))
             poll(planid,status='cancelled')
+            # A failed sample would legitimately open an incident and propose another plan.
+            current = s.api('/monitor/fleet?refresh=true', admin=True)['hosts'][0]
+            assert current['collection_status'] == 'online'
             fid=call(w+'/workflows',dict(flow,condition='incident'))['id']
             assert call(w+'/workflows',dict(action='run',id=fid))['status']=='no_new_incident'
             call(w+'/workflows',dict(action='disable',id=fid))

@@ -321,7 +321,11 @@ def document():
         for path, methods in paths.get("paths", paths).items():
             assert path.startswith(PREFIX + "/") and path not in PATHS, path
             PATHS[path] = methods
-    SCHEMAS["Error"] = fields("code error", code=S, error=S, details={})
+    # AppError::into_response emits the same envelope for every workspace route.
+    SCHEMAS["Error"] = fields(
+        "http_status code error_code execution_status error",
+        http_status=bound(400, 599), code=S, error_code=S, execution_status={"const": "failed"},
+        error=S, upstream_status=bound(100, 599), upstream_error={}, request_id=ID, details={})
     common = {}
     for code, meaning in ERRORS.items():
         content = media(ref("Error"))
@@ -348,7 +352,11 @@ def document():
             for code in ERRORS:
                 if method in ("get", "delete") and code in ("413", "415", "422"):
                     continue
-                op["responses"].setdefault(code, {"$ref": "#/components/responses/Error" + code})
+                if code in op["responses"]:
+                    # Cloud and failover fragments retain operation-specific error descriptions.
+                    op["responses"][code]["content"][JSON]["schema"] = ref("Error")
+                else:
+                    op["responses"][code] = {"$ref": "#/components/responses/Error" + code}
     return {
         "openapi": "3.1.0",
         "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
@@ -430,6 +438,9 @@ def smoke():
             reply = {"content": media(ref("Error"))}
         if JSON in reply["content"] and response is not None:
             validate_value(reply["content"][JSON]["schema"], response, op["operationId"] + " " + code)
+            if code != "200":
+                assert response["http_status"] == int(code)
+                assert response["error_code"] == response["code"]
             checked.add((op["operationId"], code))
         return response
 

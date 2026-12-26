@@ -1,3 +1,4 @@
+import { buildOverview } from './overviewFixture';
 import { test, expect, type Page, type Route } from '@playwright/test';
 
 interface MockScenario {
@@ -178,44 +179,11 @@ async function installApiMocks(page: Page, scenario: MockScenario = {}) {
     if (p.includes('/docker/')) {
       return fulfillJson(route, { available: true, containers: [] });
     }
-    if (p === '/clients') {
+    if (p === '/access-center/overview') {
       if (scenario.errorMode) return fulfillJson(route, { code: 'INTERNAL_ERROR', error: 'Mock clients error' }, 500);
-      const now = Math.floor(Date.now() / 1000);
-      return fulfillJson(route, {
-        authenticated: true,
-        vault_unlocked: true,
-        origin: 'https://opslink.example',
-        server_time: now,
-        cloud_workspace: 'personal',
-        cloud_accounts: scenario.empty
-          ? []
-          : [{ account_id: 'cf-1', provider: 'cloudflare', name: 'Primary CF', enabled: true, unattended: true, status: 'synced', resource_count: 14 }],
-        keys: scenario.empty
-          ? []
-          : [
-              {
-                id: 'k-1',
-                name: 'Grok Bot',
-                hint: 'olk_1234567',
-                host_ids: ['h-prod-1'],
-                host_tags: [],
-                scopes: ['monitor', 'cloud.read', 'logs'],
-                tools: [],
-                effective_tools: ['hosts_list', 'fleet_status', 'cloud_accounts_list', 'cloud_api_call', 'job_logs'],
-                actions: {},
-                priority: 1,
-                disabled: false,
-                version: 2,
-                direct: false,
-                created: now - 3600,
-                expires: now + 86400 * 7,
-                last_used: now - 30,
-                revoked: null,
-                turbo_until: null,
-              },
-            ],
-        requests: [],
-      });
+      const overview = buildOverview(scenario);
+      if (overview.keys.length) overview.keys[0].name = 'Grok Bot';
+      return fulfillJson(route, overview);
     }
     if (p === '/workspaces') {
       return fulfillJson(route, {
@@ -416,7 +384,7 @@ for (const vp of [
     await assertNoHorizontalOverflow(page, `${vp.name} projects`);
 
     // 3. Compose
-    await navTo(page, /Compose/);
+    await page.locator('.proj-tabs nav').getByRole('button', { name: 'Compose', exact: true }).click();
     await page.getByRole('button', { name: /发现项目|Find projects/ }).first().click();
     await expect(page.getByText('opslink').first()).toBeVisible();
     await assertNoHorizontalOverflow(page, `${vp.name} compose`);
@@ -428,13 +396,13 @@ for (const vp of [
     await expect(page.getByRole('progressbar').first()).toBeVisible();
     await assertNoHorizontalOverflow(page, `${vp.name} operations`);
 
-    // 5. API & Clients (via Identity / 账号与安全)
-    await navTo(page, /账号与安全|Identity/);
-    await page.getByRole('button', { name: /API|客户端|Clients/i }).first().click();
-    await expect(page.getByText('Grok Bot')).toBeVisible();
-    await expect(page.getByLabel(/按状态筛选密钥|Filter keys/)).toBeVisible();
-    // Click Revoke -> ConfirmModal with impact scope!
-    await page.getByRole('button', { name: /撤销|Revoke/ }).first().click();
+    // 5. Client keys are now managed directly in Access Center.
+    await navTo(page, /授权中心|Access Center/);
+    const client = page.locator('.ac-key-row', { hasText: 'Grok Bot' });
+    await expect(client).toBeVisible();
+    await expect(page.getByLabel(/按状态筛选|Filter by status/)).toBeVisible();
+    await client.click();
+    await page.getByRole('button', { name: /^(撤销|Revoke)$/ }).click();
     await expect(page.getByText(/影响范围|Impact scope/)).toBeVisible();
     await page.keyboard.press('Escape');
     await assertNoHorizontalOverflow(page, `${vp.name} client-access`);
@@ -477,13 +445,12 @@ test('empty, loading, error, permission-denied states and dark/light theme WCAG 
   await expect(page.locator('.ui-empty')).toBeVisible();
   await navTo(page, /项目与部署|Projects/);
   await expect(page.getByText(/创建第一个项目|Create your first project/)).toBeVisible();
-  await navTo(page, /Compose/);
+  await page.locator('.proj-tabs nav').getByRole('button', { name: 'Compose', exact: true }).click();
   await expect(page.locator('.ui-empty')).toBeVisible();
   await navTo(page, /运维中心|Operations/);
   await page.getByRole('button', { name: /任务历史|History/ }).click();
   await expect(page.locator('.ui-empty')).toBeVisible();
-  await navTo(page, /账号与安全|Identity/);
-  await page.getByRole('button', { name: /API|客户端|Clients/i }).first().click();
+  await navTo(page, /授权中心|Access Center/);
   await expect(page.locator('.ui-empty')).toBeVisible();
   await page.locator('aside.rail button').filter({ hasText: /工作空间|Workspaces/ }).first().click();
   await expect(page.locator('.ws')).toBeVisible();
@@ -499,8 +466,7 @@ test('empty, loading, error, permission-denied states and dark/light theme WCAG 
   await expect(page.getByRole('button', { name: /重试|Retry/ }).first()).toBeVisible();
   await navTo(page, /项目与部署|Projects/);
   await expect(page.locator('.ui-banner[role="alert"]').first()).toBeVisible();
-  await navTo(page, /账号与安全|Identity/);
-  await page.getByRole('button', { name: /API|客户端|Clients/i }).first().click();
+  await navTo(page, /授权中心|Access Center/);
   await expect(page.locator('.ui-banner[role="alert"]').first()).toBeVisible();
   // 403 PermissionBanner in Workspaces -> Cloud Service Center
   await page.locator('aside.rail button').filter({ hasText: /工作空间|Workspaces/ }).first().click();
