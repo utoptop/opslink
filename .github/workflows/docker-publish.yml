@@ -79,11 +79,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Push untagged platform index with SBOM and provenance
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -100,7 +95,7 @@ jobs:
             CARGO_BUILD_JOBS=4
           cache-from: type=gha,scope=opslink-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=opslink-${{ matrix.arch }}
-          outputs: type=image,"name=${{ env.GHCR }},${{ env.HUB }}",push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          outputs: type=image,name=${{ env.GHCR }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
       - name: Scan the exact platform image
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
@@ -124,7 +119,9 @@ jobs:
           retention-days: 7
 
   release:
-    name: Verify and sign both indexes before publishing immutable tags
+    outputs:
+      digest: ${{ steps.promote.outputs.digest }}
+    name: Verify, sign and publish GHCR
     needs: [prepare, verify, build]
     permissions:
       contents: read
@@ -132,6 +129,9 @@ jobs:
       id-token: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: ${{ runner.temp }}/digests
@@ -143,103 +143,43 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        with:
+          cosign-release: 'v3.1.7'
+      - name: Check both platforms and sign the GHCR index
+        id: promote
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash .github/scripts/publish-index.sh ghcr
+
+  mirror:
+    name: Verify GHCR signature and publish identical index to Docker Hub
+    needs: [prepare, release]
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: docker.io
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
         with:
           cosign-release: 'v3.1.7'
-      - name: Stage, verify attestation subjects, sign, verify and promote
+      - name: Copy by verified digest, sign and check Docker Hub tags
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          amd64=$(cat "$RUNNER_TEMP/digests/amd64.txt")
-          arm64=$(cat "$RUNNER_TEMP/digests/arm64.txt")
-          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ && "$arm64" =~ ^sha256:[0-9a-f]{64}$ && "$amd64" != "$arm64" ]]
-          identity="https://github.com/$GITHUB_WORKFLOW_REF"
-          stage="candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          repos=("$GHCR" "$HUB")
-          tags=("$VERSION" "sha-$GITHUB_SHA")
-
-          digest_of() {
-            docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" |
-              jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))'
-          }
-
-          # Require precisely one image and a matching BuildKit attestation
-          # per platform. Both predicates must be in that subject's manifest.
-          verify_index() {
-            local repo="$1" digest="$2" index arch subject attestation
-            index=$(docker buildx imagetools inspect --raw "$repo@$digest")
-            jq -e '.schemaVersion == 2 and (.manifests | length == 4)' <<< "$index" >/dev/null
-            for arch in amd64 arm64; do
-              subject=$(jq -er --arg arch "$arch" '
-                [.manifests[] | select(.platform.os=="linux" and .platform.architecture==$arch)]
-                | select(length==1) | .[0].digest' <<< "$index")
-              [[ "$subject" =~ ^sha256:[0-9a-f]{64}$ ]]
-              attestation=$(jq -er --arg subject "$subject" '
-                [.manifests[] | select(.annotations["vnd.docker.reference.type"]=="attestation-manifest"
-                  and .annotations["vnd.docker.reference.digest"]==$subject)]
-                | select(length==1) | .[0].digest' <<< "$index")
-              [[ "$attestation" =~ ^sha256:[0-9a-f]{64}$ ]]
-              docker buildx imagetools inspect --raw "$repo@$attestation" |
-                jq -e '[.layers[] | .annotations["in-toto.io/predicate-type"] // ""] |
-                  any(. == "https://spdx.dev/Document") and any(startswith("https://slsa.dev/provenance/"))' >/dev/null
-            done
-          }
-
-          # Stage under a unique non-release tag. Sign only the resulting
-          # multi-arch digest, never the temporary tag or a single-platform index.
-          digest=""
-          for repo in "${repos[@]}"; do
-            docker buildx imagetools create -t "$repo:$stage" "$repo@$amd64" "$repo@$arm64"
-            actual=$(digest_of "$repo:$stage")
-            [[ "$actual" =~ ^sha256:[0-9a-f]{64}$ ]]
-            [[ -z "$digest" || "$digest" == "$actual" ]]
-            digest="$actual"
-            verify_index "$repo" "$digest"
-            cosign sign --yes "$repo@$digest"
-            cosign verify --certificate-identity "$identity" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$repo@$digest" >/dev/null
-          done
-
-          # Refuse replacement and fail closed on registry errors. Configure
-          # immutable version and SHA tags at each registry for cross-writer safety.
-          missing=()
-          for repo in "${repos[@]}"; do
-            for tag in "${tags[@]}"; do
-              if existing=$(digest_of "$repo:$tag" 2>"$RUNNER_TEMP/inspect.err"); then
-                if [[ "$existing" != "$digest" ]]; then
-                  echo "::error::Release tag $repo:$tag already references a different digest"
-                  exit 1
-                fi
-              elif grep -Eqi 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/inspect.err"; then
-                missing+=("$repo:$tag")
-              else
-                cat "$RUNNER_TEMP/inspect.err" >&2
-                exit 1
-              fi
-            done
-          done
-          for dest in "${missing[@]}"; do
-            docker buildx imagetools create --prefer-index=false -t "$dest" "${dest%:*}@$digest"
-          done
-          for repo in "${repos[@]}"; do
-            for tag in "${tags[@]}"; do
-              published=$(digest_of "$repo:$tag")
-              [[ "$published" == "$digest" ]]
-            done
-          done
-          {
-            echo "## OpsLink $VERSION"
-            printf 'Commit `%s`\n' "$GITHUB_SHA"
-            printf 'AMD64 platform index `%s`\n' "$amd64"
-            printf 'ARM64 platform index `%s`\n' "$arm64"
-            for repo in "${repos[@]}"; do
-              printf -- '- `%s@%s`\n' "$repo" "$digest"
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
+          SOURCE_DIGEST: ${{ needs.release.outputs.digest }}
+        run: bash .github/scripts/publish-index.sh hub
