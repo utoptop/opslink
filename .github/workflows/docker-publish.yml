@@ -98,6 +98,9 @@ jobs:
           outputs: type=image,name=${{ env.GHCR }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
       - name: Scan the exact platform image
         id: scan
+        env:
+          TRIVY_PLATFORM: linux/${{ matrix.arch }}
+          TRIVY_IMAGE_SRC: remote
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
           image-ref: ${{ env.GHCR }}@${{ steps.build.outputs.digest }}
@@ -116,6 +119,14 @@ jobs:
           jq -r '.Results[]?.Vulnerabilities[]? |
             [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion, (.FixedVersion // "unfixed")] |
             join(" ") | gsub("[^a-zA-Z0-9._+ ~:-]"; "_") | "::error::" + .' image-findings.json
+      - name: Confirm that the scanner inspected the requested platform
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          jq -e --arg arch "$ARCH" '
+            .Metadata.ImageConfig.os == "linux" and
+            .Metadata.ImageConfig.architecture == $arch and
+            ([.Results[]?.Vulnerabilities[]?] | length == 0)' image-findings.json
       - name: Verify non-root startup, readiness and source revision
         env:
           IMAGE: ${{ env.GHCR }}@${{ steps.build.outputs.digest }}
