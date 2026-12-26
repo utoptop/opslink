@@ -109,6 +109,9 @@ async fn main() -> anyhow::Result<()> {
         }
         "sqlite" => {
             anyhow::ensure!(!import, "--import-sqlite requires PostgreSQL");
+            if let Some(snapshot) = aegis_ssh::backup::before_upgrade(&db_path)? {
+                tracing::info!(path = %snapshot.display(), "Verified pre-upgrade backup");
+            }
             let db = Database::open(&db_path)?;
             let journal = db.journal_mode().await?;
             tracing::info!(db = %db_path.display(), journal_mode = %journal, "SQLite database initialized");

@@ -139,14 +139,22 @@ fn tool_results_do_not_leak_internal_secrets() {
         assert_eq!(out["isError"], true);
         assert!(!out.to_string().contains("secret"));
     }
-    let err=tool_result(Err(AppError::Structured{
-        status:StatusCode::GATEWAY_TIMEOUT,code:"PROBE_TIMEOUT".into(),
-        message:"Probe timed out after 12s".into(),details:json!({"upstream_status":503,"private":"secret"})
+    let err = tool_result(Err(AppError::Structured {
+        status: StatusCode::GATEWAY_TIMEOUT,
+        code: "PROBE_TIMEOUT".into(),
+        message: "Probe timed out after 12s".into(),
+        details: json!({"upstream_status":503,"private":"secret","upstream_error":"Bearer abcdefghijklmnop","reason":"password=abcdefghijklmnop"}),
     }));
-    assert_eq!(err["structuredContent"]["error"]["status"],504);
-    assert_eq!(err["structuredContent"]["error"]["upstream_status"],503);
-    assert!(err["content"][0]["text"].as_str().unwrap().contains("after 12s"));
+    assert_eq!(err["structuredContent"]["error"]["status"], 504);
+    assert_eq!(err["structuredContent"]["error"]["upstream_status"], 503);
+    assert!(
+        err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("after 12s")
+    );
     assert!(!err.to_string().contains("secret"));
+    assert!(!err.to_string().contains("abcdefghijklmnop"));
     let obj = json!({"status":"pending","request_id":"r1"});
     let out = tool_result(Ok(obj.clone()));
     assert_eq!(out["structuredContent"], obj);
@@ -184,7 +192,12 @@ fn tool_exporters_preserve_scopes_and_confirm_writes() {
         );
     }
     assert_eq!(o["tools"][0]["description"], "Read-only. Host inventory");
-    assert!(o["tools"][1]["description"].as_str().unwrap().starts_with("Potentially destructive."));
+    assert!(
+        o["tools"][1]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Potentially destructive.")
+    );
     assert_eq!(o["tools"][1]["parameters"], tools[1]["inputSchema"]);
     assert_eq!(o["tools"][1]["type"], "function");
     assert_eq!(o["tools"][1]["strict"], false);
@@ -201,4 +214,147 @@ fn tool_exporters_preserve_scopes_and_confirm_writes() {
     ] {
         assert!(!schema.to_string().contains("server_exec"));
     }
+}
+
+#[tokio::test]
+async fn catalog_pages_preserve_filter_and_invalidate_on_policy_change() {
+    let h = HeaderMap::new();
+    let page = reply(
+        &h,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list",
+        "params":{"_meta":{"opslink.dev/pageSize":1}}}),
+    )
+    .await;
+    assert_eq!(page["result"]["tools"], json!([tools()[0]]));
+    let cursor = page["result"]["nextCursor"].as_str().unwrap();
+    let next = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":cursor}});
+    let last = reply(&h, next.clone()).await;
+    assert_eq!(last["result"]["tools"], json!([tools()[1]]));
+    assert!(last["result"].get("nextCursor").is_none());
+
+    let mut narrowed = tools();
+    narrowed[1]["inputSchema"]["properties"]["host_id"]["enum"] = json!(["one"]);
+    let stale = request(&h, &next, &narrowed).err().unwrap();
+    assert_eq!(body(stale).await["error"]["code"], -32602);
+    let mut wrong = next.clone();
+    wrong["method"] = json!("resources/list");
+    assert_eq!(reply(&h, wrong).await["error"]["code"], -32602);
+    for bad in [json!("garbage"), json!(22), json!("a".repeat(1000))] {
+        let mut input = next.clone();
+        input["params"]["cursor"] = bad;
+        assert_eq!(reply(&h, input).await["error"]["code"], -32602);
+    }
+    for invalid_meta in [
+        json!({"opslink.dev/pageSize":0}),
+        json!({"opslink.dev/pageSize":65}),
+        json!({"opslink.dev/toolPrefix":"../"}),
+    ] {
+        let input =
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":invalid_meta}});
+        assert_eq!(reply(&h, input).await["error"]["code"], -32602);
+    }
+    let mut catalog = tools();
+    catalog.push(json!({"name":"hosts_extra"}));
+    let input = json!({"jsonrpc":"2.0","id":4,"method":"tools/list",
+        "params":{"_meta":{"opslink.dev/toolPrefix":"hosts_", "opslink.dev/pageSize":1}}});
+    let first = body(request(&h, &input, &catalog).err().unwrap()).await;
+    let mut next = next;
+    next["params"]["cursor"] = first["result"]["nextCursor"].clone();
+    let last = body(request(&h, &next, &catalog).err().unwrap()).await;
+    assert_eq!(last["result"]["tools"], json!([{"name":"hosts_extra"}]));
+}
+
+#[tokio::test]
+async fn schema_resources_and_review_prompts_never_expand_grants() {
+    let h = HeaderMap::new();
+    let catalog = tools();
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"resources/list","params":{"_meta":{"opslink.dev/pageSize":1}}});
+    let first = reply(&h, list.clone()).await;
+    assert_eq!(
+        first["result"]["resources"][0]["uri"],
+        "opslink://tools/hosts_list"
+    );
+    assert!(first["result"]["nextCursor"].is_string());
+    let scoped = body(request(&h, &list, &catalog[..1]).err().unwrap()).await;
+    assert!(scoped["result"].get("nextCursor").is_none());
+    assert!(!scoped.to_string().contains("server_exec"));
+
+    let read = json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"opslink://tools/server_exec"}});
+    let data = reply(&h, read.clone()).await;
+    let schema: Value =
+        serde_json::from_str(data["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(schema, catalog[1]);
+    let denied = body(request(&h, &read, &catalog[..1]).err().unwrap()).await;
+    assert_eq!(denied["error"]["code"], -32002);
+    assert!(!denied.to_string().contains("server_exec"));
+
+    let prompts = reply(&h, json!({"jsonrpc":"2.0","id":3,"method":"prompts/list"})).await;
+    let name = &prompts["result"]["prompts"][0]["name"];
+    assert_eq!(name, "opslink_review_tool");
+    let mut get = json!({"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":name,"arguments":{"tool":"server_exec"}}});
+    let review = reply(&h, get.clone()).await;
+    assert!(
+        review["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Do not execute")
+    );
+    let denied = body(request(&h, &get, &catalog[..1]).err().unwrap()).await;
+    assert_eq!(denied["error"]["code"], -32602);
+    get["params"]["arguments"]["extra"] = json!("untrusted instruction");
+    assert_eq!(reply(&h, get).await["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn post_negotiates_version_and_streams_a_scoped_tool_error() -> AppResult<()> {
+    let state = AppState::new(
+        crate::config::Config::from_env(),
+        crate::db::Database::open_in_memory()?,
+    );
+    let key = Key {
+        scopes: vec!["monitor".into()],
+        ..Default::default()
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("mcp-session-id", "client-chosen".parse().unwrap());
+    let init = mcp(
+        &state,
+        &key,
+        &headers,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+        "params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+    )
+    .await?;
+    assert_ne!(init.headers()["mcp-session-id"], "client-chosen");
+    assert_eq!(init.headers()["mcp-protocol-version"], "2025-06-18");
+    headers.insert("mcp-session-id", init.headers()["mcp-session-id"].clone());
+    let caps = &body(init).await["result"]["capabilities"];
+    for name in ["tools", "resources", "prompts"] {
+        assert!(caps[name].is_object());
+    }
+    let input = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"host_metrics","arguments":{"host_id":"other"},"_meta":{"progressToken":4}}});
+    headers.insert(
+        "accept",
+        "application/json, text/event-stream".parse().unwrap(),
+    );
+    let stream = mcp(&state, &key, &headers, input.clone()).await?;
+    assert_eq!(stream.headers()["content-type"], "text/event-stream");
+    let bytes = to_bytes(stream.into_body(), 65536).await.unwrap();
+    let messages: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["params"]["progressToken"], 4);
+    assert_eq!(
+        messages[2]["result"]["structuredContent"]["error"]["code"],
+        "CLIENT_SCOPE"
+    );
+    headers.insert("accept", "application/json".parse().unwrap());
+    let plain = body(mcp(&state, &key, &headers, input).await?).await;
+    assert_eq!(plain, messages[2]);
+    Ok(())
 }

@@ -1180,18 +1180,33 @@ async fn t4_budgets_concurrency_mcp_prompts_memory_compaction_and_branching() {
 
     let mcp_url = spawn_mock_server(Router::new().route(
         "/rpc",
-        post(|| async {
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "tools": [{
-                        "name": "prometheus_query",
-                        "description": "Run read-only PromQL query",
-                        "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
-                    }]
-                }
-            }))
+        post(|headers: HeaderMap, Json(msg): Json<Value>| async move {
+            use axum::response::IntoResponse;
+            if msg["method"] == "initialize" {
+                return ([("mcp-session-id","probe-session")], Json(json!({
+                    "jsonrpc":"2.0","id":msg["id"],
+                    "result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},
+                        "serverInfo":{"name":"fixture","version":"1"}}
+                }))).into_response();
+            }
+            assert_eq!(headers["mcp-session-id"], "probe-session");
+            assert_eq!(headers["mcp-protocol-version"], "2025-06-18");
+            if msg["method"] == "notifications/initialized" {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            assert_eq!(msg["method"], "tools/list");
+            let page = if msg["params"]["cursor"].is_null() {
+                json!({"tools":[{"name":"prometheus_labels","inputSchema":{"type":"object"}}],
+                    "nextCursor":"continue"})
+            } else {
+                assert_eq!(msg["params"]["cursor"], "continue");
+                json!({"tools":[{
+                    "name": "prometheus_query",
+                    "description": "Run read-only PromQL query",
+                    "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } }
+                }]})
+            };
+            Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":page})).into_response()
         }),
     ))
     .await;
@@ -1247,6 +1262,8 @@ async fn t4_budgets_concurrency_mcp_prompts_memory_compaction_and_branching() {
     .await;
     assert_eq!(st, StatusCode::OK, "mcp_test: {mcp_test}");
     assert_eq!(mcp_test["ok"], true);
+    assert_eq!(mcp_test["protocol_version"], "2025-06-18");
+    assert_eq!(mcp_test["discovered_tools"], 2);
 
     let (st, _, tools_reg) = json_req(
         &ta.app,
@@ -1267,6 +1284,7 @@ async fn t4_budgets_concurrency_mcp_prompts_memory_compaction_and_branching() {
                 .unwrap_or("")
                 .ends_with("__prometheus_query")
                 && t["source"] == "mcp"
+                && t["enabled"] == false
                 && t["approval_policy"] == "require_approval"),
         "MCP tool should appear namespaced with require_approval in unified tool registry: {tools_reg}"
     );

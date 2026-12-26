@@ -107,6 +107,17 @@ pub(super) async fn dispatch(
     name: &str,
     args: Value,
 ) -> AppResult<Value> {
+    dispatch_cancellable(st, k, protocol, name, args, None).await
+}
+
+pub(super) async fn dispatch_cancellable(
+    st: &AppState,
+    k: &Key,
+    protocol: &'static str,
+    name: &str,
+    args: Value,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> AppResult<Value> {
     let start = Instant::now();
     let host = catalog::arg(&args, "host_id");
     let mut host = if name == "cloud_api_call" {
@@ -116,7 +127,21 @@ pub(super) async fn dispatch(
         k.permits(name, host).then(|| host.to_owned())
     };
     let tool = catalog::known_tool(name);
-    let result = catalog::dispatch(st, k, name, args).await;
+    let work = catalog::dispatch(st, k, name, args);
+    let result = if let Some(cancel) = cancel {
+        tokio::select! {
+            biased;
+            _ = cancel => Err(AppError::Structured {
+                status: StatusCode::CONFLICT,
+                code: "REQUEST_CANCELLED".into(),
+                message: "Read cancelled by client".into(),
+                details: Value::Null,
+            }),
+            value = work => value,
+        }
+    } else {
+        work.await
+    };
     // Workspace calls are audited with their workspace actor, never as a personal key.
     if k.workspace_proof.is_some() {
         return result;
@@ -124,6 +149,7 @@ pub(super) async fn dispatch(
     let elapsed = start.elapsed().as_millis() as i64;
     let mut request_id = None;
     let status = match &result {
+        Err(e) if e.code() == "REQUEST_CANCELLED" => "cancelled",
         Err(e) => match e.status_code() {
             StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => "denied",
             StatusCode::BAD_REQUEST | StatusCode::CONFLICT => "invalid",

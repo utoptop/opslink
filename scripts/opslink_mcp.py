@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local stdio adapter for OpsLink's JSON-only Streamable HTTP endpoint.
+"""Local stdio adapter for OpsLink's Streamable HTTP JSON responses.
 
 Requires Python 3.10+. The parent must supply OPSLINK_MCP_URL and
 OPSLINK_API_KEY. No redirects, proxy inheritance, request replay or logs of
@@ -32,7 +32,7 @@ def config():
         local = url.hostname in {"localhost", "127.0.0.1", "::1"}
         valid = (
             url.hostname and url.port != 0 and url.username is None
-            and url.path == "/api/v1/client/mcp" and not url.query and not url.fragment
+            and url.path in ("/mcp", "/api/v1/client/mcp") and not url.query and not url.fragment
             and re.fullmatch(r"[!-~]+", raw) and "\\" not in raw
             and (url.scheme == "https" or (url.scheme == "http" and local))
         )
@@ -53,24 +53,31 @@ def token(value):
     return value
 
 
-def exchange(client, url, key, legacy, msg):
+def exchange(client, url, key, session, msg):
     method = token(msg.get("method"))
     params = msg.get("params", {})
     if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
         raise ValueError("invalid params")
     meta = params.get("_meta", {})
+    # This one-request/one-reply adapter cannot multiplex SSE notifications.
+    # Suppress the optional progress request, preserving all other metadata.
+    if "progressToken" in meta:
+        meta = {k: v for k, v in meta.items() if k != "progressToken"}
+        msg = {**msg, "params": {**params, "_meta": meta}}
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
         "Authorization": "Bearer " + key,
     }
+    if method != "initialize" and session.get("id"):
+        headers["Mcp-Session-Id"] = session["id"]
     if VERSION in meta:
         headers["MCP-Protocol-Version"] = token(meta[VERSION])
         headers["Mcp-Method"] = method
-        if method == "tools/call":
+        if method in ("tools/call", "prompts/get"):
             headers["Mcp-Name"] = token(params.get("name"))
-    elif legacy and method != "initialize":
-        headers["MCP-Protocol-Version"] = legacy
+    elif session.get("version") and method != "initialize":
+        headers["MCP-Protocol-Version"] = session["version"]
     payload = json.dumps(msg, separators=(",", ":"), allow_nan=False).encode()
     req = urllib.request.Request(url, data=payload, headers=headers)
     try:
@@ -99,13 +106,17 @@ def exchange(client, url, key, legacy, msg):
     if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0"
             or reply.get("id") != msg.get("id") or ("error" in reply) == ("result" in reply)):
         raise ValueError("invalid reply")
+    if method == "initialize" and isinstance(reply.get("result"), dict):
+        version = token(reply["result"].get("protocolVersion"))
+        sid = response.headers.get("Mcp-Session-Id")
+        session.update(version=version, id=token(sid) if sid else None)
     return reply
 
 
 def main():
     url, key = config()
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    legacy = None
+    session = {}
     while line := sys.stdin.buffer.readline(MAX_REQUEST + 1):
         if len(line) > MAX_REQUEST:
             sys.exit("OpsLink MCP input too large")
@@ -120,11 +131,9 @@ def main():
             print(json.dumps(error(None, -32600, "Invalid request")), flush=True)
             continue
         try:
-            reply = exchange(client, url, key, legacy, msg)
+            reply = exchange(client, url, key, session, msg)
             if "id" not in msg or reply is None:
                 continue
-            if msg["method"] == "initialize" and isinstance(reply.get("result"), dict):
-                legacy = token(reply["result"].get("protocolVersion"))
             output = json.dumps(reply, separators=(",", ":"), allow_nan=False)
         except (OSError, ValueError, RecursionError, http.client.HTTPException):
             if "id" not in msg:

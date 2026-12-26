@@ -1,5 +1,6 @@
 pub mod ai;
 mod approval;
+pub(crate) mod control;
 pub mod auth;
 pub mod catalog;
 pub mod client_api;
@@ -33,6 +34,7 @@ pub fn api_router() -> Router<AppState> {
 
     Router::new()
         .route("/health", get(health))
+        .merge(control::routes())
         // Auth & Vault lifecycle
         .merge(auth::routes())
         .merge(client_api::routes())

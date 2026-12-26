@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{runtime::Handle, time::timeout};
 
-const VERSION: i64 = 29;
+const VERSION: i64 = Database::VERSION;
 const BATCH: usize = 48;
 type Result<T> = anyhow::Result<T>;
 pub(super) struct Store {
@@ -204,6 +204,8 @@ async fn open(path: PathBuf, url: String, import: bool) -> Result<Database> {
             (22, "ws_changes"),
             (22, "ws_edges"),
             (22, "sqlite_sequence"),
+            (30, "oauth_auth_codes"),
+            (30, "oauth_tokens"),
         ] {
             if source_version < version {
                 conn.execute(

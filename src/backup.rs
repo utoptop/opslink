@@ -117,6 +117,74 @@ pub fn restore(src: &Path, out: &Path) -> AppResult<()> {
             let _ = fs::remove_file(out);
         })
 }
+/// Called under the single-writer file lock, before SQLite migration. A configured
+/// backup key is a commitment: abort the upgrade if verification cannot finish.
+pub fn before_upgrade(db: &Path) -> AppResult<Option<std::path::PathBuf>> {
+    if !db.try_exists().map_err(|_| fail())? {
+        return Ok(None);
+    }
+    let source =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if !source
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'")?
+        .exists([])?
+    {
+        return Ok(None);
+    }
+    let version: i64 = source.query_row(
+        "SELECT coalesce(max(version),0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?;
+    if version >= crate::db::Database::VERSION || version == 0 {
+        return Ok(None);
+    }
+    if env("OPSLINK_BACKUP_KEY").is_none_or(|v| v.is_empty()) {
+        tracing::warn!(
+            version,
+            "No backup.key configured. Automatic encrypted pre-upgrade snapshot unavailable"
+        );
+        return Ok(None);
+    }
+    snapshot_before_upgrade(db, &source, version, &*key()?).map(Some)
+}
+
+fn snapshot_before_upgrade(
+    db: &Path,
+    source: &rusqlite::Connection,
+    version: i64,
+    k: &[u8; 32],
+) -> AppResult<std::path::PathBuf> {
+    let dir = db.parent().ok_or_else(fail)?.join("backups");
+    fs::create_dir_all(&dir).map_err(|_| fail())?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".upgrade-")
+        .tempdir_in(&dir)
+        .map_err(|_| fail())?;
+    let plain = tmp.path().join("snapshot.db");
+    let sealed = tmp.path().join("snapshot.part");
+    let verify = tmp.path().join("verify.db");
+    source.execute("VACUUM INTO ?1", [plain.to_str().ok_or_else(fail)?])?;
+    let mut f = create(&sealed)?;
+    transfer(File::open(&plain).map_err(|_| fail())?, &mut f, k, false)?;
+    f.sync_all().map_err(|_| fail())?;
+    fs::remove_file(plain).map_err(|_| fail())?;
+    transfer(
+        File::open(&sealed).map_err(|_| fail())?,
+        create(&verify)?,
+        k,
+        true,
+    )?;
+    check(&verify)?;
+    let dest = dir.join(format!("pre-v{version}-{}.ops", uuid::Uuid::new_v4()));
+    fs::rename(sealed, &dest).map_err(|_| fail())?;
+    #[cfg(unix)]
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| fail())?;
+    Ok(dest)
+}
+
 pub async fn backup(st: &AppState) -> AppResult<String> {
     let k = key()?;
     let dir = st.config.data_dir.join("backups");
@@ -200,4 +268,51 @@ mod tests {
         enc.pop();
         assert!(super::transfer(&enc[..], std::io::sink(), &[8; 32], true).is_err());
     }
+}
+
+#[tokio::test]
+async fn pre_upgrade_snapshot_restores_old_schema_and_data() -> AppResult<()> {
+    use crate::db::Database;
+    use rusqlite::Connection;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("old.db");
+    let old = Database::open_at_version(&path, 29)?;
+    old.with_conn(|c|{
+        c.execute_batch("INSERT INTO users(username,role,password) VALUES('owner','admin','');
+        INSERT INTO client_keys(id,owner,name,digest,hint,scopes,expires) VALUES('key','owner','test','fake','','[]',unixepoch()+999);
+        INSERT INTO oauth_clients(client_id,client_name) VALUES('app','test');
+        INSERT INTO oauth_tokens(id,access_token_hash,client_id,key_id,owner,access_expires_at,refresh_expires_at)
+        VALUES('token','test','app','key','owner',unixepoch()+60,unixepoch()+600);")?;
+        Ok(())
+    }).await?;
+    drop(old);
+    let key = [7u8; 32];
+    let enc = snapshot_before_upgrade(&path, &Connection::open(&path)?, 29, &key)?;
+    let new = Database::open(&path)?;
+    new.with_conn(|c| {
+        assert!(
+            c.prepare("SELECT 1 FROM oauth_tokens WHERE revoked_at IS NOT NULL")?
+                .exists([])?
+        );
+        assert!(
+            c.prepare("SELECT 1 FROM client_keys WHERE revoked IS NULL")?
+                .exists([])?
+        );
+        Ok(())
+    })
+    .await?;
+    let recovered = root.path().join("recovered.db");
+    transfer(File::open(enc).unwrap(), create(&recovered)?, &key, true)?;
+    check(&recovered)?;
+    let c = Connection::open(recovered)?;
+    assert_eq!(
+        c.query_row("SELECT max(version) FROM schema_migrations", [], |r| r
+            .get::<_, i64>(0))?,
+        29
+    );
+    assert!(
+        c.prepare("SELECT 1 FROM oauth_tokens WHERE revoked_at IS NULL")?
+            .exists([])?
+    );
+    Ok(())
 }

@@ -394,7 +394,7 @@ pub(super) fn guardrail_denied_error(guardrail: &str, tool: &str) -> AppError {
     }
 }
 
-fn verify_admin_workspace_manage(c: &Connection, username: &str, workspace_id: &str) -> AppResult<()> {
+pub(super) fn verify_admin_workspace_manage(c: &Connection, username: &str, workspace_id: &str) -> AppResult<()> {
     let ok: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM ws_members m JOIN ws_spaces s ON s.id=m.ws \
          WHERE m.ws=? AND m.username=? AND m.disabled=0 AND m.role IN ('owner','admin') AND m.group_ids='[]')",
@@ -635,6 +635,36 @@ pub(super) struct SaveAccessKeyRequest {
     pub(super) workspace_group_ids: Vec<String>,
     #[serde(default)]
     pub(super) confirm_fingerprints: Vec<ConfirmFingerprintItem>,
+}
+
+impl SaveAccessKeyRequest {
+    /// OAuth "read/write" must not inherit the legacy preset's implicit
+    /// deletion permission. Reject contradictory flags instead of inferring
+    /// additional capabilities from one of them.
+    pub(super) fn validate_oauth_grants(&mut self) -> AppResult<()> {
+        let check = |preset: &mut String, read: bool, write: bool, delete: &str| {
+            if !read || (!write && delete != "deny") {
+                return Err(bad("Inconsistent OAuth account permissions"));
+            }
+            match preset.as_str() {
+                "read" if !write => Ok(()),
+                "read_write" if write && delete == "deny" => {
+                    *preset = "custom".into();
+                    Ok(())
+                }
+                "delete_approval" if write && delete == "approval" => Ok(()),
+                "custom" if matches!(delete, "deny" | "approval") => Ok(()),
+                _ => Err(bad("OAuth account preset conflicts with granted permissions")),
+            }
+        };
+        for grant in &mut self.cloud_grants {
+            check(&mut grant.permission_preset, grant.allow_read, grant.allow_write, &grant.allow_delete)?;
+        }
+        for grant in &mut self.github_grants {
+            check(&mut grant.permission_preset, grant.allow_read, grant.allow_write, &grant.allow_delete)?;
+        }
+        Ok(())
+    }
 }
 
 fn default_personal() -> String {
@@ -1671,7 +1701,17 @@ pub(super) async fn save_client_key(
     st: AppState,
     auth: UnlockedAuth,
     existing_id: Option<String>,
+    req: SaveAccessKeyRequest,
+) -> AppResult<Json<Value>> {
+    save_client_key_with_consent(st, auth, existing_id, req, None).await
+}
+
+pub(super) async fn save_client_key_with_consent(
+    st: AppState,
+    auth: UnlockedAuth,
+    existing_id: Option<String>,
     mut req: SaveAccessKeyRequest,
+    consent: Option<oauth::Authorization>,
 ) -> AppResult<Json<Value>> {
     let is_create = existing_id.is_none();
     validate_basic_save_input(&mut req, is_create)?;
@@ -1726,7 +1766,7 @@ pub(super) async fn save_client_key(
         .iter()
         .map(|(aid, _, r, w, d, _)| (aid.clone(), *r, *w, d.clone()))
         .collect();
-    let (scopes, tools, normalized_host_roles) = derive_scopes_and_tools(
+    let (mut scopes, tools, normalized_host_roles) = derive_scopes_and_tools(
         &req.host_ids,
         &req.host_tags,
         &req.host_preset,
@@ -1734,6 +1774,13 @@ pub(super) async fn save_client_key(
         &cloud_tuples_for_scope,
         &github_tuples_for_scope,
     )?;
+
+    if let Some(consent) = &consent {
+        if normalized_cloud_in.len() != req.cloud_grants.len() || normalized_github_in.len() != req.github_grants.len() {
+            return Err(bad("Duplicate or missing OAuth account"));
+        }
+        consent.limit_new_scopes(&mut scopes)?;
+    }
 
     let mut access_obj = Access {
         host_tags: req.host_tags.clone(),
@@ -2231,6 +2278,9 @@ pub(super) async fn save_client_key(
                 )?;
             }
 
+            if let Some(consent) = consent {
+                consent.save(&tx, &kid_tx)?;
+            }
             tx.commit()?;
             Ok(next_ver)
         })

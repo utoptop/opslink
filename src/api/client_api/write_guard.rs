@@ -27,6 +27,7 @@ pub(in crate::api) async fn verify(
             params![request,target,tool,stamp],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
         ).optional()?.ok_or_else(stale)?;
         let serial=c.query_row("SELECT serial FROM client_admissions WHERE task_id=?",[&request],|r|r.get::<_,i64>(0)).optional()?.unwrap_or(0);
+        crate::api::control::allow_write(c, &kid)?;
         let key=current(c,&kid,generation,serial)?;
         if key.owner!=actor || key.generation!=generation || !key.host(&target)
             || !catalog::allowed(&key,tool) || at.starts_with("svc-")!=svc {return Err(denied())}

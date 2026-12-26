@@ -11,6 +11,7 @@ use transport::{GenericSpec, execute_generic, scalar_or_json};
 #[derive(Clone, Debug)]
 pub(in crate::api) struct CloudKeyContext {
     pub key_kind: String,
+    pub admission: (i64,i64),
     pub key_id: String,
     pub principal: String,
     pub workspace_id: String,
@@ -33,6 +34,7 @@ impl CloudKeyContext {
         Self {
             key_kind: if service { "workspace" } else { "client" }.into(),
             key_id: String::new(),
+            admission: (0,0),
             principal: principal.to_owned(),
             workspace_id: "personal".into(),
             service,
@@ -1615,6 +1617,11 @@ pub(in crate::api) async fn execute_cloud_call_v2(
     cred.check(&account.provider, account.expires)?;
     cred.matches_region(&account.provider, &account.region)?;
 
+    if plan.is_write && ctx.key_kind == "client" {
+        crate::api::client_api::write_boundary(
+            st,ctx.key_id.clone(),ctx.admission,"cloud_api_call","cloud.write",
+        ).await?;
+    }
     let response = execute_generic(&cred, &plan.spec).await;
     drop(cred);
 

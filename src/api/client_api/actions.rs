@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::control::allow_write;
 use crate::{ai::redactor::redact_sensitive, monitor::docker};
 use catalog::arg;
 use std::time::Duration;
@@ -181,6 +182,11 @@ pub(super) fn format_persisted_job_report(req_id: &str, _tool: &str, report: &Va
     format!("{header}\n{}", &combined[..end])
 }
 
+async fn recheck_caller(st: &AppState, caller: &Key) -> AppResult<()> {
+    let (id,generation,serial) = (caller.id.clone(),caller.generation,caller.serial);
+    st.db.with_conn(move |c| current(c,&id,generation,serial).map(|_| ())).await
+}
+
 pub(super) async fn report(
     st: &AppState,
     key: &str,
@@ -189,12 +195,19 @@ pub(super) async fn report(
 ) -> AppResult<Value> {
     let kid = key.to_string();
     let rid = request_id.to_owned();
-    let (id,h,tool,status,created,result,mode,finished,phase,svc,wait_ms,child,generation,priority)=st.db.with_conn(move|c|{
+    let (id,h,tool,status,created,result,mode,finished,phase,svc,wait_ms,child,generation,priority,admission)=st.db.with_conn(move|c|{
   c.prepare_cached("DELETE FROM client_previous WHERE key_id=? AND valid_until<=unixepoch()")?.execute([&kid])?;
   c.prepare_cached("UPDATE client_requests SET status='expired',finished=unixepoch(),payload='' WHERE key_id=? AND request_id=? AND status='pending' AND created<=unixepoch()-600")?.execute(params![kid,rid])?;
-  c.query_row("SELECT id,host_id,tool,status,created,CASE WHEN finished>=unixepoch()-86400 THEN result END,mode,finished,phase,svc,wait_ms,child_job,generation,coalesce(a.priority,1) FROM client_requests r LEFT JOIN client_admissions a ON a.task_id=r.id WHERE r.key_id=? AND request_id=?",params![kid,rid],
-    |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,bool>(9)?,r.get::<_,Option<i64>>(10)?,r.get::<_,Option<i64>>(11)?,r.get::<_,i64>(12)?,r.get::<_,u8>(13)?))).optional()?.ok_or_else(||AppError::NotFound("No such request for this key".into()))
+  c.query_row("SELECT id,host_id,tool,status,created,CASE WHEN finished>=unixepoch()-86400 THEN result END,mode,finished,phase,svc,wait_ms,child_job,generation,coalesce(a.priority,1),coalesce(a.serial,0) FROM client_requests r LEFT JOIN client_admissions a ON a.task_id=r.id WHERE r.key_id=? AND request_id=?",params![kid,rid],
+    |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<i64>>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,bool>(9)?,r.get::<_,Option<i64>>(10)?,r.get::<_,Option<i64>>(11)?,r.get::<_,i64>(12)?,r.get::<_,u8>(13)?,r.get::<_,i64>(14)?))).optional()?.ok_or_else(||AppError::NotFound("No such request for this key".into()))
  }).await?;
+    // Negative admissions belong to individual OAuth grants, not the shared backing key.
+    if let Some(k) = client {
+        if (k.serial < 0 || admission < 0) && k.serial != admission {
+            return Err(denied());
+        }
+        recheck_caller(st,k).await?;
+    }
     if client.is_some_and(|k| !k.target_allowed(&tool, &h) || !catalog::allowed(k, &tool)) {
         return Err(denied());
     }
@@ -225,6 +238,7 @@ pub(super) async fn report(
                     crate::security::unattended::output_key(st, key, &h, &id, false).await
                 && bool::from(subtle::ConstantTimeEq::ct_eq(&active[..], &secret[..]))
             {
+                if let Some(k) = client { recheck_caller(st,k).await?; }
                 out["result"] = serde_json::from_str(&plain)?;
                 out["result_locked"] = json!(false);
             }
@@ -254,6 +268,7 @@ pub(super) async fn report(
             } else if st.vault.epoch().await.as_ref() != Some(&auth_epoch) {
                 return Ok(out);
             }
+            if let Some(k) = client { recheck_caller(st,k).await?; }
             out["result"] = serde_json::from_str(&plain)?;
             out["result_locked"] = json!(false);
         }
@@ -357,6 +372,7 @@ pub(super) async fn submit(st: &AppState, k: &Key, op: &str, args: Value) -> App
           }
       }
   };
+  allow_write(&tx, &kid)?;
   tx.execute("INSERT INTO client_requests(id,key_id,request_id,host_id,tool,digest,stamp,payload,status,mode,generation,svc) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)",params![new_id,kid,r,host,op,hash,stamp,payload,mode,generation,svc])?;
   tx.execute("INSERT INTO client_output_links(task_id,grant_id)
     SELECT ?,grant_id FROM client_result_grants WHERE key_id=? AND host_id=?",params![new_id,kid,host])?;
@@ -501,6 +517,7 @@ pub(super) async fn submit_cloud(
                 } else {
                     "approval"
                 };
+                allow_write(&tx, &kid)?;
                 tx.execute(
                     "INSERT INTO client_requests(id,key_id,request_id,host_id,tool,digest,stamp,payload,status,mode,generation,svc) VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)",
                     params![new_id, kid, r, host, "cloud_api_call", hash, stamp, payload, mode, generation, svc],
@@ -645,6 +662,11 @@ pub(super) async fn decide(
                 .with_conn(move |c| {
                     let tx = c.unchecked_transaction()?;
                     let req = claim_with_details(&tx, &id, &owner, false, approve_details)?;
+                    if req.digest != original.digest || req.host != original.host ||
+                       req.stamp != original.stamp || req.kid != original.kid ||
+                       req.serial != original.serial || req.generation != original.generation {
+                        return Err(stale());
+                    }
                     tx.commit()?;
                     Ok(req)
                 })
@@ -679,6 +701,7 @@ fn claim_with_details(
     details: Value,
 ) -> AppResult<Request> {
     let mut r = find(tx, id)?;
+    allow_write(tx, &r.kid)?;
     let key = current(tx, &r.kid, r.generation, r.serial)?;
     let cloud_auto_direct = r.tool == "cloud_api_call"
         && key.allows("cloud.write")
@@ -888,6 +911,7 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
         let (k, ctx, plan) = st
             .db
             .with_conn(move |c| {
+                allow_write(c, &id)?;
                 let k = current(c, &id, generation, serial)?;
                 if k.generation != generation {
                     return Err(unauthorized());
@@ -980,7 +1004,10 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
     let id = r.kid.clone();
     let before = st
         .db
-        .with_conn(move |c| current(c, &id, generation, serial))
+        .with_conn(move |c| {
+            allow_write(c, &id)?;
+            current(c, &id, generation, serial)
+        })
         .await?;
     catalog::check_write(&before, &r.tool, &args)?;
     let ssh = if matches!(
@@ -994,7 +1021,10 @@ async fn run(st: &AppState, r: &Request, epoch: &str) -> AppResult<Value> {
     let id = r.kid.clone();
     let k = st
         .db
-        .with_conn(move |c| current(c, &id, generation, serial))
+        .with_conn(move |c| {
+            allow_write(c, &id)?;
+            current(c, &id, generation, serial)
+        })
         .await?;
     if k.generation != r.generation {
         return Err(unauthorized());

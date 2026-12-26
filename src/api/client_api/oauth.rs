@@ -11,9 +11,11 @@
 //! - RFC 7009: Token Revocation (`POST /oauth/revoke`)
 //! - Standard Streamable HTTP MCP transport on `/mcp` and `/api/v1/client/mcp`
 
+mod grant;
+pub(super) use grant::{Authorization, recheck};
+
 use super::{
-    Key, SCOPES, access_center, active, authenticate_headers, bad, origin, protocol,
-    unauthorized,
+    Key, SCOPES, access_center, active, authenticate_headers, bad, origin, protocol, unauthorized,
 };
 use crate::{
     error::{AppError, AppResult},
@@ -75,9 +77,7 @@ fn valid_code_verifier(v: &str) -> bool {
 }
 
 fn valid_code_challenge(v: &str) -> bool {
-    (43..=128).contains(&v.len())
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    URL64.decode(v).is_ok_and(|bytes| bytes.len() == 32)
 }
 
 /// Resolve canonical origin for OAuth metadata & WWW-Authenticate headers.
@@ -94,7 +94,9 @@ pub(crate) fn resolve_origin(headers: &HeaderMap) -> String {
         .filter(|h| {
             !h.is_empty()
                 && h.len() < 256
-                && !h.chars().any(|c| c.is_control() || c.is_whitespace() || c == '/')
+                && !h
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '/')
         })
         .unwrap_or("localhost:8080");
 
@@ -145,7 +147,9 @@ pub(crate) fn with_mcp_cors(mut response: Response) -> Response {
     );
     h.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version, X-Request-Id"),
+        HeaderValue::from_static(
+            "WWW-Authenticate, Mcp-Session-Id, Mcp-Protocol-Version, X-Request-Id",
+        ),
     );
     response
 }
@@ -202,10 +206,8 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
         })),
     )
         .into_response();
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut()
         .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     with_mcp_cors(resp)
@@ -241,7 +243,10 @@ pub fn public_routes() -> Router<AppState> {
             "/.well-known/openid-configuration",
             get(authorization_server_metadata).options(cors_options),
         )
-        .route("/oauth/register", post(register_client).options(cors_options))
+        .route(
+            "/oauth/register",
+            post(register_client).options(cors_options),
+        )
         .route("/oauth/token", post(token_endpoint).options(cors_options))
         .route("/oauth/revoke", post(revoke_endpoint).options(cors_options))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -310,7 +315,9 @@ async fn handle_mcp_get(st: &AppState, headers: &HeaderMap, resource_path: &str)
             );
             with_mcp_cors(resp)
         }
-        Err(AppError::Unauthorized(_)) => mcp_unauthorized_response(headers, resource_path, had_auth),
+        Err(AppError::Unauthorized(_)) => {
+            mcp_unauthorized_response(headers, resource_path, had_auth)
+        }
         Err(e) => with_mcp_cors(e.into_response()),
     }
 }
@@ -319,7 +326,9 @@ async fn handle_mcp_delete(st: &AppState, headers: &HeaderMap, resource_path: &s
     let had_auth = headers.contains_key(header::AUTHORIZATION);
     match authenticate_headers(st, headers, resource_path).await {
         Ok(_) => with_mcp_cors(StatusCode::NO_CONTENT.into_response()),
-        Err(AppError::Unauthorized(_)) => mcp_unauthorized_response(headers, resource_path, had_auth),
+        Err(AppError::Unauthorized(_)) => {
+            mcp_unauthorized_response(headers, resource_path, had_auth)
+        }
         Err(e) => with_mcp_cors(e.into_response()),
     }
 }
@@ -447,10 +456,9 @@ fn validate_redirect_uri(raw: &str) -> Result<String, &'static str> {
         }
         // Allow RFC 8252 native/desktop app custom schemes (e.g. antigravity://, cursor://, vscode://, claude://, chatgpt://)
         _ => {
-            if scheme
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.'))
-                && scheme.len() >= 2
+            if scheme.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
+            }) && scheme.len() >= 2
             {
                 Ok(s.to_string())
             } else {
@@ -458,17 +466,6 @@ fn validate_redirect_uri(raw: &str) -> Result<String, &'static str> {
             }
         }
     }
-}
-
-fn validate_resource_indicator(resource: &str, expected_origin: &str) -> bool {
-    let trimmed = resource.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return true;
-    }
-    let base = expected_origin.trim_end_matches('/');
-    trimmed.eq_ignore_ascii_case(base)
-        || trimmed.eq_ignore_ascii_case(&format!("{base}/mcp"))
-        || trimmed.eq_ignore_ascii_case(&format!("{base}/api/v1/client/mcp"))
 }
 
 // ---------------------------------------------------------------------------
@@ -493,10 +490,7 @@ struct RegisterClientRequest {
     logo_uri: Option<String>,
 }
 
-async fn register_client(
-    State(st): State<AppState>,
-    body: Bytes,
-) -> Response {
+async fn register_client(State(st): State<AppState>, body: Bytes) -> Response {
     if st.client_traffic.allow("oauth:dcr".into(), 30).is_err() {
         return oauth_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -553,17 +547,19 @@ async fn register_client(
     let grant_types = req
         .grant_types
         .unwrap_or_else(|| vec!["authorization_code".into(), "refresh_token".into()]);
-    if !grant_types.iter().any(|g| g == "authorization_code") {
+    if !grant_types.iter().any(|g| g == "authorization_code")
+        || grant_types
+            .iter()
+            .any(|g| !matches!(g.as_str(), "authorization_code" | "refresh_token"))
+    {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
             "grant_types must include authorization_code",
         );
     }
-    let response_types = req
-        .response_types
-        .unwrap_or_else(|| vec!["code".into()]);
-    if !response_types.iter().any(|r| r == "code") {
+    let response_types = req.response_types.unwrap_or_else(|| vec!["code".into()]);
+    if response_types.is_empty() || response_types.iter().any(|r| r != "code") {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_client_metadata",
@@ -596,13 +592,13 @@ async fn register_client(
         .filter(|u| Url::parse(u).is_ok_and(|p| p.scheme() == "https"))
         .unwrap_or("")
         .to_string();
-    let scope = req
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
-        .unwrap_or("mcp:tools")
-        .to_string();
+    let Ok(scope) = grant::scopes(req.scope.as_deref().unwrap_or("mcp:tools")) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "Unsupported OAuth scope",
+        );
+    };
 
     let client_id = random_prefixed("omc_");
     let raw_secret = if auth_method == "none" {
@@ -745,7 +741,10 @@ fn is_safe_public_cimd_url(raw: &str) -> Option<Url> {
         return None;
     }
     let host = url.host_str()?;
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+    if host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
         return None;
     }
     if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -782,7 +781,9 @@ async fn resolve_or_fetch_client(st: &AppState, client_id: &str) -> AppResult<OA
 
     // Try Client ID Metadata Document (CIMD) when client_id is an HTTPS URL
     let Some(url) = is_safe_public_cimd_url(client_id) else {
-        return Err(bad("Unknown OAuth client_id. Register via /oauth/register or in Access Center."));
+        return Err(bad(
+            "Unknown OAuth client_id. Register via /oauth/register or in Access Center.",
+        ));
     };
 
     let http = apply_to_builder_async(
@@ -818,7 +819,9 @@ async fn resolve_or_fetch_client(st: &AppState, client_id: &str) -> AppResult<OA
     let doc: Value = serde_json::from_slice(&bytes)
         .map_err(|_| bad("Invalid JSON in Client ID Metadata Document"))?;
     if doc["client_id"].as_str() != Some(client_id) {
-        return Err(bad("CIMD client_id field does not match requested client_id URL"));
+        return Err(bad(
+            "CIMD client_id field does not match requested client_id URL",
+        ));
     }
     let raw_uris = doc["redirect_uris"]
         .as_array()
@@ -842,7 +845,7 @@ async fn resolve_or_fetch_client(st: &AppState, client_id: &str) -> AppResult<OA
         .collect();
     let client_uri = doc["client_uri"].as_str().unwrap_or("").to_string();
     let logo_uri = doc["logo_uri"].as_str().unwrap_or("").to_string();
-    let scope = doc["scope"].as_str().unwrap_or("mcp:tools").to_string();
+    let scope = grant::scopes(doc["scope"].as_str().unwrap_or("mcp:tools"))?;
 
     let rec = OAuthClientRecord {
         client_id: client_id.to_string(),
@@ -916,26 +919,19 @@ fn validate_authorize_params(
     if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
         return Err(bad("redirect_uri is not registered for this OAuth client"));
     }
-    let is_public = client.token_endpoint_auth_method == "none";
-    if is_public && code_challenge.trim().is_empty() {
-        return Err(bad("PKCE code_challenge (S256) is required for public OAuth clients"));
+    if code_challenge_method != "S256" || !valid_code_challenge(code_challenge) {
+        return Err(bad("A valid PKCE S256 code challenge is required"));
     }
-    if !code_challenge.trim().is_empty() {
-        if !code_challenge_method.is_empty() && code_challenge_method != "S256" {
-            return Err(bad("Only PKCE code_challenge_method=S256 is supported"));
-        }
-        if !valid_code_challenge(code_challenge.trim()) {
-            return Err(bad("Invalid PKCE code_challenge format"));
-        }
-    }
-    if !resource.trim().is_empty() && !validate_resource_indicator(resource, expected_origin) {
-        return Err(bad("Invalid resource indicator; does not match this OpsLink MCP server"));
-    }
+    grant::resource(resource, expected_origin)?;
     Ok(())
 }
 
 fn detect_client_brand(name: &str, redirect_uri: &str) -> &'static str {
-    let combined = format!("{} {}", name.to_ascii_lowercase(), redirect_uri.to_ascii_lowercase());
+    let combined = format!(
+        "{} {}",
+        name.to_ascii_lowercase(),
+        redirect_uri.to_ascii_lowercase()
+    );
     if combined.contains("chatgpt") || combined.contains("openai") {
         "chatgpt"
     } else if combined.contains("antigravity") || combined.contains("gemini") {
@@ -972,7 +968,32 @@ async fn authorize_inspect(
     )?;
 
     let brand = detect_client_brand(&client.client_name, req.redirect_uri.trim());
-    let overview = access_center::overview_value(&st, auth).await?;
+    let scope = grant::requested(&client.scope, &req.scope)?;
+    let resource = grant::resource(req.resource.trim(), &expected_origin)?;
+    let mut overview = access_center::overview_value(&st, auth).await?;
+    for preset in ["readonly", "standard", "full"] {
+        let role = access_center::HostRoleConfig {
+            preset: preset.into(),
+            tools: vec![],
+        };
+        overview["host_presets"][preset]["tools"] = json!(grant::tools(&scope, &role));
+    }
+    // Do not send unrelated request history, including decrypted arguments,
+    // to the consent page.
+    if let Some(fields) = overview.as_object_mut() {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "unattended"
+                    | "workspaces"
+                    | "hosts"
+                    | "cloud_accounts"
+                    | "github_accounts"
+                    | "keys"
+                    | "host_presets"
+            )
+        });
+    }
 
     Ok(Json(json!({
         "client": {
@@ -984,8 +1005,8 @@ async fn authorize_inspect(
             "redirect_uri": req.redirect_uri.trim(),
             "client_uri": client.client_uri,
             "logo_uri": client.logo_uri,
-            "requested_scope": if req.scope.trim().is_empty() { client.scope } else { req.scope.trim().to_string() },
-            "resource": if req.resource.trim().is_empty() { format!("{expected_origin}/mcp") } else { req.resource.trim().to_string() },
+            "requested_scope": scope,
+            "resource": resource,
             "pkce_enabled": !req.code_challenge.trim().is_empty(),
         },
         "overview": overview,
@@ -1013,6 +1034,7 @@ struct AuthorizeDecisionRequest {
     /// Bind directly to an existing active `client_keys.id`.
     #[serde(default)]
     existing_key_id: Option<String>,
+    existing_key_version: Option<i64>,
     /// Or create a fresh Access Key atomically with host/cloud/GitHub/unattended grants.
     #[serde(default)]
     new_key: Option<access_center::SaveAccessKeyRequest>,
@@ -1058,105 +1080,60 @@ async fn authorize_decision(
             q.push(("state", req.state.as_str()));
         }
         let redirect_to = build_redirect(req.redirect_uri.trim(), &q)?;
-        return Ok(Json(json!({ "approved": false, "redirect_to": redirect_to })));
+        return Ok(Json(
+            json!({ "approved": false, "redirect_to": redirect_to }),
+        ));
     }
 
-    let owner = auth.session.identity.username.clone();
-    let key_id: String = if let Some(existing_id) = req
-        .existing_key_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let check_id = existing_id.to_string();
-        let owner_check = owner.clone();
-        st.db
-            .with_conn(move |c| {
-                let k = active(c, &check_id)?;
-                if k.owner != owner_check {
-                    return Err(bad("Selected Access Key does not belong to current admin"));
-                }
-                Ok(check_id)
-            })
-            .await?
-    } else if let Some(mut create_req) = req.new_key {
-        if create_req.name.trim().is_empty() {
-            create_req.name = format!("{} · MCP", client.client_name);
-        }
-        let created = access_center::save_client_key(st.clone(), auth, None, create_req).await?;
-        created.0["id"]
-            .as_str()
-            .ok_or_else(|| AppError::Internal("Created key missing id".into()))?
-            .to_string()
-    } else {
-        return Err(bad(
-            "Provide either existing_key_id or new_key configuration to approve authorization",
-        ));
-    };
-
     let raw_code = random_prefixed("oma_");
-    let code_hash = hash_session_token(&raw_code);
-    let now = chrono::Utc::now().timestamp();
-    let expires_at = now + AUTH_CODE_TTL_SECS;
-    let granted_scope = if req.scope.trim().is_empty() {
-        "mcp:tools".to_string()
-    } else {
-        req.scope.trim().chars().take(512).collect()
+    let grant = Authorization {
+        owner: auth.session.identity.username.clone(),
+        admin_session: auth.session.token_hash.clone(),
+        admin_epoch: auth
+            .session
+            .identity
+            .grant
+            .clone()
+            .ok_or(AppError::VaultLocked)?,
+        client_id: client.client_id,
+        code_hash: hash_session_token(&raw_code),
+        redirect: req.redirect_uri.trim().to_string(),
+        challenge: req.code_challenge.trim().to_string(),
+        resource: grant::resource(req.resource.trim(), &expected_origin)?,
+        scope: grant::requested(&client.scope, &req.scope)?,
+        version: req.existing_key_version,
     };
-    let resource_norm = if req.resource.trim().is_empty() {
-        format!("{expected_origin}/mcp")
-    } else {
-        req.resource.trim().trim_end_matches('/').to_string()
+    let key_id = match (req.existing_key_id, req.new_key) {
+        (Some(id), None) if !id.is_empty() && grant.version.is_some() => {
+            st.db
+                .with_conn(move |c| {
+                    let tx = c.unchecked_transaction()?;
+                    grant.save(&tx, &id)?;
+                    tx.commit()?;
+                    Ok(id)
+                })
+                .await?
+        }
+        (None, Some(mut create_req)) if grant.version.is_none() => {
+            if create_req.name.trim().is_empty() {
+                create_req.name = format!("{} · MCP", client.client_name);
+            }
+            grant::prepare_key(&mut create_req, &grant.scope)?;
+            let created = access_center::save_client_key_with_consent(
+                st.clone(),
+                auth,
+                None,
+                create_req,
+                Some(grant),
+            )
+            .await?;
+            created.0["id"]
+                .as_str()
+                .ok_or_else(|| AppError::Internal("Created key missing id".into()))?
+                .to_string()
+        }
+        _ => return Err(bad("Select one versioned existing key or one new key")),
     };
-
-    let cid = client.client_id.clone();
-    let cname = client.client_name.clone();
-    let kid = key_id.clone();
-    let redir = req.redirect_uri.trim().to_string();
-    let challenge = req.code_challenge.trim().to_string();
-    let challenge_method = if challenge.is_empty() {
-        "".to_string()
-    } else {
-        "S256".to_string()
-    };
-    let sc = granted_scope.clone();
-    let res_clone = resource_norm.clone();
-    let actor = owner.clone();
-
-    st.db
-        .with_conn(move |c| {
-            let _ = c.execute("DELETE FROM oauth_auth_codes WHERE expires_at <= unixepoch()", []);
-            c.execute(
-                "INSERT INTO oauth_auth_codes(\
-                    code_hash, client_id, key_id, redirect_uri, code_challenge, \
-                    code_challenge_method, scope, resource, created_by, expires_at, created_at\
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    code_hash,
-                    cid,
-                    kid,
-                    redir,
-                    challenge,
-                    challenge_method,
-                    sc,
-                    res_clone,
-                    actor,
-                    expires_at,
-                    now
-                ],
-            )?;
-            let _ = c.execute(
-                "INSERT INTO audit_logs(timestamp,category,host_id,action,summary,status,details_json) \
-                 VALUES(?,'client_api',NULL,'oauth_authorize',?,'ok',?)",
-                params![
-                    chrono::Utc::now().to_rfc3339(),
-                    format!("{actor} · OAuth authorized {cname}"),
-                    json!({"client_id": cid, "client_name": cname, "key_id": kid, "resource": res_clone}).to_string()
-                ],
-            );
-            Ok(())
-        })
-        .await?;
 
     let mut q = vec![("code", raw_code.as_str())];
     if !req.state.is_empty() {
@@ -1175,26 +1152,32 @@ async fn authorize_decision(
 // OAuth 2.1 Token Endpoint (`POST /oauth/token`) & Revocation (`POST /oauth/revoke`)
 // ---------------------------------------------------------------------------
 
-fn parse_form_or_json(headers: &HeaderMap, body: &[u8]) -> Result<HashMap<String, String>, &'static str> {
+fn parse_form_or_json(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<HashMap<String, String>, &'static str> {
     let ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ct.starts_with("application/json") || (!ct.contains("x-www-form-urlencoded") && body.starts_with(b"{")) {
+    if ct.starts_with("application/json")
+        || (!ct.contains("x-www-form-urlencoded") && body.starts_with(b"{"))
+    {
         let v: Value = serde_json::from_slice(body).map_err(|_| "Invalid JSON token request")?;
         let obj = v.as_object().ok_or("Expected JSON object")?;
         let mut map = HashMap::new();
         for (k, val) in obj {
-            if let Some(s) = val.as_str() {
-                map.insert(k.clone(), s.to_string());
-            }
+            let value = val.as_str().ok_or("OAuth parameters must be strings")?;
+            map.insert(k.clone(), value.to_owned());
         }
         return Ok(map);
     }
     let mut map = HashMap::new();
     for (k, v) in url::form_urlencoded::parse(body) {
-        map.insert(k.into_owned(), v.into_owned());
+        if map.insert(k.into_owned(), v.into_owned()).is_some() {
+            return Err("Duplicate OAuth parameter");
+        }
     }
     Ok(map)
 }
@@ -1216,9 +1199,19 @@ fn extract_basic_client_auth(headers: &HeaderMap) -> Option<(String, String)> {
     Some((dec(id), dec(secret)))
 }
 
-fn verify_client_secret(client: &OAuthClientRecord, provided: Option<&str>) -> bool {
+fn verify_client_secret(client: &OAuthClientRecord, provided: Option<&str>, basic: bool) -> bool {
+    let method = if basic {
+        "client_secret_basic"
+    } else if provided.is_some() {
+        "client_secret_post"
+    } else {
+        "none"
+    };
+    if client.token_endpoint_auth_method != method {
+        return false;
+    }
     match client.client_secret_hash.as_deref() {
-        None => true,
+        None => method == "none",
         Some(expected_hash) => {
             let Some(raw) = provided.filter(|s| !s.is_empty()) else {
                 return false;
@@ -1229,11 +1222,7 @@ fn verify_client_secret(client: &OAuthClientRecord, provided: Option<&str>) -> b
     }
 }
 
-async fn token_endpoint(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn token_endpoint(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if st.client_traffic.allow("oauth:token".into(), 120).is_err() {
         return oauth_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1268,7 +1257,22 @@ async fn token_endpoint(
         );
     }
 
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1
+        || (headers.contains_key(header::AUTHORIZATION) && basic.is_none())
+        || basic
+            .as_ref()
+            .is_some_and(|(id, _)| id != &client_id || params_map.contains_key("client_secret"))
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "Conflicting client credentials",
+        );
+    }
+    let is_basic = basic.is_some();
     let expected_origin = resolve_origin(&headers);
+    let requested_scope = params_map.get("scope").cloned().unwrap_or_default();
+    let requested_resource = params_map.get("resource").cloned().unwrap_or_default();
     match grant_type {
         "authorization_code" => {
             let code = params_map.get("code").map(String::as_str).unwrap_or("");
@@ -1280,13 +1284,6 @@ async fn token_endpoint(
                 .get("code_verifier")
                 .map(String::as_str)
                 .unwrap_or("");
-            let resource = params_map
-                .get("resource")
-                .map(String::as_str)
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches('/')
-                .to_string();
             if code.is_empty() {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "Missing code");
             }
@@ -1306,7 +1303,7 @@ async fn token_endpoint(
                             "Unknown client_id",
                         )));
                     };
-                    if !verify_client_secret(&client, secret_opt.as_deref()) {
+                    if !verify_client_secret(&client, secret_opt.as_deref(), is_basic) {
                         return Ok(Err((
                             StatusCode::UNAUTHORIZED,
                             "invalid_client",
@@ -1340,7 +1337,7 @@ async fn token_endpoint(
                         key_id,
                         stored_redir,
                         stored_challenge,
-                        _stored_method,
+                        stored_method,
                         scope,
                         stored_resource,
                         owner,
@@ -1354,19 +1351,6 @@ async fn token_endpoint(
                             "Invalid or expired authorization code",
                         )));
                     };
-
-                    // OAuth 2.1 replay protection: reuse of an authorization code revokes issued tokens!
-                    if used_at.is_some() {
-                        let _ = c.execute(
-                            "UPDATE oauth_tokens SET revoked_at = COALESCE(revoked_at, unixepoch()) WHERE code_hash = ?",
-                            [&code_hash],
-                        );
-                        return Ok(Err((
-                            StatusCode::BAD_REQUEST,
-                            "invalid_grant",
-                            "Authorization code already used; associated tokens revoked",
-                        )));
-                    }
 
                     let now = chrono::Utc::now().timestamp();
                     if expires_at <= now || stored_cid != cid {
@@ -1383,52 +1367,33 @@ async fn token_endpoint(
                             "redirect_uri mismatch",
                         )));
                     }
-                    if !stored_challenge.is_empty() {
-                        if !valid_code_verifier(&verifier)
-                            || !ct_eq(&pkce_s256(&verifier), &stored_challenge)
-                        {
-                            return Ok(Err((
-                                StatusCode::BAD_REQUEST,
-                                "invalid_grant",
-                                "PKCE code_verifier verification failed",
-                            )));
-                        }
-                    } else if client.token_endpoint_auth_method == "none" {
-                        return Ok(Err((
-                            StatusCode::BAD_REQUEST,
-                            "invalid_grant",
-                            "PKCE verification required for public clients",
-                        )));
+                    if stored_method != "S256" || !valid_code_verifier(&verifier)
+                        || !ct_eq(&pkce_s256(&verifier), &stored_challenge)
+                    {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "PKCE verification failed")));
                     }
-                    if !resource.is_empty() && !validate_resource_indicator(&resource, &expected_origin) {
-                        return Ok(Err((
-                            StatusCode::BAD_REQUEST,
-                            "invalid_target",
-                            "Resource parameter does not match this server",
-                        )));
+                    if !grant::matches_resource(&stored_resource, &requested_resource, &expected_origin) {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_target", "Resource differs from consent")));
                     }
-
-                    // Ensure backing Access Key is active
-                    if active(c, &key_id).is_err() {
-                        return Ok(Err((
-                            StatusCode::BAD_REQUEST,
-                            "invalid_grant",
-                            "Authorized Access Key has been revoked or disabled",
-                        )));
+                    if used_at.is_some() {
+                        revoke_family(c, &key_id, &owner, &cid, &code_hash, "oauth_code_replay")?;
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Authorization code already used")));
                     }
+                    let Ok((scope, expires)) = grant::lifetime(c, &key_id, &owner, &scope, &requested_scope) else {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Invalid key or requested scope")));
+                    };
 
                     let token_id = Uuid::new_v4().to_string();
                     let access_token = random_prefixed("omo_");
-                    let refresh_token = random_prefixed("omr_");
+                    let can_refresh: bool = c.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM oauth_clients c, json_each(c.grant_types_json) g
+                         WHERE c.client_id=? AND g.value='refresh_token')", [&cid], |r| r.get(0)
+                    )?;
+                    let refresh_token = can_refresh.then(|| random_prefixed("omr_"));
                     let access_hash = hash_session_token(&access_token);
-                    let refresh_hash = hash_session_token(&refresh_token);
-                    let access_exp = now + ACCESS_TOKEN_TTL_SECS;
-                    let refresh_exp = now + REFRESH_TOKEN_TTL_SECS;
-                    let eff_resource = if resource.is_empty() {
-                        stored_resource
-                    } else {
-                        resource
-                    };
+                    let refresh_hash = refresh_token.as_deref().map(hash_session_token);
+                    let access_exp = (now + ACCESS_TOKEN_TTL_SECS).min(expires);
+                    let refresh_exp = if can_refresh { (now + REFRESH_TOKEN_TTL_SECS).min(expires) } else { access_exp };
 
                     let tx = c.unchecked_transaction()?;
                     let marked = tx.execute(
@@ -1455,7 +1420,7 @@ async fn token_endpoint(
                             key_id,
                             owner,
                             scope,
-                            eff_resource,
+                            stored_resource,
                             code_hash,
                             access_exp,
                             refresh_exp,
@@ -1466,15 +1431,20 @@ async fn token_endpoint(
                         "UPDATE oauth_clients SET last_used_at = ?1 WHERE client_id = ?2",
                         params![now, cid],
                     )?;
+                    super::audit_with_details(&tx, &key_id, &owner, "oauth_issue", None, "ok",
+                        json!({"client_id":cid,"scope":scope,"resource":stored_resource,"expires":access_exp}))?;
                     tx.commit()?;
 
-                    Ok(Ok(json!({
+                    let mut result = json!({
                         "access_token": access_token,
                         "token_type": "Bearer",
-                        "expires_in": ACCESS_TOKEN_TTL_SECS,
-                        "refresh_token": refresh_token,
+                        "expires_in": access_exp - now,
                         "scope": scope,
-                    })))
+                    });
+                    if let Some(refresh_token) = refresh_token {
+                        result["refresh_token"] = json!(refresh_token);
+                    }
+                    Ok(Ok(result))
                 })
                 .await;
 
@@ -1521,7 +1491,7 @@ async fn token_endpoint(
                             "Unknown client_id",
                         )));
                     };
-                    if !verify_client_secret(&client, secret_opt.as_deref()) {
+                    if !verify_client_secret(&client, secret_opt.as_deref(), is_basic) {
                         return Ok(Err((
                             StatusCode::UNAUTHORIZED,
                             "invalid_client",
@@ -1568,20 +1538,21 @@ async fn token_endpoint(
                         )));
                     };
                     let now = chrono::Utc::now().timestamp();
-                    if revoked_at.is_some() || refresh_exp <= now || stored_cid != cid {
-                        return Ok(Err((
-                            StatusCode::BAD_REQUEST,
-                            "invalid_grant",
-                            "Refresh token is expired or revoked",
-                        )));
+                    if refresh_exp <= now || stored_cid != cid {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Invalid refresh token")));
                     }
-                    if active(c, &key_id).is_err() {
-                        return Ok(Err((
-                            StatusCode::BAD_REQUEST,
-                            "invalid_grant",
-                            "Authorized Access Key has been revoked or disabled",
-                        )));
+                    if !grant::matches_resource(&resource, &requested_resource, &expected_origin) {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_target", "Resource differs from consent")));
                     }
+                    if revoked_at.is_some() {
+                        if let Some(hash) = &code_hash {
+                            revoke_family(c, &key_id, &owner, &cid, hash, "oauth_refresh_replay")?;
+                        }
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Refresh token revoked")));
+                    }
+                    let Ok((scope, expires)) = grant::lifetime(c, &key_id, &owner, &scope, &requested_scope) else {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Invalid key or requested scope")));
+                    };
 
                     // Rotate refresh token + issue fresh access token atomically
                     let new_id = Uuid::new_v4().to_string();
@@ -1589,8 +1560,8 @@ async fn token_endpoint(
                     let new_refresh = random_prefixed("omr_");
                     let new_access_hash = hash_session_token(&new_access);
                     let new_refresh_hash = hash_session_token(&new_refresh);
-                    let new_access_exp = now + ACCESS_TOKEN_TTL_SECS;
-                    let new_refresh_exp = now + REFRESH_TOKEN_TTL_SECS;
+                    let new_refresh_exp = refresh_exp.min(expires);
+                    let new_access_exp = (now + ACCESS_TOKEN_TTL_SECS).min(new_refresh_exp);
 
                     let tx = c.unchecked_transaction()?;
                     let marked = tx.execute(
@@ -1628,12 +1599,14 @@ async fn token_endpoint(
                         "UPDATE oauth_clients SET last_used_at = ?1 WHERE client_id = ?2",
                         params![now, cid],
                     )?;
+                    super::audit_with_details(&tx, &key_id, &owner, "oauth_refresh", None, "ok",
+                        json!({"client_id":cid,"scope":scope,"resource":resource,"expires":new_access_exp}))?;
                     tx.commit()?;
 
                     Ok(Ok(json!({
                         "access_token": new_access,
                         "token_type": "Bearer",
-                        "expires_in": ACCESS_TOKEN_TTL_SECS,
+                        "expires_in": new_access_exp - now,
                         "refresh_token": new_refresh,
                         "scope": scope,
                     })))
@@ -1665,69 +1638,128 @@ async fn token_endpoint(
     }
 }
 
-async fn revoke_endpoint(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let Ok(params_map) = parse_form_or_json(&headers, &body) else {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "Invalid request");
-    };
-    let token = params_map.get("token").map(String::as_str).unwrap_or("");
-    if !token.is_empty() {
-        let digest = hash_session_token(token);
-        let now = chrono::Utc::now().timestamp();
-        let _ = st
-            .db
-            .with_conn(move |c| {
-                c.execute(
-                    "UPDATE oauth_tokens SET revoked_at = COALESCE(revoked_at, ?1) \
-                     WHERE access_token_hash = ?2 OR refresh_token_hash = ?2",
-                    params![now, digest],
-                )?;
-                Ok(())
-            })
-            .await;
+fn revoke_family(
+    c: &Connection,
+    key: &str,
+    owner: &str,
+    client: &str,
+    hash: &str,
+    action: &str,
+) -> AppResult<()> {
+    let tx = c.unchecked_transaction()?;
+    let n = tx.execute(
+        "UPDATE oauth_tokens SET revoked_at=unixepoch()
+        WHERE key_id=?1 AND owner=?2 AND client_id=?3 AND code_hash=?4 AND revoked_at IS NULL",
+        params![key, owner, client, hash],
+    )?;
+    if n > 0 {
+        super::audit_with_details(
+            &tx,
+            key,
+            owner,
+            action,
+            None,
+            "ok",
+            json!({"client_id":client,"count":n}),
+        )?;
     }
-    // RFC 7009 §2.2: Always return 200 OK even if token was invalid or already revoked.
-    with_mcp_cors(StatusCode::OK.into_response())
+    tx.commit()?;
+    Ok(())
+}
+
+async fn revoke_endpoint(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Ok(form) = parse_form_or_json(&headers, &body) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid request",
+        );
+    };
+    let Some(token) = form.get("token").filter(|s| !s.is_empty()) else {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "Missing token");
+    };
+    let digest = hash_session_token(token);
+    let basic = extract_basic_client_auth(&headers);
+    let id = form
+        .get("client_id")
+        .cloned()
+        .or_else(|| basic.as_ref().map(|(id, _)| id.clone()))
+        .unwrap_or_default();
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1
+        || (headers.contains_key(header::AUTHORIZATION) && basic.is_none())
+        || basic
+            .as_ref()
+            .is_some_and(|(cid, _)| cid != &id || form.contains_key("client_secret"))
+    {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "Conflicting client credentials",
+        );
+    }
+    let secret = form
+        .get("client_secret")
+        .cloned()
+        .or_else(|| basic.as_ref().map(|(_, sec)| sec.clone()));
+    let result = st.db.with_conn(move |c| {
+        let Some(client) = load_oauth_client_conn(c, &id)? else { return Ok(false) };
+        if !verify_client_secret(&client, secret.as_deref(), basic.is_some()) {
+            return Ok(false);
+        }
+        let row: Option<(String,String,String)> = c.query_row(
+            "SELECT key_id,owner,code_hash FROM oauth_tokens
+             WHERE client_id=?1 AND code_hash IS NOT NULL AND (access_token_hash=?2 OR refresh_token_hash=?2)",
+            params![id,digest], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional()?;
+        if let Some((key,owner,hash)) = row {
+            revoke_family(c,&key,&owner,&id,&hash,"oauth_revoke")?;
+        }
+        Ok(true)
+    }).await;
+    match result {
+        Ok(true) => with_mcp_cors(StatusCode::OK.into_response()),
+        Ok(false) => oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Client authentication failed",
+        ),
+        Err(_) => oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Revocation failed",
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // OAuth Access Token Authentication (`omo_*`) -> Live Access Center `Key`
 // ---------------------------------------------------------------------------
 
-pub(super) async fn authenticate_oauth_token(st: &AppState, raw_token: &str) -> AppResult<Key> {
+pub(super) async fn authenticate_oauth_token(
+    st: &AppState,
+    raw_token: &str,
+    headers: &HeaderMap,
+    path: &str,
+) -> AppResult<Key> {
+    if !matches!(path, "/mcp" | "/api/v1/client/mcp") {
+        return Err(unauthorized());
+    }
+    let resource = format!("{}{path}", resolve_origin(headers));
     let digest = hash_session_token(raw_token);
-    let mut key = st
-        .db
-        .with_conn(move |c| {
-            let row = c
+    let key = st.db.with_conn(move |c| {
+            let (token_id, client_id, key_id, serial): (String,String,String,i64) = c
                 .query_row(
-                    "SELECT id, client_id, key_id, access_expires_at, revoked_at \
-                     FROM oauth_tokens WHERE access_token_hash = ?",
-                    [&digest],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, Option<i64>>(4)?,
-                        ))
-                    },
+                    "SELECT t.id, t.client_id, t.key_id, -s.serial FROM oauth_tokens t
+                     JOIN oauth_token_serials s ON s.token_id=t.id
+                     WHERE t.access_token_hash=?1 AND t.resource=?2",
+                    params![digest, resource],
+                    |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
                 )
                 .optional()?
                 .ok_or_else(unauthorized)?;
-            let (token_id, client_id, key_id, access_exp, revoked_at) = row;
-            let now = chrono::Utc::now().timestamp();
-            if revoked_at.is_some() || access_exp <= now {
-                return Err(unauthorized());
-            }
             let mut k = active(c, &key_id)?;
-            k.oauth_client_id = Some(client_id.clone());
-            k.oauth_token_id = Some(token_id.clone());
-
+            recheck(c, &mut k, serial)?;
+            let now = chrono::Utc::now().timestamp();
             let _ = c.prepare_cached(
                 "UPDATE oauth_tokens SET last_used_at = ?1 WHERE id = ?2 AND (last_used_at IS NULL OR last_used_at < ?1 - 60)",
             )?.execute(params![now, token_id]);
@@ -1741,11 +1773,6 @@ pub(super) async fn authenticate_oauth_token(st: &AppState, raw_token: &str) -> 
         })
         .await?;
 
-    if key.turbo_until.is_some()
-        && (key.turbo_epoch.is_none() || key.turbo_epoch != st.vault.epoch().await)
-    {
-        key.turbo_until = None;
-    }
     st.client_traffic.allow(format!("key:{}", key.id), 120)?;
     st.client_traffic
         .allow(format!("issuer:{}", key.owner), 720)?;
@@ -1776,7 +1803,7 @@ pub(super) fn load_oauth_summary_conn(
                 c.registration_source, c.client_uri, c.scope, c.created_at, c.last_used_at, \
                 (SELECT count(*) FROM oauth_tokens t WHERE t.client_id=c.client_id AND t.revoked_at IS NULL AND t.refresh_expires_at > ?1 AND t.owner=?2), \
                 (SELECT count(DISTINCT t.key_id) FROM oauth_tokens t WHERE t.client_id=c.client_id AND t.revoked_at IS NULL AND t.refresh_expires_at > ?1 AND t.owner=?2) \
-         FROM oauth_clients c \
+         FROM oauth_clients c WHERE c.created_by IS NULL OR c.created_by=?2 \
          ORDER BY c.last_used_at DESC NULLS LAST, c.created_at DESC LIMIT 100",
     )?;
     let mut total_active_tokens: i64 = 0;
@@ -1795,7 +1822,19 @@ pub(super) fn load_oauth_summary_conn(
             r.get::<_, i64>(10)?,
         ))
     })? {
-        let (cid, cname, uris_json, auth_method, src, curi, scope, created_at, last_used_at, active_tokens, linked_keys) = row?;
+        let (
+            cid,
+            cname,
+            uris_json,
+            auth_method,
+            src,
+            curi,
+            scope,
+            created_at,
+            last_used_at,
+            active_tokens,
+            linked_keys,
+        ) = row?;
         total_active_tokens += active_tokens;
         let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
         let brand = detect_client_brand(&cname, uris.first().map(String::as_str).unwrap_or(""));
@@ -1867,7 +1906,10 @@ pub(super) fn load_oauth_summary_conn(
     Ok((oauth_block, key_map))
 }
 
-async fn list_oauth_clients(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
+async fn list_oauth_clients(
+    State(st): State<AppState>,
+    auth: UnlockedAuth,
+) -> AppResult<Json<Value>> {
     let owner = auth.session.identity.username;
     let (oauth_block, _) = st
         .db
@@ -1972,7 +2014,7 @@ async fn delete_oauth_client(
     let deleted = st
         .db
         .with_conn(move |c| {
-            let n = c.execute("DELETE FROM oauth_clients WHERE client_id = ?", [&id])?;
+            let n = c.execute("DELETE FROM oauth_clients WHERE client_id = ? AND created_by = ?", params![id, actor])?;
             if n > 0 {
                 let _ = c.execute(
                     "INSERT INTO audit_logs(timestamp,category,host_id,action,summary,status,details_json) \
@@ -2003,11 +2045,20 @@ async fn revoke_client_tokens(
     let count = st
         .db
         .with_conn(move |c| {
-            let n = c.execute(
-                "UPDATE oauth_tokens SET revoked_at = COALESCE(revoked_at, ?1) \
-                 WHERE client_id = ?2 AND owner = ?3 AND revoked_at IS NULL",
+            let tx = c.unchecked_transaction()?;
+            let n = tx.execute(
+                "UPDATE oauth_tokens SET revoked_at=?1 WHERE client_id=?2 AND owner=?3 AND revoked_at IS NULL",
                 params![now, id, actor],
             )?;
+            let pending = tx.execute(
+                "UPDATE oauth_auth_codes SET used_at=?1 WHERE client_id=?2 AND created_by=?3 AND used_at IS NULL",
+                params![now, id, actor],
+            )?;
+            tx.execute("INSERT INTO audit_logs(timestamp,category,action,summary,status,details_json)
+                        VALUES(?1,'client_api','oauth_admin_revoke',?2,'ok',?3)",
+                params![chrono::Utc::now().to_rfc3339(), format!("{actor} · OAuth revoke"),
+                    json!({"client_id":id,"count":n,"pending":pending}).to_string()])?;
+            tx.commit()?;
             Ok(n)
         })
         .await?;
@@ -2024,11 +2075,20 @@ async fn revoke_key_tokens(
     let count = st
         .db
         .with_conn(move |c| {
-            let n = c.execute(
-                "UPDATE oauth_tokens SET revoked_at = COALESCE(revoked_at, ?1) \
-                 WHERE key_id = ?2 AND owner = ?3 AND revoked_at IS NULL",
+            let tx = c.unchecked_transaction()?;
+            let n = tx.execute(
+                "UPDATE oauth_tokens SET revoked_at=?1 WHERE key_id=?2 AND owner=?3 AND revoked_at IS NULL",
                 params![now, id, actor],
             )?;
+            let pending = tx.execute(
+                "UPDATE oauth_auth_codes SET used_at=?1 WHERE key_id=?2 AND created_by=?3 AND used_at IS NULL",
+                params![now, id, actor],
+            )?;
+            tx.execute("INSERT INTO audit_logs(timestamp,category,action,summary,status,details_json)
+                        VALUES(?1,'client_api','oauth_admin_revoke',?2,'ok',?3)",
+                params![chrono::Utc::now().to_rfc3339(), format!("{actor} · OAuth revoke"),
+                    json!({"key_id":id,"count":n,"pending":pending}).to_string()])?;
+            tx.commit()?;
             Ok(n)
         })
         .await?;
@@ -2066,7 +2126,8 @@ mod tests {
                     .uri("/api/v1/auth/setup")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({"username":"owner","password":"CorrectHorseBatteryStaple!99"}).to_string(),
+                        json!({"username":"owner","password":"CorrectHorseBatteryStaple!99"})
+                            .to_string(),
                     ))
                     .unwrap(),
             )
@@ -2113,6 +2174,8 @@ mod tests {
 
         (dir, state, router, cookie)
     }
+
+    mod grants;
 
     #[tokio::test]
     async fn standard_mcp_oauth21_discovery_dcr_pkce_refresh_and_revocation() {
@@ -2167,7 +2230,10 @@ mod tests {
         assert_eq!(prm.status(), StatusCode::OK);
         let prm_json = read_json(prm).await;
         assert_eq!(prm_json["resource"], "https://ops.example.test/mcp");
-        assert_eq!(prm_json["authorization_servers"][0], "https://ops.example.test");
+        assert_eq!(
+            prm_json["authorization_servers"][0],
+            "https://ops.example.test"
+        );
 
         let asm = router
             .clone()
@@ -2183,9 +2249,18 @@ mod tests {
             .unwrap();
         assert_eq!(asm.status(), StatusCode::OK);
         let asm_json = read_json(asm).await;
-        assert_eq!(asm_json["authorization_endpoint"], "https://ops.example.test/oauth/authorize");
-        assert_eq!(asm_json["token_endpoint"], "https://ops.example.test/oauth/token");
-        assert_eq!(asm_json["registration_endpoint"], "https://ops.example.test/oauth/register");
+        assert_eq!(
+            asm_json["authorization_endpoint"],
+            "https://ops.example.test/oauth/authorize"
+        );
+        assert_eq!(
+            asm_json["token_endpoint"],
+            "https://ops.example.test/oauth/token"
+        );
+        assert_eq!(
+            asm_json["registration_endpoint"],
+            "https://ops.example.test/oauth/register"
+        );
         assert_eq!(asm_json["code_challenge_methods_supported"][0], "S256");
         assert_eq!(asm_json["client_id_metadata_document_supported"], true);
 
@@ -2413,6 +2488,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "ops.example.test")
                     .header("origin", "https://chatgpt.com")
                     .header("authorization", format!("Bearer {access_token}"))
                     .header("content-type", "application/json")
@@ -2445,6 +2521,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "ops.example.test")
                     .header("authorization", format!("Bearer {access_token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
@@ -2472,6 +2549,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "ops.example.test")
                     .header("authorization", format!("Bearer {access_token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
@@ -2505,6 +2583,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/oauth/token")
+                    .header("host", "ops.example.test")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
                         "grant_type=refresh_token&client_id={client_id}&refresh_token={refresh_token}"
@@ -2525,6 +2604,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "ops.example.test")
                     .header("authorization", format!("Bearer {access_token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
@@ -2543,6 +2623,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "ops.example.test")
                     .header("authorization", format!("Bearer {new_access}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
@@ -2573,6 +2654,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
+                    .header("host", "ops.example.test")
                     .header("authorization", format!("Bearer {new_access}"))
                     .header("content-type", "application/json")
                     .body(Body::from(

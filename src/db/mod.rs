@@ -23,6 +23,7 @@ pub struct Database {
 }
 
 impl Database {
+    pub const VERSION: i64 = 30;
     pub fn open(path: &Path) -> AppResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -70,7 +71,7 @@ impl Database {
     }
 
     fn configure_and_migrate(conn: &Connection) -> AppResult<()> {
-        Self::migrate(conn, 29)
+        Self::migrate(conn, Self::VERSION)
     }
 
     fn migrate(conn: &Connection, target: i64) -> AppResult<()> {
@@ -100,8 +101,7 @@ impl Database {
                 "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
                 [],
                 |row| row.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         if current_version > target {
             return Err(AppError::Internal(
@@ -597,6 +597,16 @@ impl Database {
                 return Err(AppError::Internal("v29 migration foreign key violation".into()));
             }
             tx.execute("INSERT INTO schema_migrations VALUES(29,?1)", [Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+        }
+        if current_version < 30 && target >= 30 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("oauth_v30.sql"))?;
+            tx.execute_batch(include_str!("v30.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(AppError::Internal("v30 migration foreign key violation".into()));
+            }
+            tx.execute("INSERT INTO schema_migrations VALUES(30,?1)", [Utc::now().to_rfc3339()])?;
             tx.commit()?;
         }
         Ok(())

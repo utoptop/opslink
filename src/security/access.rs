@@ -138,7 +138,7 @@ fn trusted_origin(req: &Request, public: Option<&str>) -> bool {
 }
 fn authorize(req: &Request) -> impl std::future::Future<Output = AppResult<()>> + Send + use<> {
     let trusted = trusted_origin(req, env("OPSLINK_PUBLIC_URL").as_deref());
-    let health = req.uri().path() == "/api/v1/health";
+    let health = matches!(req.uri().path(), "/api/v1/health" | "/api/v1/ready");
     let token = req.headers().get("cf-access-jwt-assertion").cloned();
     async move {
         if !trusted {
@@ -272,7 +272,29 @@ async fn attach_request_id(response: Response, id: &str, is_mcp: bool) -> Respon
     Response::from_parts(parts, axum::body::Body::from(bytes))
 }
 
+/// Correlation only. A remote trace never grants authority or controls sampling.
+fn trace_id(headers: &axum::http::HeaderMap) -> String {
+    let mut iter = headers.get_all("traceparent").iter();
+    if let Some(parent) = iter.next().and_then(|h| h.to_str().ok())
+        && iter.next().is_none()
+        && parent.len() == 55
+    {
+        let mut parts = parent.split('-');
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        if let (Some("00"), Some(trace), Some(span), Some(flags), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            && trace.len() == 32 && span.len() == 16 && flags.len() == 2
+            && hex(trace) && hex(span) && hex(flags)
+            && trace.trim_matches('0') != "" && span.trim_matches('0') != ""
+        {
+            return trace.to_owned();
+        }
+    }
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 pub async fn layer(req: Request, next: Next) -> Response {
+    use tracing::Instrument;
     let started = Instant::now();
     let path = req
         .extensions()
@@ -283,8 +305,11 @@ pub async fn layer(req: Request, next: Next) -> Response {
     let api = uri_path.starts_with("/api/");
     let workspace = uri_path.starts_with("/api/v1/workspaces");
     let is_mcp = uri_path == "/api/v1/client/mcp" || uri_path == "/mcp";
+    let id = uuid::Uuid::new_v4().to_string();
+    let trace = trace_id(req.headers());
+    let span = tracing::info_span!("http.request", request_id=%id, trace_id=%trace);
     let mut response = match authorize(&req).await {
-        Ok(()) => next.run(req).await,
+        Ok(()) => next.run(req).instrument(span).await,
         Err(e) => e.into_response(),
     };
     // Extractor errors can contain reflected input. Keep secret-bearing
@@ -305,15 +330,17 @@ pub async fn layer(req: Request, next: Next) -> Response {
         .into_response();
     }
     if api || is_mcp {
-        let id = uuid::Uuid::new_v4().to_string();
         let status = response.status().as_u16();
         let us = started.elapsed().as_micros() as u64;
         response = attach_request_id(response, &id, is_mcp).await;
         if let Ok(h) = HeaderValue::from_str(&id) {
             response.headers_mut().insert("x-request-id", h);
         }
+        if let Ok(h) = HeaderValue::from_str(&trace) {
+            response.headers_mut().insert("x-trace-id", h);
+        }
         let route = path.as_ref().map(|v| v.as_str()).unwrap_or("unmatched");
-        tracing::debug!(request_id=%id, route, status,elapsed_us=us,"API response");
+        tracing::debug!(request_id=%id, trace_id=%trace, route, status,elapsed_us=us,"API response");
         let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
         if r.elapsed.len() == 2048 {
             r.elapsed.pop_front();
@@ -462,4 +489,16 @@ mod tests {
         let bytes = axum::body::to_bytes(out.into_body(), 65536).await.unwrap();
         assert_eq!(bytes.as_ref(), sse_body.as_bytes());
     }
+}
+
+#[test]
+fn w3c_trace_context_is_validated_before_logging() {
+    let mut h = axum::http::HeaderMap::new();
+    let value = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    h.insert("traceparent", value.parse().unwrap());
+    assert_eq!(trace_id(&h), &value[3..35]);
+    h.append("traceparent", value.parse().unwrap());
+    assert_ne!(trace_id(&h), &value[3..35]);
+    h.insert("traceparent", "00-00000000000000000000000000000000-00f067aa0ba902b7-01".parse().unwrap());
+    assert_ne!(trace_id(&h), "00000000000000000000000000000000");
 }

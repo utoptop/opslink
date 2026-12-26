@@ -1,28 +1,7 @@
-name: Dispatch native multi-arch build
+name: Dispatch tag-only native trial without registry access
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
-    inputs:
-      mode:
-        description: Publish mode (release pushes production tags; trial pushes temporary tag)
-        type: choice
-        default: release
-        required: true
-        options:
-          - release
-          - trial
-      registry:
-        description: Target registry
-        type: choice
-        default: all
-        required: true
-        options:
-          - all
-          - docker.io
-          - ghcr.io
-          - none
 
 permissions:
   contents: read
@@ -32,8 +11,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.repository == 'utoptop/opslink' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
   dispatch-native-build:
-    if: github.repository == 'utoptop/opslink' && github.ref == 'refs/heads/main'
+    needs: verify
+    if: github.repository == 'utoptop/opslink' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -42,16 +25,15 @@ jobs:
           DISPATCH_TOKEN: ${{ secrets.NATIVE_IMAGES_DISPATCH_TOKEN }}
           TARGET_REPO: "opslink"
           TARGET_SHA: "${{ github.sha }}"
-          INPUT_MODE: ${{ inputs.mode }}
-          INPUT_REGISTRY: ${{ inputs.registry }}
         run: |
           set -euo pipefail
           if [ -z "$DISPATCH_TOKEN" ]; then
             echo "::error::Missing repository secret NATIVE_IMAGES_DISPATCH_TOKEN. Run scripts/setup-credentials.sh from utoptop/native-images."
             exit 1
           fi
-          mode="${INPUT_MODE:-release}"
-          registry="${INPUT_REGISTRY:-all}"
+          # Releases go through the signed manifest workflow only.
+          mode=trial
+          registry=none
           curl --fail-with-body -sS -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer $DISPATCH_TOKEN" \

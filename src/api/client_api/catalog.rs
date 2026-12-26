@@ -800,17 +800,10 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
         &SLOTS
     };
     let _permit = pool.try_acquire().map_err(|_| limit())?;
-    let t_meta = ALL
-        .iter()
-        .find(|t| t.0 == name)
-        .ok_or_else(|| AppError::NotFound("Unknown client tool".into()))?;
-    if !visible(k, t_meta) {
-        return Err(tool_denied(k, t_meta));
-    }
-    if t_meta.0 != "cloud_accounts_list"
-        && t_meta.0 != "cloud_api_call"
-        && !t_meta.0.starts_with("github_")
-    {
+    // Do not let an out-of-scope ID distinguish an existing host from a
+    // missing one. Check both the source and the peer before any DB lookup.
+    let t = validate(k, name, &args)?;
+    if t.0 != "cloud_accounts_list" && t.0 != "cloud_api_call" && !t.0.starts_with("github_") {
         let h_check = arg(&args, "host_id").to_owned();
         let p_check = arg(&args, "target_id").to_owned();
         if !h_check.is_empty() || !p_check.is_empty() {
@@ -832,7 +825,6 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
                 .await?;
         }
     }
-    let t = validate(k, name, &args)?;
     let host = arg(&args, "host_id").to_owned();
     let kid = k.id.clone();
     let target = host.clone();

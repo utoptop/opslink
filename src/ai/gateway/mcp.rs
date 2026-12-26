@@ -6,6 +6,8 @@
 //!   allowlist validation, per-tool allowlisting, risk classification, timeouts, and auditing.
 //! - MCP tools enter the unified Tool Registry and NEVER bypass host permission/approval rules.
 
+mod remote;
+
 use std::time::Duration;
 
 use chrono::Utc;
@@ -125,7 +127,13 @@ pub async fn create_mcp_server(
             )));
         }
     };
-    validate_outbound_url(&state.db, &req.base_url, true, "mcp_server").await?;
+    let url = validate_outbound_url(&state.db, &req.base_url, true, "mcp_server").await?;
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err(AppError::BadRequest("Use a plain MCP endpoint URL and encrypted headers for authentication".into()));
+    }
+    if let Some(headers) = &req.headers {
+        remote::headers(headers).map_err(|msg| AppError::BadRequest(msg.into()))?;
+    }
     let risk = match req.risk_level.as_deref().unwrap_or("L1") {
         "L0" => "L0",
         "L1" => "L1",
@@ -271,43 +279,29 @@ pub async fn test_and_discover_mcp_server(state: &AppState, id: &str) -> AppResu
 
     let client = crate::security::proxy::apply_to_builder_async(
         state,
-        reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs.clamp(5, 60) as u64)),
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(timeout_secs.clamp(5, 60) as u64)),
         crate::security::proxy::ProxyScope::McpExternal,
     )
     .await?
     .build()
     .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    let mut req = client.post(&base_url).json(&json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/list",
-        "params": {}
-    }));
-    if let Some(enc) = enc_headers.as_deref()
-        && let Ok(raw) = state
-            .vault
-            .decrypt(format!("mcp_server:{id}:headers").as_bytes(), enc)
-            .await
-        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
-    {
-        for (k, v) in map {
-            if let Some(s) = v.as_str() {
-                req = req.header(k, s);
-            }
-        }
-    }
-
+    let headers = if let Some(enc) = enc_headers.as_deref() {
+        let raw = state.vault.decrypt(format!("mcp_server:{id}:headers").as_bytes(), enc).await?;
+        let map = serde_json::from_str(&raw).map_err(|_| AppError::BadRequest("Invalid MCP headers".into()))?;
+        remote::headers(&map).map_err(|msg| AppError::BadRequest(msg.into()))?
+    } else {
+        reqwest::header::HeaderMap::new()
+    };
     let now = Utc::now().to_rfc3339();
-    let resp = req.send().await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(timeout_secs.clamp(5,60) as u64),
+        remote::discover(&client,&base_url,headers),
+    ).await.unwrap_or_else(|_|Err("MCP discovery timed out".into()));
     match resp {
-        Ok(r) if r.status().is_success() => {
-            let body: Value = r.json().await.unwrap_or_else(|_| json!({}));
-            let tools = body
-                .pointer("/result/tools")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+        Ok((tools, version)) => {
             let sid_c = id.to_string();
             let now_c = now.clone();
             let tools_c = tools.clone();
@@ -319,15 +313,20 @@ pub async fn test_and_discover_mcp_server(state: &AppState, id: &str) -> AppResu
                         "UPDATE ai_mcp_servers SET last_tested_at = ?2, last_status = 'ok', last_error = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid_c, now_c],
                     )?;
+                    // Keep old registry IDs where names still match, but disable
+                    // missing tools until an administrator reviews them.
+                    let mut seen = std::collections::HashSet::new();
                     for t in &tools_c {
                         if let Some(tname) = t.get("name").and_then(Value::as_str) {
-                            let full_name = format!("mcp__{}__{}", &sid_c[..8.min(sid_c.len())], tname);
+                            let prefix = sid_c.get(..8).ok_or_else(||AppError::BadRequest("Invalid MCP server ID".into()))?;
+                            let full_name = format!("mcp__{prefix}__{tname}");
+                            seen.insert(full_name.clone());
                             let desc = t
                                 .get("description")
                                 .and_then(Value::as_str)
                                 .unwrap_or("External MCP tool");
                             let schema = t.get("inputSchema").cloned().unwrap_or_else(|| json!({}));
-                            tx.execute(
+                            let changed = tx.execute(
                                 "INSERT INTO ai_tool_registry (
                                     id, name, module, description, schema_json, risk_level,
                                     approval_policy, required_mode, readonly, parallel_safe,
@@ -337,7 +336,9 @@ pub async fn test_and_discover_mcp_server(state: &AppState, id: &str) -> AppResu
                                  ON CONFLICT(name) DO UPDATE SET
                                     description = excluded.description,
                                     schema_json = excluded.schema_json,
-                                    updated_at = excluded.updated_at",
+                                    enabled = CASE WHEN schema_json != excluded.schema_json THEN 0 ELSE enabled END,
+                                    updated_at = excluded.updated_at
+                                 WHERE ai_tool_registry.source = 'mcp' AND ai_tool_registry.mcp_server_id = excluded.mcp_server_id",
                                 params![
                                     Uuid::new_v4().to_string(),
                                     full_name,
@@ -348,6 +349,18 @@ pub async fn test_and_discover_mcp_server(state: &AppState, id: &str) -> AppResu
                                     now_c,
                                 ],
                             )?;
+                            if changed != 1 {
+                                return Err(AppError::Conflict("MCP tool namespace already owned by another server".into()));
+                            }
+                        }
+                    }
+                    let existing = {
+                        let mut q = tx.prepare("SELECT name FROM ai_tool_registry WHERE source='mcp' AND mcp_server_id=? AND enabled=1")?;
+                        q.query_map([&sid_c], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for tool in existing {
+                        if !seen.contains(&tool) {
+                            tx.execute("UPDATE ai_tool_registry SET enabled=0,updated_at=? WHERE name=? AND mcp_server_id=?",params![now_c,tool,sid_c])?;
                         }
                     }
                     tx.commit()?;
@@ -358,29 +371,12 @@ pub async fn test_and_discover_mcp_server(state: &AppState, id: &str) -> AppResu
                 "ok": true,
                 "server": name,
                 "discovered_tools": tools.len(),
+                "protocol_version": version,
                 "tools": tools,
                 "tested_at": now,
             }))
         }
-        Ok(r) => {
-            let err = format!("MCP HTTP {}", r.status());
-            let sid_c = id.to_string();
-            let err_c = err.clone();
-            let now_c = now.clone();
-            let _ = state
-                .db
-                .with_conn(move |c| {
-                    c.execute(
-                        "UPDATE ai_mcp_servers SET last_tested_at = ?2, last_status = 'error', last_error = ?3, updated_at = ?2 WHERE id = ?1",
-                        params![sid_c, now_c, err_c],
-                    )?;
-                    Ok(())
-                })
-                .await;
-            Ok(json!({ "ok": false, "error": err, "tested_at": now }))
-        }
-        Err(e) => {
-            let err = e.to_string();
+        Err(err) => {
             let sid_c = id.to_string();
             let err_c = err.clone();
             let now_c = now.clone();

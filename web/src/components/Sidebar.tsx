@@ -1,21 +1,6 @@
-import {
-  Activity,
-  Building2,
-  ClipboardCheck,
-  Users,
-  Workflow,
-  ArrowUpRight,
-  FolderOpen,
-  KeyRound,
-  Lock,
-  LogOut,
-  Server,
-  Boxes,
-  SlidersHorizontal,
-  Sparkles,
-  Terminal,
-  X,
-} from 'lucide-react';
+import { ArrowUpRight, Lock, LogOut, X } from 'lucide-react';
+import { useEffect, useRef } from 'react';
+import type { Navigation } from '../lib/navigation';
 import { useI18n } from '../lib/i18n';
 import type { AuthStatus, HostDto, WorkspaceMode } from '../types';
 
@@ -40,7 +25,9 @@ export function Brand({ compact = false }: { compact?: boolean }) {
   );
 }
 
-interface Navigation {
+interface SidebarProps {
+  navigation: Navigation;
+  mobile: boolean;
   mode: WorkspaceMode;
   select: (mode: WorkspaceMode) => void;
   hosts: HostDto[];
@@ -54,103 +41,78 @@ interface Navigation {
   onLockVault: () => void;
 }
 
-export function Sidebar(p: Navigation) {
+export function Sidebar(p: SidebarProps) {
   const { locale, t } = useI18n();
   const connected = p.hosts.filter((h) => h.connected);
   const zh = locale === 'zh';
-  const groups = [
-    [
-      zh ? '工作台' : 'Workbench',
-      [
-        ['monitor', Activity, zh ? '监控' : 'Monitoring'],
-        ['hosts', Server, zh ? '主机' : 'Hosts', p.hosts.length],
-        ['terminal', Terminal, t('nav.terminal'), p.tabs],
-        ['sftp', FolderOpen, zh ? '文件（SFTP）' : 'Files (SFTP)'],
-        ['ai', Sparkles, 'AI Copilot'],
-      ],
-    ],
-    [
-      zh ? '部署' : 'Deployment',
-      [['projects', Boxes, zh ? '项目与部署' : 'Projects & Deploy']],
-    ],
-    [
-      zh ? '工作空间' : 'Workspaces',
-      [['workspaces', Building2, zh ? '工作空间' : 'Workspaces']],
-    ],
-    [
-      zh ? '自动化' : 'Automation',
-      [
-        ['ops', Workflow, zh ? '运维中心' : 'Operations'],
-        ['approvals', ClipboardCheck, zh ? '审批中心' : 'Approvals', p.pendingApprovals || 0],
-      ],
-    ],
-    [
-      zh ? '设置' : 'Settings',
-      [
-        ['access', KeyRound, zh ? '授权中心' : 'Access Center'],
-        ['ai_admin', SlidersHorizontal, zh ? 'AI 管理中心' : 'AI Admin'],
-        ['users', Users, zh ? '账号与安全' : 'Identity'],
-      ],
-    ],
-  ] as const;
+  const rail = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const active = rail.current?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (p.mobile) active?.focus({ preventScroll: true });
+    active?.scrollIntoView({ block: 'nearest' });
+  }, [p.mobile, p.mode]);
+  const counts: Partial<Record<WorkspaceMode, number>> = {
+    hosts: p.hosts.length, terminal: p.tabs, approvals: p.pendingApprovals,
+  };
   const mins = p.authStatus.seconds_until_auto_lock;
   return (
-    <aside className="rail">
+    <aside ref={rail} id="app-navigation" className="rail" aria-label={zh ? '侧边栏' : 'Sidebar'}>
       <div className="rail-head">
         <Brand />
-        <button type="button" className="mobile-close" onClick={p.close} aria-label="Close">
+        <button type="button" className="mobile-close" onClick={p.close} aria-label={zh ? '关闭侧边栏' : 'Close sidebar'}>
           <X size={17} />
         </button>
       </div>
-      <nav aria-label={zh ? '主导航' : 'Main navigation'}>
-        {groups.map(([heading, entries], index) => (
-          <div key={index} className="rail-section">
-            <div className="rail-label">{heading}</div>
-            {entries.map(([id, Icon, label, count]) => (
-              <button
-                type="button"
-                key={id}
-                data-active={id === p.mode}
-                aria-current={id === p.mode ? 'page' : undefined}
-                aria-label={label}
-                onClick={() => p.select(id)}
-              >
-                <Icon size={17} />
-                <span className="truncate">{label}</span>
-                {!!count && <small>{count}</small>}
-              </button>
-            ))}
-          </div>
-        ))}
-      </nav>
-      {connected.length > 0 ? (
-        <>
-          <div className="rail-group">
-            <span>{zh ? 'SSH 已连接' : 'Connected SSH'}</span>
-            <span>{connected.length}</span>
-          </div>
-          <div className="rail-hosts">
-            {connected.map((h) => (
-              <button
-                type="button"
-                key={h.id}
-                data-selected={h.id === p.selectedHostId && p.mode === 'terminal'}
-                title={h.username + '@' + h.hostname + ':' + h.port}
-                onClick={() => p.onFocusHostTerminal(h)}
-              >
-                <span className="status-dot connected" />
-                <span className="truncate">{h.name}</span>
-                <ArrowUpRight size={13} className="ml-auto" />
-              </button>
-            ))}
-          </div>
-        </>
-      ) : (
-        <div className="flex-1" />
-      )}
+      <div className="rail-menu">
+        <nav aria-label={zh ? '主导航' : 'Main navigation'}>
+          {p.navigation.map(({ group, entries }) => (
+            <div key={group} className="rail-section" role="group" aria-label={group}>
+              <div className="rail-label" aria-hidden="true">{group}</div>
+              {entries.map(({ id, icon: Icon, name }) => (
+                <button
+                  type="button"
+                  key={id}
+                  data-active={id === p.mode}
+                  aria-current={id === p.mode ? 'page' : undefined}
+                  aria-label={name}
+                  onClick={() => p.select(id)}
+                >
+                  <Icon size={16} aria-hidden="true" />
+                  <span className="truncate">{name}</span>
+                  {!!counts[id] && <small>{counts[id]}</small>}
+                </button>
+              ))}
+            </div>
+          ))}
+        </nav>
+        {connected.length > 0 && (
+          <>
+            <div className="rail-group">
+              <span>{zh ? 'SSH 已连接' : 'Connected SSH'}</span>
+              <span>{connected.length}</span>
+            </div>
+            <div className="rail-hosts">
+              {connected.map((h) => (
+                <button
+                  type="button"
+                  key={h.id}
+                  data-selected={h.id === p.selectedHostId && p.mode === 'terminal'}
+                  title={h.username + '@' + h.hostname + ':' + h.port}
+                  onClick={() => p.onFocusHostTerminal(h)}
+                >
+                  <span className="status-dot connected" />
+                  <span className="truncate">{h.name}</span>
+                  <ArrowUpRight size={13} className="ml-auto" />
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
       <footer>
         <button
           className="rail-avatar"
+          aria-label={zh ? '我的账号' : 'My profile'}
           title={zh ? '账号与安全' : 'Identity'}
           onClick={() => p.select('users')}
         >

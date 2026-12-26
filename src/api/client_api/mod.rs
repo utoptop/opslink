@@ -72,6 +72,7 @@ pub(crate) struct Traffic(
     Mutex<HashMap<String, (Instant, u32)>>,
     Mutex<HashMap<String, std::sync::Weak<Semaphore>>>,
     Mutex<HashMap<String, std::sync::Weak<queue::Lane>>>,
+    protocol::Inflight,
 );
 impl Traffic {
     fn allow(&self, id: String, max: u32) -> AppResult<()> {
@@ -128,6 +129,7 @@ impl Key {
         crate::api::workspaces::CloudKeyContext {
             key_kind: if is_ws { "workspace" } else { "client" }.into(),
             key_id: raw_id,
+            admission: (self.generation, self.serial),
             principal: self
                 .workspace_proof
                 .clone()
@@ -159,6 +161,7 @@ impl Key {
         github::GithubKeyContext {
             key_kind: if is_ws { "workspace" } else { "client" }.into(),
             key_id: raw_id,
+            admission: (self.generation, self.serial),
             run_mode: self.profile.run_mode.clone(),
             allow_read_scope: self.allows("github.read"),
             allow_write_scope: self.allows("github.write"),
@@ -184,6 +187,20 @@ impl Key {
         }
     }
 }
+// Re-check the exact credential after any slow token exchange or vault unlock.
+pub(super) async fn write_boundary(
+    st: &AppState, id: String, (generation,serial): (i64,i64),
+    tool: &'static str, scope: &'static str,
+) -> AppResult<()> {
+    st.db.with_conn(move |c| {
+        let k = current(c,&id,generation,serial)?;
+        if !catalog::allowed(&k,tool) || !k.allows(scope) {
+            return Err(denied());
+        }
+        super::control::allow_write(c,&id)
+    }).await
+}
+
 fn public_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() < 256
@@ -389,7 +406,7 @@ async fn authenticate_headers(st: &AppState, h: &HeaderMap, path: &str) -> AppRe
         .ok_or_else(unauthorized)?;
     let _permit = CHECKS.try_acquire().map_err(|_| limit())?;
     if raw.starts_with("omo_") {
-        return oauth::authenticate_oauth_token(st, raw).await;
+        return oauth::authenticate_oauth_token(st, raw, h, path).await;
     }
     let digest = hash_session_token(raw);
     if raw.starts_with("ows_") {

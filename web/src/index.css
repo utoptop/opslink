@@ -13,18 +13,18 @@
 :root,
 [data-theme="obsidian"] {
   color-scheme: dark;
-  --bg-canvas: #0c121d;
-  --bg-panel: #101825;
-  --bg-card: #151f2f;
-  --bg-elevated: #1f2c40;
-  --bg-input: #0b121e;
-  --bg-terminal: #0a101b;
-  --border-subtle: rgba(144, 174, 212, 0.16);
-  --border-strong: rgba(148, 163, 184, 0.26);
-  --text-primary: #f1f5f9;
-  --text-secondary: #cbd5e1;
-  --text-muted: #97aac0;
-  --accent: #66e4c1;
+  --bg-canvas: #101114;
+  --bg-panel: #16181c;
+  --bg-card: #1b1e23;
+  --bg-elevated: #272b32;
+  --bg-input: #111317;
+  --bg-terminal: #0e1013;
+  --border-subtle: rgba(202, 211, 226, 0.12);
+  --border-strong: rgba(202, 211, 226, 0.24);
+  --text-primary: #f3f5f8;
+  --text-secondary: #d1d6dd;
+  --text-muted: #a4adb9;
+  --accent: #6ddfc3;
   --accent-hover: #87f2d3;
   --accent-soft: rgba(102, 228, 193, 0.105);
   --accent-ring: rgba(82, 222, 187, 0.36);

@@ -1,0 +1,221 @@
+.control-overview {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+.co-body {
+  width: min(100%, 1280px);
+  margin: auto;
+  padding: clamp(15px, 3vw, 42px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+}
+.co-body :is(header, footer, .co-guard, .co-cards span, header span, button) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.co-body :is(header, .co-guard) {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.co-body h1 {
+  font-size: 24px;
+  letter-spacing: -0.03em;
+  font-weight: 650;
+}
+.co-body h2 {
+  font-size: 15px;
+  font-weight: 600;
+}
+.co-body :is(p, header span, .co-cards span, th) {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.co-body header span.co-live {
+  color: var(--color-success);
+}
+.co-body button {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  min-height: 38px;
+}
+.co-body button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+.co-body button:hover:not(:disabled) {
+  color: var(--accent);
+}
+.co-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.co-cards button,
+.co-body section,
+.co-body dialog {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-panel);
+}
+.co-cards button {
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  padding: 18px;
+}
+.co-cards button:hover {
+  border-color: var(--border-strong);
+}
+.co-cards span svg:last-child {
+  margin-left: auto;
+}
+.co-cards strong {
+  font-size: 28px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.co-body .co-guard {
+  padding: 20px;
+  gap: 14px;
+}
+.co-guard div {
+  flex: 1 1 280px;
+}
+.co-body p {
+  margin-top: 5px;
+  line-height: 1.6;
+}
+.co-body .co-action {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  padding: 0 14px;
+  border-radius: 8px;
+}
+.co-history header {
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.co-empty {
+  padding: 52px 20px;
+  text-align: center;
+}
+.co-empty svg {
+  margin: 0 auto 14px;
+  color: var(--text-muted);
+}
+.co-table {
+  overflow: auto;
+}
+.co-table table {
+  width: 100%;
+  text-align: left;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.co-table :is(th, td) {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.co-body dialog {
+  margin: auto;
+  width: min(420px, 92vw);
+  padding: 22px;
+  color: inherit;
+}
+.co-body dialog::backdrop {
+  background: rgb(0 0 0 / 0.55);
+}
+.co-body dialog label {
+  display: grid;
+  gap: 6px;
+  margin: 16px 0;
+}
+.co-body dialog input {
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 8px;
+  background: var(--bg-canvas);
+}
+.co-body footer {
+  justify-content: flex-end;
+  margin-top: 20px;
+  gap: 18px;
+}
+@media (max-width: 900px) {
+  .co-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .co-cards button {
+    padding: 12px;
+  }
+  .co-cards span svg:last-child {
+    display: none;
+  }
+  .co-body {
+    gap: 12px;
+  }
+}
+.co-flow {
+  padding: 18px 20px;
+}
+.co-flow ol {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 40px;
+  margin-top: 16px;
+  list-style: none;
+  padding: 0;
+}
+.co-flow li {
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.co-flow li small {
+  display: block;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+.co-flow li svg {
+  position: absolute;
+  width: 26px;
+  left: -33px;
+  top: calc(50% - 7px);
+  color: var(--accent);
+}
+.co-table button[aria-pressed='true'] {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+@media (max-width: 850px) {
+  .co-flow ol {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+  .co-flow li svg {
+    left: calc(50% - 7px);
+    width: 14px;
+    top: -15px;
+    transform: rotate(90deg);
+  }
+  .co-flow li small {
+    display: inline-block;
+    margin: 0 12px 0 0;
+  }
+}

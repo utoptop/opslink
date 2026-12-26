@@ -13,10 +13,13 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
+mod discovery;
+mod transport;
+pub(super) use transport::Inflight;
 mod schemas;
-pub(super) use schemas::{gemini, openai, openapi_filtered, output_schema};
 #[cfg(test)]
 pub(super) use schemas::openapi;
+pub(super) use schemas::{gemini, openai, openapi_filtered, output_schema};
 
 const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
@@ -46,12 +49,16 @@ fn invalid(id: &Value, msg: &str) -> Response {
     error(id, StatusCode::BAD_REQUEST, -32602, msg)
 }
 
-fn success(id: &Value, modern: bool, mut result: Value) -> Response {
+fn envelope(id: &Value, modern: bool, mut result: Value) -> Value {
     if modern {
         result["resultType"] = json!("complete");
         result["_meta"] = json!({(SERVER_INFO):server()});
     }
-    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
+fn success(id: &Value, modern: bool, result: Value) -> Response {
+    Json(envelope(id, modern, result)).into_response()
 }
 
 // No broad Origin wildcard and no trust in the caller's Host/X-Forwarded-Host.
@@ -122,9 +129,11 @@ fn metadata(headers: &HeaderMap, input: &Value, method: &str) -> Result<bool, Re
     {
         return Err(mismatch());
     }
-    if method == "tools/call" && (modern || headers.contains_key("mcp-name")) {
+    if matches!(method, "tools/call" | "prompts/get")
+        && (modern || headers.contains_key("mcp-name"))
+    {
         let Some(name) = input["params"]["name"].as_str() else {
-            return Err(invalid(id, "Invalid tool name"));
+            return Err(invalid(id, "Invalid tool or prompt name"));
         };
         if !single(headers, "mcp-name").is_some_and(|s| name_matches(s, name)) {
             return Err(mismatch());
@@ -137,6 +146,14 @@ struct Call<'a> {
     name: &'a str,
     args: Value,
     modern: bool,
+}
+
+fn negotiate(v: &str) -> &str {
+    if SUPPORTED[1..].contains(&v) {
+        v
+    } else {
+        LEGACY
+    }
 }
 
 // Complete every discovery/control method here. In particular a malformed
@@ -171,6 +188,14 @@ fn request<'a>(
     if input.get("params").is_some() && !params.is_object() {
         return Err(invalid(id, "Expected named parameters"));
     }
+    if params.get("_meta").is_some_and(|m| !m.is_object()) {
+        return Err(invalid(id, "Expected an object in _meta"));
+    }
+    if headers.contains_key("mcp-session-id")
+        && !single(headers, "mcp-session-id").is_some_and(super::public_id)
+    {
+        return Err(invalid(id, "Invalid session header"));
+    }
     let modern = metadata(headers, input, method)?;
     if method.starts_with("notifications/") {
         if input.get("id").is_some() {
@@ -183,32 +208,26 @@ fn request<'a>(
     }
     let result = match method {
         "server/discover" => {
-            json!({"supportedVersions":SUPPORTED,"capabilities":{"tools":{}},"instructions":INSTRUCTIONS})
+            json!({"supportedVersions":SUPPORTED,"capabilities":discovery::capabilities(),"instructions":INSTRUCTIONS})
         }
         "initialize" if !modern => {
             let Some(v) = params["protocolVersion"].as_str() else {
                 return Err(invalid(id, "Missing protocolVersion"));
             };
-            let agreed = if SUPPORTED[1..].contains(&v) {
-                v
-            } else {
-                LEGACY
-            };
-            json!({"protocolVersion":agreed,"serverInfo":server(),"capabilities":{"tools":{"listChanged":false}},"instructions":INSTRUCTIONS})
+            let agreed = negotiate(v);
+            json!({"protocolVersion":agreed,"serverInfo":server(),"capabilities":discovery::capabilities(),"instructions":INSTRUCTIONS})
         }
         "ping" => json!({}),
-        "resources/list" => json!({"resources":[]}),
-        "resources/templates/list" => json!({"resourceTemplates":[]}),
-        "prompts/list" => json!({"prompts":[]}),
+        "resources/list" => discovery::list(id, params, catalog, true)?,
+        "resources/read" => discovery::read(id, params, catalog)?,
+        "resources/templates/list" if params["cursor"].is_null() => json!({"resourceTemplates":[]}),
+        "resources/templates/list" => return Err(invalid(id, "No next page")),
+        "prompts/list" => discovery::prompts(id, params, catalog)?,
+        "prompts/get" => discovery::prompt(id, params, catalog)?,
         "logging/setLevel" => json!({}),
-        "tools/list" => {
-            if !params["cursor"].is_null() {
-                return Err(invalid(id, "No next page"));
-            }
-            json!({"tools":catalog})
-        }
+        "tools/list" => discovery::list(id, params, catalog, false)?,
         "tools/call" => {
-            let Some(name) = params["name"].as_str().filter(|s| !s.is_empty()) else {
+            let Some(name) = params["name"].as_str().filter(|s| super::public_id(s)) else {
                 return Err(invalid(id, "Invalid tool name"));
             };
             if !catalog.iter().any(|tool| tool["name"] == name) {
@@ -220,7 +239,9 @@ fn request<'a>(
                         let msg = if req.is_empty() {
                             format!("Tool '{name}' is outside this key's permissions")
                         } else {
-                            format!("Tool '{name}' requires permission '{req}' or tool allowlist access")
+                            format!(
+                                "Tool '{name}' requires permission '{req}' or tool allowlist access"
+                            )
                         };
                         (403, "CLIENT_SCOPE", msg, (!req.is_empty()).then_some(req))
                     };
@@ -270,6 +291,14 @@ fn request<'a>(
     Err(success(id, modern, result))
 }
 
+fn diagnostic_text(value: &str) -> String {
+    crate::ai::redactor::redact_sensitive(value)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect()
+}
+
 fn tool_result(result: AppResult<Value>) -> Value {
     match result {
         Ok(data) => {
@@ -283,16 +312,22 @@ fn tool_result(result: AppResult<Value>) -> Value {
         }
         Err(e) => {
             let raw = match &e {
-                AppError::VaultLocked => "Vault locked. Check the independent grant or unlock the vault.",
-                AppError::HostKeyMismatch(_) => "Host identity changed. Verify the fingerprint in OpsLink.",
+                AppError::VaultLocked => {
+                    "Vault locked. Check the independent grant or unlock the vault."
+                }
+                AppError::HostKeyMismatch(_) => {
+                    "Host identity changed. Verify the fingerprint in OpsLink."
+                }
                 AppError::Unauthorized(_) => "Not authorized.",
-                AppError::BadRequest(m) | AppError::NotFound(m) | AppError::Conflict(m)
-                | AppError::Upstream(m) | AppError::Structured { message:m, .. } => m.as_str(),
+                AppError::BadRequest(m)
+                | AppError::NotFound(m)
+                | AppError::Conflict(m)
+                | AppError::Upstream(m)
+                | AppError::Structured { message: m, .. } => m.as_str(),
                 AppError::Ssh(_) => "SSH operation failed. Check the host connection.",
                 _ => "Operation failed. Check OpsLink activity before retrying.",
             };
-            let message:String=crate::ai::redactor::redact_sensitive(raw).chars()
-                .filter(|c| !c.is_control()).take(512).collect();
+            let message = diagnostic_text(raw);
             let status = e.status_code().as_u16();
             let mut error = json!({
                 "status": status,
@@ -309,10 +344,13 @@ fn tool_result(result: AppResult<Value>) -> Value {
                 {
                     error["upstream_status"] = json!(upstream);
                 }
-                if let Some(ue) = details.get("upstream_error").filter(|v| !v.is_null()) {
-                    error["upstream_error"] = ue.clone();
+                if let Some(ue) = details["upstream_error"].as_str() {
+                    error["upstream_error"] = json!(diagnostic_text(ue));
                 }
-                if let Some(rid) = details["request_id"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(rid) = details["request_id"]
+                    .as_str()
+                    .filter(|s| super::public_id(s))
+                {
                     error["request_id"] = json!(rid);
                 }
                 for extra_key in [
@@ -327,7 +365,7 @@ fn tool_result(result: AppResult<Value>) -> Value {
                     "account_id",
                 ] {
                     if let Some(val) = details[extra_key].as_str().filter(|s| !s.is_empty()) {
-                        error[extra_key] = json!(val);
+                        error[extra_key] = json!(diagnostic_text(val));
                     }
                 }
             }
@@ -353,8 +391,8 @@ fn allowed_mcp_origin(headers: &HeaderMap, key: &Key, public_url: Option<&str>) 
     let Ok(url) = url::Url::parse(origin) else {
         return false;
     };
-    let valid_scheme = matches!(url.scheme(), "https" | "http")
-        && origin == url.origin().ascii_serialization();
+    let valid_scheme =
+        matches!(url.scheme(), "https" | "http") && origin == url.origin().ascii_serialization();
     if !valid_scheme {
         return false;
     }
@@ -381,26 +419,38 @@ pub(super) async fn mcp(
     let is_initialize = input["method"].as_str() == Some("initialize");
     let catalog = super::tools(key);
     let mut response = match request(headers, &input, &catalog) {
-        Ok(call) => {
-            let result = super::dispatch(st, key, "mcp", call.name, call.args).await;
-            success(&input["id"], call.modern, tool_result(result))
+        Ok(call) => transport::invoke(st, key, headers, &input, call).await,
+        Err(response) => {
+            if response.status() == StatusCode::ACCEPTED
+                && input["method"] == "notifications/cancelled"
+            {
+                let rid = &input["params"]["requestId"];
+                if rid.is_i64() || rid.is_u64() || rid.as_str().is_some_and(super::public_id) {
+                    transport::cancel(st, key, headers, rid);
+                }
+            }
+            response
         }
-        Err(response) => response,
     };
-    if is_initialize && response.status().is_success() {
-        let session_id = headers
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| super::public_id(s))
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let initialized = is_initialize && response.status().is_success();
+    if initialized {
+        // Never echo a client-chosen session identifier on initialization.
+        let session_id = uuid::Uuid::new_v4().to_string();
         if let Ok(hv) = axum::http::HeaderValue::from_str(&session_id) {
             response.headers_mut().insert("mcp-session-id", hv);
         }
     }
-    let proto = single(headers, "mcp-protocol-version")
-        .filter(|v| SUPPORTED.contains(v))
-        .unwrap_or(LEGACY);
+    let proto = if initialized {
+        negotiate(
+            input["params"]["protocolVersion"]
+                .as_str()
+                .unwrap_or(LEGACY),
+        )
+    } else {
+        single(headers, "mcp-protocol-version")
+            .filter(|v| SUPPORTED.contains(v))
+            .unwrap_or(LEGACY)
+    };
     if let Ok(hv) = axum::http::HeaderValue::from_str(proto) {
         response.headers_mut().insert("mcp-protocol-version", hv);
     }

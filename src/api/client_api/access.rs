@@ -137,9 +137,12 @@ impl Access {
 /// asynchronous boundary where results or a side effect may escape.
 pub(super) fn current(c: &Connection, id: &str, generation: i64, serial: i64) -> AppResult<Key> {
     let mut key = active(c, id)?;
-    if key.generation != generation
-        || (key.access.serial != serial && key.access.previous != Some(serial))
-    {
+    if key.generation != generation {
+        return Err(unauthorized());
+    }
+    if serial < 0 {
+        oauth::recheck(c, &mut key, serial)?;
+    } else if key.access.serial != serial && key.access.previous != Some(serial) {
         return Err(unauthorized());
     }
     key.serial = serial;
@@ -540,8 +543,8 @@ mod tests {
         assert!(catalog::allowed(&logs_key, "job_logs"));
         assert!(catalog::allowed(&logs_key, "container_logs"));
 
-        // 2. Unknown host_id / unknown tool / unknown cloud account_id -> 404 NOT_FOUND;
-        //    unauthorized existing host_id / job_id -> 403 CLIENT_SCOPE
+        // 2. A key may not infer which out-of-scope host IDs exist. A
+        // missing target within a previously loaded grant still returns 404.
         assert_eq!(
             catalog::dispatch(&st, &logs_key, "nonexistent_tool", json!({}))
                 .await
@@ -549,19 +552,21 @@ mod tests {
                 .status_code(),
             StatusCode::NOT_FOUND
         );
+        for host_id in ["no-such-host", "h-other"] {
+            let error = catalog::dispatch(&st, &logs_key, "host_metrics", json!({"host_id": host_id}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+            assert_eq!(error.code(), "CLIENT_SCOPE");
+        }
+        let mut stale_key = logs_key.clone();
+        stale_key.hosts.push("no-such-host".into());
         assert_eq!(
-            catalog::dispatch(&st, &logs_key, "host_metrics", json!({"host_id": "no-such-host"}))
+            catalog::dispatch(&st, &stale_key, "host_metrics", json!({"host_id":"no-such-host"}))
                 .await
                 .unwrap_err()
                 .status_code(),
             StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            catalog::dispatch(&st, &logs_key, "host_metrics", json!({"host_id": "h-other"}))
-                .await
-                .unwrap_err()
-                .status_code(),
-            StatusCode::FORBIDDEN
         );
         assert_eq!(
             catalog::dispatch(

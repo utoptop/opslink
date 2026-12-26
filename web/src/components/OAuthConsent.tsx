@@ -40,6 +40,7 @@ type InspectPayload = {
   };
   overview: {
     unattended: { configured: boolean; ready: boolean; reason: string | null };
+    host_presets: Record<HostPreset, { tools: string[] }>;
     workspaces: { id: string; name: string; kind: string; organization: string }[];
     hosts: {
       id: string;
@@ -73,6 +74,14 @@ type InspectPayload = {
       workspace_name: string;
       run_mode: 'unattended' | 'manual';
       status: string;
+      version: number;
+      scopes: string[];
+      host_tags: string[];
+      host_ids: string[];
+      effective_tools: string[];
+      cloud_scope_mode: string;
+      cloud_grants: { account_id: string }[];
+      github_grants: { account_id: string }[];
       authorized_host_count: number;
       authorized_cloud_count: number;
       authorized_github_count?: number;
@@ -128,8 +137,8 @@ export function OAuthConsent({
   const [keyName, setKeyName] = useState('');
   const [workspaceId, setWorkspaceId] = useState('personal');
   const [runMode, setRunMode] = useState<'unattended' | 'manual'>('manual');
-  const [days, setDays] = useState('90');
-  const [hostPreset, setHostPreset] = useState<HostPreset>('standard');
+  const [days, setDays] = useState('30');
+  const [hostPreset, setHostPreset] = useState<HostPreset>('readonly');
   const [selectedHosts, setSelectedHosts] = useState<string[]>([]);
   const [cloudGrants, setCloudGrants] = useState<Record<string, CloudPreset>>({});
   const [githubGrants, setGithubGrants] = useState<Record<string, CloudPreset>>({});
@@ -165,19 +174,12 @@ export function OAuthConsent({
         if (cancelled) return;
         setData(res);
         setKeyName(`${res.client.client_name} · MCP`);
-        setRunMode(res.overview.unattended.ready ? 'unattended' : 'manual');
-        const activeClientKeys = res.overview.keys.filter(
-          (k) => k.kind === 'client' && k.status === 'active',
-        );
-        if (activeClientKeys.length > 0) {
-          setExistingKeyId(activeClientKeys[0].id);
-        }
-        // Pre-select verified hosts in personal workspace for 1-click experience
-        const defaultHosts = res.overview.hosts
-          .filter((h) => h.workspace_ids.includes('personal'))
-          .filter((h) => !res.overview.unattended.ready || h.fingerprint_status === 'verified')
-          .map((h) => h.id);
-        setSelectedHosts(defaultHosts);
+        setExistingKeyId('');
+        setSelectedHosts([]);
+        setCloudGrants({});
+        setGithubGrants({});
+        setRunMode('manual');
+        setHostPreset('readonly');
       })
       .catch((e) => {
         if (cancelled) return;
@@ -203,12 +205,24 @@ export function OAuthConsent({
     );
   }, [data, workspaceId]);
 
-  const githubAccounts = data?.overview.github_accounts || [];
+  const scope = data?.client.requested_scope || '';
+  const permits = (name: string) => scope === 'mcp:tools' || scope.split(' ').includes(name);
+  const canSelectCloud = permits('cloud.read');
+  const githubAccounts = workspaceId === 'personal' && permits('github.read')
+    ? data?.overview.github_accounts || []
+    : [];
+  const hostTools = data?.overview.host_presets?.[hostPreset]?.tools || [];
   const activeClientKeys = useMemo(
-    () => (data?.overview.keys || []).filter((k) => k.kind === 'client' && k.status === 'active'),
+    () => (data?.overview.keys || []).filter((k) => k.kind === 'client' && k.status === 'active'
+      && k.host_tags.length === 0
+      && (k.authorized_cloud_count === 0 || k.cloud_scope_mode === 'explicit')
+      && (k.workspace_id === 'personal' || !k.authorized_github_count)
+      && k.scopes.some((s) => data?.client.requested_scope === 'mcp:tools'
+        || data?.client.requested_scope.split(' ').includes(s))),
     [data],
   );
 
+  const existingKey = activeClientKeys.find((k) => k.id === existingKeyId);
   const selectedResourceCount =
     selectedHosts.length + Object.keys(cloudGrants).length + Object.keys(githubGrants).length;
 
@@ -219,23 +233,13 @@ export function OAuthConsent({
     );
   }, [bindMode, runMode, wsHosts, selectedHosts]);
 
+  const canApprove = bindMode === 'existing' ? Boolean(existingKey) :
+    selectedResourceCount > 0 && !hasUnverifiedUnattendedHost
+      && (selectedHosts.length === 0 || hostTools.length > 0)
+      && Number.isInteger(Number(days)) && Number(days) >= 1 && Number(days) <= 365;
+
   async function submitDecision(approved: boolean) {
-    if (!data || submitting) return;
-    if (approved) {
-      if (bindMode === 'existing' && !existingKeyId) {
-        setError(t('请选择一个有效的客户端密钥。', 'Select an active access key.'));
-        return;
-      }
-      if (bindMode === 'new' && selectedResourceCount === 0) {
-        setError(
-          t(
-            '请至少勾选一台主机、一个云账户或一个 GitHub 账户。',
-            'Select at least one host, cloud account, or GitHub account.',
-          ),
-        );
-        return;
-      }
-    }
+    if (!data || submitting || (approved && !canApprove)) return;
     setSubmitting(true);
     setError('');
     try {
@@ -246,6 +250,7 @@ export function OAuthConsent({
       if (approved) {
         if (bindMode === 'existing') {
           payload.existing_key_id = existingKeyId;
+          payload.existing_key_version = existingKey?.version;
         } else {
           const hostRoles: Record<string, { preset: HostPreset; tools: string[] }> = {};
           for (const hid of selectedHosts) {
@@ -255,24 +260,25 @@ export function OAuthConsent({
             name: keyName.trim() || `${data.client.client_name} · MCP`,
             note: `OAuth 2.1 (${data.client.client_name})`,
             workspace_id: workspaceId,
-            days: Math.max(1, Math.min(365, Number(days) || 90)),
+            days: Number(days),
+            direct: false,
             run_mode: runMode,
             host_ids: selectedHosts,
             host_preset: hostPreset,
             host_roles: hostRoles,
             cloud_grants: Object.entries(cloudGrants).map(([account_id, preset]) => ({
               account_id,
-              permission_preset: preset,
+              permission_preset: preset === 'read_write' ? 'custom' : preset,
               allow_read: true,
               allow_write: preset !== 'read',
-              allow_delete: preset === 'read_write' ? 'allow' : preset === 'delete_approval' ? 'approval' : 'deny',
+              allow_delete: preset === 'delete_approval' ? 'approval' : 'deny',
             })),
             github_grants: Object.entries(githubGrants).map(([account_id, preset]) => ({
               account_id,
-              permission_preset: preset,
+              permission_preset: preset === 'read_write' ? 'custom' : preset,
               allow_read: true,
               allow_write: preset !== 'read',
-              allow_delete: preset === 'read_write' ? 'allow' : preset === 'delete_approval' ? 'approval' : 'deny',
+              allow_delete: preset === 'delete_approval' ? 'approval' : 'deny',
               repo_allowlist: [],
             })),
             guardrails,
@@ -352,8 +358,8 @@ export function OAuthConsent({
                   </div>
                   <p className="ac-subtitle" style={{ marginTop: 4 }}>
                     {t(
-                      '批准后该 AI 客户端将获得受限 MCP 令牌，并可随时在「授权中心」实时调整权限或一键吊销。',
-                      'Once approved, this AI client receives a scoped MCP token managed live in Access Center.',
+                      '请核对回调地址和请求范围。可在「授权中心」撤销授权，密钥轮换或更改权限后需要重新授权。',
+                      'Review the redirect and requested scope. Revoke access in Access Center. Rotating the key or changing permissions requires new consent.',
                     )}
                   </p>
                 </div>
@@ -367,6 +373,8 @@ export function OAuthConsent({
                 <div>
                   <span>{t('目标 MCP 资源', 'MCP Resource')}</span>
                   <code dir="ltr">{data.client.resource}</code>
+                  <span>{t('请求范围', 'Requested scope')}</span>
+                  <code dir="ltr">{data.client.requested_scope}</code>
                 </div>
                 <div>
                   <span>{t('注册方式 / Client ID', 'Registration / Client ID')}</span>
@@ -408,11 +416,12 @@ export function OAuthConsent({
                   <FormField
                     label={t('选择已有客户端密钥', 'Select an existing Access Key')}
                     hint={t(
-                      'OAuth 会话将直接继承所选密钥的主机、云账户、GitHub、安全护栏与后台运行模式。',
-                      'The OAuth session inherits all scopes, resources, guardrails, and run mode of the selected key.',
+                      '仅授予所选密钥与请求范围重合的权限。密钥的护栏和运行模式继续生效。',
+                      'Only permissions shared by the key and requested scope are granted. Guardrails and run mode remain in effect.',
                     )}
                   >
                     <Select value={existingKeyId} onChange={(e) => setExistingKeyId(e.target.value)}>
+                      <option value="">{t('请选择密钥', 'Select a key')}</option>
                       {activeClientKeys.map((k) => (
                         <option key={k.id} value={k.id}>
                           {k.name} ({k.hint}… · {k.run_mode === 'unattended' ? t('后台独立', 'Unattended') : t('仅解锁', 'Manual')} ·{' '}
@@ -420,6 +429,16 @@ export function OAuthConsent({
                         </option>
                       ))}
                     </Select>
+                    {existingKey && (
+                      <div style={{ overflowWrap: 'anywhere' }}>
+                        <strong>{existingKey.workspace_name}</strong>
+                        <p>{existingKey.scopes.filter(permits).join(', ')}</p>
+                        {existingKey.scopes.some((s) => permits(s) && !s.startsWith('cloud.') && !s.startsWith('github.')) &&
+                          <p>{data.overview.hosts.filter((h) => existingKey.host_ids.includes(h.id)).map((h) => h.name).join(', ')}</p>}
+                        {permits('cloud.read') && <p>{data.overview.cloud_accounts.filter((c) => existingKey.cloud_grants.some((g) => g.account_id === c.account_id)).map((c) => c.name).join(', ')}</p>}
+                        {permits('github.read') && <p>{data.overview.github_accounts?.filter((g) => existingKey.github_grants.some((x) => x.account_id === g.account_id)).map((g) => g.label).join(', ')}</p>}
+                      </div>
+                    )}
                   </FormField>
                 ) : (
                   <div className="oauth-consent-form">
@@ -434,11 +453,14 @@ export function OAuthConsent({
                       </FormField>
                       <FormField label={t('作用域空间', 'Workspace scope')}>
                         <Select
+                          aria-label={t('作用域空间', 'Workspace scope')}
                           value={workspaceId}
                           onChange={(e) => {
                             setWorkspaceId(e.target.value);
                             setSelectedHosts([]);
                             setCloudGrants({});
+                            setGithubGrants({});
+                            setHostPreset('readonly');
                           }}
                         >
                           {data.overview.workspaces.map((w) => (
@@ -496,6 +518,7 @@ export function OAuthConsent({
                           <Button
                             size="sm"
                             variant="ghost"
+                            disabled={!hostTools.length && !selectedHosts.length}
                             onClick={() =>
                               setSelectedHosts(
                                 selectedHosts.length === wsHosts.length ? [] : wsHosts.map((h) => h.id),
@@ -506,6 +529,11 @@ export function OAuthConsent({
                           </Button>
                         </div>
                       </div>
+                      <small className="ui-text-muted" style={{ overflowWrap: 'anywhere' }}>
+                        {hostTools.length > 0
+                          ? t('此预设允许的工具', 'Allowed tools') + ' · ' + hostTools.join(', ')
+                          : t('此预设与请求范围没有共同工具', 'No tools in this preset match the requested scope')}
+                      </small>
                       {wsHosts.length === 0 ? (
                         <small className="ui-text-muted">{t('该空间暂无主机', 'No hosts in this workspace')}</small>
                       ) : (
@@ -516,6 +544,7 @@ export function OAuthConsent({
                               <label key={h.id} className="oauth-consent-checkitem">
                                 <input
                                   type="checkbox"
+                                  disabled={!hostTools.length && !checked}
                                   checked={checked}
                                   onChange={(e) => {
                                     setSelectedHosts((prev) =>
@@ -549,7 +578,7 @@ export function OAuthConsent({
                     </div>
 
                     {/* Cloud Accounts */}
-                    {wsClouds.length > 0 && (
+                    {canSelectCloud && wsClouds.length > 0 && (
                       <div className="oauth-consent-section">
                         <strong className="ui-inline">
                           <Cloud size={14} />
@@ -562,6 +591,7 @@ export function OAuthConsent({
                               <div key={c.account_id} className="oauth-consent-checkitem">
                                 <input
                                   type="checkbox"
+                                  aria-label={c.name}
                                   checked={Boolean(preset)}
                                   onChange={(e) => {
                                     setCloudGrants((prev) => {
@@ -589,8 +619,12 @@ export function OAuthConsent({
                                     className="ui-w-auto"
                                   >
                                     <option value="read">{t('只读', 'Read')}</option>
-                                    <option value="delete_approval">{t('删除需审批', 'Delete approval')}</option>
-                                    <option value="read_write">{t('读写', 'Read/Write')}</option>
+                                    {permits('cloud.write') && c.visible_in_workspaces.some((v) => v.workspace_id === workspaceId && v.allow_write) && (
+                                      <>
+                                        <option value="read_write">{t('读写，禁止删除', 'Read/write, no delete')}</option>
+                                        <option value="delete_approval">{t('读写，删除需审批', 'Read/write, approval for delete')}</option>
+                                      </>
+                                    )}
                                   </Select>
                                 )}
                               </div>
@@ -608,12 +642,14 @@ export function OAuthConsent({
                           {t(`GitHub 账户 (${Object.keys(githubGrants).length}/${githubAccounts.length})`, `GitHub accounts (${Object.keys(githubGrants).length}/${githubAccounts.length})`)}
                         </strong>
                         <div className="oauth-consent-checklist">
+                          <small>{t('仅在个人空间授权。所选账户的所有可访问仓库均在范围内。', 'Personal workspace only. Includes all repositories accessible to each selected account.')}</small>
                           {githubAccounts.map((g) => {
                             const preset = githubGrants[g.account_id];
                             return (
                               <div key={g.account_id} className="oauth-consent-checkitem">
                                 <input
                                   type="checkbox"
+                                  aria-label={g.label}
                                   checked={Boolean(preset)}
                                   onChange={(e) => {
                                     setGithubGrants((prev) => {
@@ -641,8 +677,12 @@ export function OAuthConsent({
                                     className="ui-w-auto"
                                   >
                                     <option value="read">{t('只读', 'Read')}</option>
-                                    <option value="delete_approval">{t('删除需审批', 'Delete approval')}</option>
-                                    <option value="read_write">{t('读写', 'Read/Write')}</option>
+                                    {permits('github.write') && (
+                                      <>
+                                        <option value="read_write">{t('读写，禁止删除', 'Read/write, no delete')}</option>
+                                        <option value="delete_approval">{t('读写，删除需审批', 'Read/write, approval for delete')}</option>
+                                      </>
+                                    )}
                                   </Select>
                                 )}
                               </div>
@@ -697,7 +737,7 @@ export function OAuthConsent({
                         `已选 ${selectedHosts.length} 主机 · ${Object.keys(cloudGrants).length} 云 · ${Object.keys(githubGrants).length} GitHub`,
                         `${selectedHosts.length} hosts · ${Object.keys(cloudGrants).length} clouds · ${Object.keys(githubGrants).length} GitHub`,
                       )
-                    : t('将复用所选密钥的实时授权策略', 'Will inherit live permissions of selected key')}
+                    : t('仅批准所选密钥与请求范围的交集', 'Grant only the intersection with the selected key')}
                 </div>
                 <div className="ui-inline-md">
                   <Button
@@ -710,7 +750,7 @@ export function OAuthConsent({
                   <Button
                     variant="primary"
                     loading={submitting}
-                    disabled={submitting || (bindMode === 'new' && selectedResourceCount === 0)}
+                    disabled={submitting || !canApprove}
                     icon={<Check size={15} />}
                     onClick={() => void submitDecision(true)}
                   >

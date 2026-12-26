@@ -1104,6 +1104,7 @@ async fn verify_account(
 #[derive(Clone, Debug)]
 pub(super) struct GithubKeyContext {
     pub key_kind: String,
+    pub admission: (i64,i64),
     pub key_id: String,
     pub run_mode: String,
     pub allow_read_scope: bool,
@@ -2229,6 +2230,11 @@ pub(super) async fn tool_github_api_call(
     }
 
     let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
+    if is_write && ctx.key_kind == "client" {
+        crate::api::client_api::write_boundary(
+            st,ctx.key_id.clone(),ctx.admission,"github_api_call","github.write",
+        ).await?;
+    }
     let resp = raw_github_request(method, &path, &query_pairs, body_opt, &token).await?;
 
     let original_bytes = resp.body_raw.len();

@@ -20,17 +20,17 @@ export interface ThemeSpec {
 export const THEMES: ThemeSpec[] = [
   {
     id: 'obsidian',
-    nameZh: '深海薄荷',
-    nameEn: 'Midnight',
-    descZh: '墨蓝夜色与薄荷青',
-    descEn: 'Deep navy with seafoam',
+    nameZh: '石墨薄荷',
+    nameEn: 'Graphite',
+    descZh: '深石墨灰与薄荷青',
+    descEn: 'Graphite with seafoam accents',
     isDark: true,
-    swatches: ['#0b111b', '#192439', '#66e4c1'],
+    swatches: ['#101114', '#1b1e23', '#6ddfc3'],
     chartPrimary: '#52debb',
     chartSecondary: '#90a3ff',
     chartTertiary: '#fbbf24',
     xterm: {
-      background: '#0a101b',
+      background: '#0e1013',
       foreground: '#e2e8f0',
       cursor: '#52debb',
       selectionBackground: 'rgba(56, 189, 248, 0.28)',

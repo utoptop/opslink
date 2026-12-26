@@ -9,6 +9,7 @@ use crate::ssh::{CollabTerminalHub, DiagSessionManager, SshPool};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) control_streams: Arc<tokio::sync::Semaphore>,
     pub(crate) workspace_limits: Arc<crate::api::workspaces::Limits>,
     pub(crate) client_traffic: Arc<crate::api::client_api::Traffic>,
     pub(crate) unattended: Arc<crate::security::unattended::Pools>,
@@ -36,6 +37,7 @@ impl AppState {
         let monitor = Arc::new(MonitorEngine::new());
         let ss_tunnels = Arc::new(SsTunnelManager::new());
         Self {
+            control_streams: Arc::new(tokio::sync::Semaphore::new(32)),
             client_traffic: Default::default(),
             workspace_limits: Default::default(),
             unattended: Default::default(),

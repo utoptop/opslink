@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, Code2, KeyRound, Search, Terminal, X } from 'lucide-react';
+import { ArrowRight, Code2, History, Search, Star, Terminal, X } from 'lucide-react';
 import type { HostDto, WorkspaceMode } from '../types';
+import type { Navigation } from '../lib/navigation';
 import { useI18n } from '../lib/i18n';
 
 export function QuickSwitch({
   terminalOnly = false,
-  titles,
+  pages,
+  favorites,
+  recent,
   hosts,
   close,
   change,
@@ -13,7 +16,9 @@ export function QuickSwitch({
   connect,
 }: {
   terminalOnly?: boolean;
-  titles: Record<WorkspaceMode, string>;
+  pages: Navigation[number]['entries'];
+  favorites: WorkspaceMode[];
+  recent: WorkspaceMode[];
   hosts: HostDto[];
   close: () => void;
   change: (m: WorkspaceMode) => void;
@@ -45,48 +50,37 @@ export function QuickSwitch({
     : zh
       ? '搜索页面，或连接主机…'
       : 'Find a page or connect to a host…';
+  const rank = (id: WorkspaceMode) => {
+    const fav = favorites.indexOf(id);
+    const last = recent.indexOf(id);
+    if (fav >= 0) return fav;
+    if (last >= 0) return favorites.length + last;
+    return Infinity;
+  };
+  const filter = query.trim().toLowerCase();
+  const commands = terminalOnly ? [] : pages.map(({ id, name, aliases, icon, group }) => ({
+    id, name, aliases, icon,
+    detail: id === 'access' ? 'MCP · REST · Keys' : id === 'projects' ? 'GitHub · Compose' : group,
+    favorite: favorites.includes(id),
+    recent: recent.includes(id),
+    run: () => change(id),
+  }));
+  if (!filter) commands.sort((a, b) => rank(a.id) - rank(b.id));
   const list = [
-    ...Object.entries(terminalOnly ? {} : titles)
-      .filter(([id]) => id !== 'compose')
-      .map(([id, name]) => ({
-        id,
-        name: String(name),
-        icon: id === 'access' ? KeyRound : ArrowRight,
-        detail:
-          id === 'projects'
-            ? 'GitHub · Compose'
-            : id === 'access'
-              ? 'MCP · REST · Keys'
-              : id === 'approvals'
-                ? zh
-                  ? '全站审批队列'
-                  : 'All approvals'
-                : '',
-        aliases:
-          id === 'access'
-            ? 'MCP OpenAI ChatGPT Gemini Antigravity API Token Key 密钥 授权 客户端 clients'
-            : id === 'projects'
-              ? 'GitHub Compose Docker 部署 容器'
-              : id === 'approvals'
-                ? '审批 批准 提案 计划 approve review proposal plan'
-                : id === 'workspaces'
-                  ? '工作空间 团队 云账户 cloud team'
-                  : '',
-        run: () => change(id as WorkspaceMode),
-      })),
+    ...commands,
     ...(!terminalOnly
       ? [
           {
             id: 'snippets',
             name: t('nav.snippets'),
             icon: Code2,
-            detail: titles.terminal,
+            detail: t('nav.terminal'),
             run: openSnippets,
           },
         ]
       : []),
     ...hosts.map((host) => ({
-      id: host.id,
+      id: 'host:' + host.id,
       name: host.name,
       icon: Terminal,
       detail: host.username + '@' + host.hostname + ':' + host.port,
@@ -98,9 +92,10 @@ export function QuickSwitch({
     .filter((row) =>
       (row.name + ' ' + row.id + ' ' + row.detail + ' ' + ('aliases' in row ? row.aliases : ''))
         .toLowerCase()
-        .includes(query.toLowerCase().trim()),
+        .includes(filter),
     )
     .slice(0, terminalOnly ? hosts.length : 50);
+  const active = Math.max(0, Math.min(index, list.length - 1));
   const choose = (i: number) => {
     if (list[i]) {
       close();
@@ -138,7 +133,10 @@ export function QuickSwitch({
           aria-label={placeholder}
           autoComplete="off"
           aria-controls="quick-switch-results"
-          aria-activedescendant={list[index] ? 'switch-result-' + index : undefined}
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          aria-activedescendant={list[active] ? 'switch-result-' + active : undefined}
           onChange={(e) => {
             set(e.target.value);
             focus(0);
@@ -147,11 +145,11 @@ export function QuickSwitch({
             if (e.nativeEvent.isComposing) return;
             if (e.key === 'Enter') {
               e.preventDefault();
-              choose(index);
+              choose(active);
             }
             if (list.length && ['ArrowDown', 'ArrowUp'].includes(e.key)) {
               e.preventDefault();
-              const next = (index + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length;
+              const next = (active + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length;
               focus(next);
               ref.current?.querySelectorAll('section button')[next]?.scrollIntoView({ block: 'nearest' });
             }
@@ -161,7 +159,7 @@ export function QuickSwitch({
           <X size={16} />
         </button>
       </div>
-      <section id="quick-switch-results">
+      <section id="quick-switch-results" role="listbox" aria-label={label}>
         {!list.length && (
           <p className="p-4 text-muted">
             {terminalOnly && !hosts.length
@@ -174,7 +172,8 @@ export function QuickSwitch({
           </p>
         )}
         {list.map(({ id, name, icon: Icon, detail }, i) => (
-          <button id={'switch-result-' + i} key={id} data-active={i === index} onClick={() => choose(i)}>
+          <button id={'switch-result-' + i} key={id} role="option" tabIndex={-1}
+            aria-selected={i === active} data-active={i === active} onClick={() => choose(i)}>
             {terminalOnly ? (
               <>
                 <span className="term-picker-mark" data-live={'live' in list[i] && list[i].live}>
@@ -189,8 +188,13 @@ export function QuickSwitch({
             ) : (
               <>
                 <Icon size={15} />
-                {name}
-                <small>{detail}</small>
+                <span className="truncate">{name}</span>
+                {'favorite' in list[i] && list[i].favorite ? (
+                  <Star className="palette-star" size={13} aria-label={zh ? '收藏' : 'Favorite'} fill="currentColor" />
+                ) : 'recent' in list[i] && list[i].recent ? (
+                  <History size={13} aria-label={zh ? '最近访问' : 'Recent'} />
+                ) : null}
+                <small className="truncate">{detail}</small>
               </>
             )}
           </button>

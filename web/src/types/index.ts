@@ -105,6 +105,7 @@ export interface UpsertSnippetPayload {
 
 export type SplitLayout = 'single' | 'vertical' | 'horizontal';
 export type WorkspaceMode =
+  | 'overview'
   | 'hosts'
   | 'terminal'
   | 'sftp'

@@ -96,6 +96,9 @@ export function AgentPanel({
     [error, note] = useState(''),
     [busy, wait] = useState(false),
     [tick, update] = useState(0);
+  // Keep the confirmation bound to the task the operator actually reviewed.
+  const [cancelTarget, setCancelTarget] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const sync = useRef(onSync);
   sync.current = onSync;
   useEffect(() => {
@@ -103,11 +106,14 @@ export function AgentPanel({
       version = '',
       timer = 0,
       source: EventSource | undefined,
+      streamingTask = '',
+      terminalStatus = false,
       last = 0,
       loading = false,
       dirty = false;
     const controller = new AbortController();
     setRows([]);
+    setReconnecting(false);
     async function load() {
       if (closed) return;
       if (loading) {
@@ -119,33 +125,71 @@ export function AgentPanel({
         const [head] = await request<Task[]>('/ai/tasks?session=' + encodeURIComponent(session), {
           signal: controller.signal,
         });
-        if (!head || closed) return;
+        if (closed) return;
+        if (!head) {
+          source?.close();
+          setTask(undefined);
+          setRows([]);
+          setCancelTarget(null);
+          return;
+        }
         const task = await request<Task>('/ai/tasks/' + encodeURIComponent(head.id), {
           signal: controller.signal,
         });
         if (closed) return;
         setTask(task);
+        terminalStatus = finished.includes(task.status);
+        if (terminalStatus && source?.readyState === EventSource.CONNECTING) source.close();
         const current = task.id + '-' + task.revision;
         if (current !== version) {
           version = current;
           sync.current();
         }
-        if (!source) {
-          source = new EventSource('/api/v1/ai/tasks/' + encodeURIComponent(head.id) + '/events');
-          source.onmessage = ({ data }) => {
-            const row = JSON.parse(data) as Row;
-            if (row.id <= last || closed) return;
+        if (streamingTask !== head.id) {
+          source?.close();
+          streamingTask = head.id;
+          setCancelTarget((target) => target === head.id ? target : null);
+          setRows([]);
+          last = 0;
+          const events = new EventSource('/api/v1/ai/tasks/' + encodeURIComponent(head.id) + '/events');
+          source = events;
+          events.onopen = () => {
+            if (!closed && events === source) setReconnecting(false);
+          };
+          events.onerror = () => {
+            if (closed || events !== source) return;
+            if (terminalStatus) {
+              events.close();
+              return;
+            }
+            setReconnecting(true);
+            // EventSource automatically replays from Last-Event-ID. Refresh the
+            // durable snapshot as well, even when no more events are available.
+            clearTimeout(timer);
+            timer = window.setTimeout(load, 500);
+          };
+          events.onmessage = ({ data }) => {
+            if (closed || source !== events) return;
+            let row: Row;
+            try {
+              row = JSON.parse(data) as Row;
+            } catch {
+              return;
+            }
+            if (!row || !Number.isSafeInteger(row.id) || row.id <= last ||
+              typeof row.event !== 'string' || !Number.isFinite(row.time)) return;
             last = row.id;
             setRows((prev) => [...prev.slice(-511), row]);
             if (
               [
+                'agent.success',
                 'agent.completed',
                 'agent.failed',
                 'agent.cancelled',
                 'agent.partially_completed',
               ].includes(row.event)
             )
-              source?.close();
+              events.close();
             clearTimeout(timer);
             timer = window.setTimeout(load, 160);
           };
@@ -172,18 +216,18 @@ export function AgentPanel({
   const used = task.usage.reduce((n, u) => n + u.input + u.output, 0);
   const percent = (n: number, d: number) => (d > 0 ? ((100 * n) / d).toFixed(1) + '%' : '—');
   const ended = finished.includes(task.status);
-  const [confirmCancel, setConfirmCancel] = useState(false);
   async function action(a: string, confirmed = false) {
     if (!task || busy) return;
     if (a === 'cancel' && !confirmed) {
-      setConfirmCancel(true);
+      setCancelTarget(task.id);
       return;
     }
+    if (a === 'cancel' && cancelTarget !== task.id) return;
     wait(true);
     note('');
     try {
       await request('/ai/tasks/' + task.id, { method: 'POST', body: JSON.stringify({ action: a }) });
-      setConfirmCancel(false);
+      setCancelTarget(null);
       update((n) => n + 1);
       sync.current();
     } catch (e) {
@@ -227,6 +271,7 @@ export function AgentPanel({
         (task.limits.cost > 0 && (task.cost || 0) >= 0.8 * task.limits.cost)) && (
         <p role="alert">任务预算已使用 80% 以上，请核对剩余额度。</p>
       )}
+      {reconnecting && !ended && <p role="status">任务事件流中断，正在重新连接…</p>}
       {(error || task.reason) && <p role="status">{error || task.reason}</p>}
       {task.verification && (
         <p>
@@ -258,8 +303,8 @@ export function AgentPanel({
               <div key={r.id}>
                 <time>{new Date(r.time * 1000).toLocaleTimeString()}</time>
                 <b>{eventLabel(r.event)}</b>
-                {r.info.name || r.info.model}
-                {r.info.ok === false ? ' · 失败' : ''}
+                {typeof r.info?.name === 'string' ? r.info.name : typeof r.info?.model === 'string' ? r.info.model : ''}
+                {r.info?.ok === false ? ' · 失败' : ''}
               </div>
             ))}
           </div>
@@ -316,7 +361,7 @@ export function AgentPanel({
         </div>
       )}
       <ConfirmModal
-        open={confirmCancel}
+        open={cancelTarget === task.id && !ended}
         danger
         busy={busy}
         title="终止当前 AI 后台任务"
@@ -326,7 +371,7 @@ export function AgentPanel({
         ]}
         confirmLabel="确认终止"
         onCancel={() => {
-          if (!busy) setConfirmCancel(false);
+          if (!busy) setCancelTarget(null);
         }}
         onConfirm={() => void action('cancel', true)}
       />

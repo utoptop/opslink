@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PanelLeftClose, PanelLeftOpen, Code2, Terminal as TerminalIcon, Search } from 'lucide-react';
+import { PanelLeftClose, PanelLeftOpen, Code2, Terminal as TerminalIcon, Search, ChevronRight, Star } from 'lucide-react';
 import { api, ApiError } from './lib/api';
 import { useI18n } from './lib/i18n';
+import { navigation, usePageHistory } from './lib/navigation';
 import type {
   AuthStatus,
   HostDto,
@@ -11,6 +12,7 @@ import type {
   TerminalTab,
   WorkspaceMode,
 } from './types';
+const ControlOverview = lazy(() => import('./components/ControlOverview'));
 const Workspaces = lazy(() => import('./workspaces/Workspaces'));
 const Duty = lazy(() => import('./components/Operations').then((m) => ({ default: m.Duty })));
 const Operations = lazy(() => import('./components/Operations').then((m) => ({ default: m.Operations })));
@@ -110,7 +112,10 @@ export function App() {
       }
       if (
         (e.metaKey || e.ctrlKey) &&
-        e.code === 'KeyJ' &&
+        (e.code === 'KeyJ' ||
+          (e.code === 'KeyK' && !e.defaultPrevented &&
+            !(e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable],.xterm')))) &&
+        !document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]') &&
         !e.repeat &&
         !e.isComposing &&
         document.querySelector('.app-shell')
@@ -274,6 +279,13 @@ export function App() {
   const [ssoMessage, setSsoMessage] = useState('');
   const isolated = Boolean(authStatus?.workspace_only);
   const isUnlocked = Boolean(authStatus?.authenticated && authStatus?.vault_unlocked && !isolated);
+  const historyPages = usePageHistory(isUnlocked ? authStatus?.username : undefined, mode);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const wasMobileOpen = useRef(false);
+  useEffect(() => {
+    if (wasMobileOpen.current && !mobileSidebarOpen) toggleRef.current?.focus({ preventScroll: true });
+    wasMobileOpen.current = mobileSidebarOpen;
+  }, [mobileSidebarOpen]);
   const enterWorkspaces = () => {
     setMobileSidebarOpen(false);
     setMode('workspaces');
@@ -354,13 +366,17 @@ export function App() {
       // and always route GitHub installation callbacks back to the project.
       const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming;
       const last = navigation?.type === 'reload' ? sessionStorage.getItem('opslink.view') : null;
-      if (location.hash.startsWith('#github=')) setMode('projects');
-      else if (location.hash === '#compose' || last === 'compose') {
+      if (location.hash.startsWith('#github=') && authStatus?.role === 'admin') {
+        setProjectsTab('sources');
+        setMode('projects');
+      } else if ((location.hash === '#compose' || last === 'compose') && authStatus?.role === 'admin') {
         setProjectsTab('compose');
         setMode('projects');
       } else if (location.hash === '#clients') {
         setMode('access');
-      } else if (last === 'ai' || last === 'projects' || last === 'access' || last === 'workspaces' || last === 'approvals') {
+      } else if ((last === 'overview' || last === 'projects') && authStatus?.role === 'admin') {
+        setMode(last);
+      } else if (last === 'ai' || last === 'access' || last === 'workspaces' || last === 'approvals') {
         setMode(last);
       }
     }
@@ -798,21 +814,12 @@ export function App() {
     );
   }
 
-  const titles: Record<WorkspaceMode, string> = {
-    ops: zh ? '运维中心' : 'Operations',
-    users: zh ? '账号与安全' : 'Identity',
-    compose: zh ? '项目与部署' : 'Projects & Deploy',
-    projects: zh ? '项目与部署' : 'Projects & Deploy',
-    hosts: zh ? '主机' : 'Hosts',
-    terminal: t('nav.terminal'),
-    sftp: zh ? '文件（SFTP）' : 'Files (SFTP)',
-    monitor: zh ? '监控' : 'Monitoring',
-    ai: 'AI Copilot',
-    ai_admin: zh ? 'AI 管理中心' : 'AI Admin Center',
-    access: zh ? '授权中心' : 'Access Center',
-    workspaces: zh ? '工作空间' : 'Workspaces',
-    approvals: zh ? '审批中心' : 'Approvals',
-  };
+  const groups = navigation(zh, authStatus.role === 'admin');
+  const pages = groups.flatMap(({ entries }) => entries);
+  const activePage = pages.find((page) => page.id === mode);
+  const favoriteLabel = historyPages.favorite
+    ? (zh ? '取消收藏此页' : 'Remove page from favorites')
+    : (zh ? '收藏此页' : 'Add page to favorites');
   const select = (next: WorkspaceMode) => {
     mobileClose();
     if (next === 'monitor') setMonitorHost(null);
@@ -847,9 +854,11 @@ export function App() {
       {sidebarExpanded && (
         <>
           {!isDesktop && (
-            <button className="rail-mask" onClick={() => setMobileSidebarOpen(false)} aria-label="Close" />
+            <button className="rail-mask" onClick={() => setMobileSidebarOpen(false)} aria-label={zh ? '收起导航' : 'Dismiss navigation'} tabIndex={-1} />
           )}
           <Sidebar
+            navigation={groups}
+            mobile={!isDesktop}
             hosts={hosts}
             mode={mode}
             select={select}
@@ -874,16 +883,30 @@ export function App() {
         <header className="workbar">
           <button
             className="hover-elevated p-1.5 rounded-lg text-muted hover:text-primary"
+            ref={toggleRef}
             aria-expanded={sidebarExpanded}
+            aria-controls={sidebarExpanded ? 'app-navigation' : undefined}
             aria-keyshortcuts="Alt+B"
             onClick={toggleSidebar}
             title={(sidebarExpanded ? t('nav.collapseSidebar') : t('nav.expandSidebar')) + ' (Alt+B)'}
           >
             {sidebarExpanded ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
           </button>
-          <strong role="heading" aria-level={1}>
-            {titles[mode]}
-          </strong>
+          <span className="workbar-trail">
+            {activePage?.group}
+            <ChevronRight size={13} aria-hidden="true" />
+          </span>
+          <strong role="heading" aria-level={1}>{activePage?.name}</strong>
+          <button
+            type="button"
+            className="page-favorite"
+            aria-label={favoriteLabel}
+            title={favoriteLabel}
+            aria-pressed={historyPages.favorite}
+            onClick={historyPages.toggleFavorite}
+          >
+            <Star size={15} fill={historyPages.favorite ? 'currentColor' : 'none'} />
+          </button>
           <div className="ml-auto flex items-center gap-2">
             {mode === 'terminal' && (
               <button
@@ -907,16 +930,22 @@ export function App() {
               type="button"
               className="quick-switch"
               onClick={() => setFinder('switch')}
+              aria-keyshortcuts="Control+J Meta+J"
               aria-label={zh ? '快速切换' : 'Quick switch'}
               title={zh ? '快速切换' : 'Quick switch'}
             >
               <Search size={15} />
               <span>{zh ? '快速切换' : 'Jump to'}</span>
-              <kbd>⌘ J</kbd>
+              <kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ J' : 'Ctrl J'}</kbd>
             </button>
             <ThemeLangSwitcher compact />
           </div>
         </header>
+        {mode === 'overview' && authStatus.role === 'admin' && (
+          <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
+            <ControlOverview hosts={hosts} pendingApprovals={pendingApprovals} onNavigate={select} />
+          </Suspense>
+        )}
         {mode === 'projects' && authStatus.role === 'admin' && (
           <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
             <Projects
@@ -1126,7 +1155,9 @@ export function App() {
 
       {finder !== null && (
         <QuickSwitch
-          titles={titles}
+          pages={pages}
+          favorites={historyPages.favorites}
+          recent={historyPages.recent}
           hosts={hosts}
           close={() => setFinder(null)}
           change={select}

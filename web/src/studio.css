@@ -73,11 +73,20 @@ summary:focus-visible {
   isolation: isolate;
 }
 .app-shell .rail {
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-gutter: auto;
-  padding: 0 14px 12px;
+  overflow: hidden;
+  padding: 0 var(--space-3);
   background: var(--bg-panel);
+}
+.rail-menu {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  margin-inline: calc(-1 * var(--space-3));
+  padding-inline: var(--space-3);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scroll-padding-block: var(--space-3);
 }
 @media (min-width: 1280px) {
   .app-shell .rail {
@@ -85,7 +94,7 @@ summary:focus-visible {
   }
 }
 .rail-head {
-  height: 72px;
+  height: 58px;
 }
 .brand {
   display: inline-flex;
@@ -96,28 +105,37 @@ summary:focus-visible {
   filter: drop-shadow(0 3px 10px var(--accent-soft));
 }
 .rail-head .brand svg {
-  width: 34px;
+  width: 29px;
 }
 .rail-head .brand {
-  font-size: 21px;
+  font-size: 19px;
   letter-spacing: -0.85px;
   font-weight: 680;
 }
 .rail nav {
-  gap: 16px;
+  gap: clamp(6px, 1vh, 12px);
+  padding-top: var(--space-1);
 }
 .rail-label {
-  font-size: 11px;
-  letter-spacing: 0.09em;
+  font-size: var(--font-xs);
+  line-height: 16px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding-bottom: var(--space-1);
 }
 .rail nav button {
-  padding: 9px 11px;
-  font-size: 13.5px;
-  margin: 2px 0;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: var(--font-md);
+  border-radius: var(--radius-sm);
+  margin: 1px 0;
   position: relative;
 }
+.rail nav button:focus-visible {
+  outline-offset: -2px;
+}
 .rail nav button[data-active='true'] {
-  background: linear-gradient(105deg, color-mix(in srgb, var(--accent) 16%, transparent), var(--glow));
+  background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
 }
@@ -133,6 +151,11 @@ summary:focus-visible {
 }
 .rail nav button[data-active='true'] small {
   background: var(--accent-soft);
+}
+.rail nav small {
+  padding: 0 var(--space-1);
+  font-variant-numeric: tabular-nums;
+  opacity: 1;
 }
 .rail nav button:not([data-active='true']):hover,
 .rail-hosts button:hover {
@@ -150,13 +173,11 @@ summary:focus-visible {
   border: 1.25px solid var(--text-muted);
 }
 .rail-group {
-  padding: 14px 8px 10px;
+  padding: 9px 8px 2px;
 }
 .rail footer {
-  position: sticky;
-  bottom: -12px;
-  background: var(--bg-panel);
-  padding: 13px 4px 10px;
+  flex-shrink: 0;
+  padding: 10px 4px max(10px, env(safe-area-inset-bottom));
   gap: 6px;
 }
 .rail footer .rail-avatar {
@@ -194,8 +215,75 @@ summary:focus-visible {
   border-color: var(--hairline);
 }
 .workbar strong {
-  font-size: 16px;
-  letter-spacing: -0.02em;
+  font-size: var(--font-base);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  min-width: 0;
+}
+.workbar-trail {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--font-md);
+  white-space: nowrap;
+}
+.workbar .page-favorite {
+  display: inline-grid;
+  place-items: center;
+  min-width: 30px;
+  height: 30px;
+  color: var(--text-muted);
+  border-radius: var(--radius-sm);
+}
+.workbar .page-favorite:hover {
+  background: var(--bg-elevated);
+}
+.workbar .page-favorite[aria-pressed='true'],
+.palette-star {
+  color: var(--color-warning);
+}
+.switch-dialog section button > svg {
+  flex: none;
+}
+.switch-dialog section button > small.truncate {
+  max-width: 48%;
+}
+.switch-dialog section button > span.truncate {
+  flex-shrink: 0;
+  max-width: 55%;
+}
+@media (max-width: 1119px) {
+  .workbar-trail {
+    display: none;
+  }
+}
+@media (max-width: 899px) {
+  .app-shell .rail nav {
+    gap: var(--space-1);
+  }
+  .app-shell .rail nav button {
+    min-height: 38px;
+    margin-block: 0;
+  }
+  .app-shell .rail .mobile-close {
+    padding: var(--space-2);
+  }
+}
+@media (max-width: 389px) {
+  .app-shell .workbar {
+    gap: 2px;
+    padding-inline: 6px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rail, .rail *, .workbar *, .switch-dialog, .switch-dialog * {
+    animation: none;
+    transition: none;
+    scroll-behavior: auto;
+  }
 }
 .workbar .quick-switch {
   height: 32px;
@@ -967,10 +1055,11 @@ summary:focus-visible {
 }
 @media (max-height: 750px) {
   .rail nav {
-    gap: 9px;
+    gap: 6px;
   }
   .rail nav button {
-    padding-block: 6px;
+    padding-block: 4px;
+    min-height: 29px;
   }
   .rail-head {
     height: 54px;
