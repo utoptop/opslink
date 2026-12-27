@@ -882,7 +882,7 @@ export function App() {
       >
         <header className="workbar">
           <button
-            className="hover-elevated p-1.5 rounded-lg text-muted hover:text-primary"
+            className="workbar-toggle"
             ref={toggleRef}
             aria-expanded={sidebarExpanded}
             aria-controls={sidebarExpanded ? 'app-navigation' : undefined}
@@ -892,6 +892,7 @@ export function App() {
           >
             {sidebarExpanded ? <PanelLeftClose size={17} /> : <PanelLeftOpen size={17} />}
           </button>
+          <span className="workbar-divider" aria-hidden="true" />
           <span className="workbar-trail">
             {activePage?.group}
             <ChevronRight size={13} aria-hidden="true" />
@@ -907,7 +908,7 @@ export function App() {
           >
             <Star size={15} fill={historyPages.favorite ? 'currentColor' : 'none'} />
           </button>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="workbar-actions ml-auto flex items-center">
             {mode === 'terminal' && (
               <button
                 className="snippet-launch"
@@ -935,7 +936,7 @@ export function App() {
               title={zh ? '快速切换' : 'Quick switch'}
             >
               <Search size={15} />
-              <span>{zh ? '快速切换' : 'Jump to'}</span>
+              <span>{zh ? '搜索页面或主机' : 'Search pages or hosts'}</span>
               <kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ J' : 'Ctrl J'}</kbd>
             </button>
             <ThemeLangSwitcher compact />
@@ -1141,7 +1142,7 @@ export function App() {
         )}
 
         {mode === 'access' && (
-          <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
               <AccessCenter
                 hosts={hosts}

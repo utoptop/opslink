@@ -200,6 +200,11 @@ export function QuickSwitch({
           </button>
         ))}
       </section>
+      <footer>
+        <span><kbd>↑ ↓</kbd>{zh ? '选择' : 'Navigate'}</span>
+        <span><kbd>Enter</kbd>{zh ? '打开' : 'Open'}</span>
+        <span><kbd>Esc</kbd>{zh ? '关闭' : 'Close'}</span>
+      </footer>
     </dialog>
   );
 }

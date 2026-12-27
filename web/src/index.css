@@ -7,33 +7,37 @@
 @import "./ui/tokens.css";
 
 /* ==========================================================================
-   AegisSSH 5-Theme Design Tokens
+   OpsLink appearance
    ========================================================================== */
 
 :root,
 [data-theme="obsidian"] {
   color-scheme: dark;
-  --bg-canvas: #101114;
-  --bg-panel: #16181c;
-  --bg-card: #1b1e23;
-  --bg-elevated: #272b32;
-  --bg-input: #111317;
-  --bg-terminal: #0e1013;
-  --border-subtle: rgba(202, 211, 226, 0.12);
-  --border-strong: rgba(202, 211, 226, 0.24);
-  --text-primary: #f3f5f8;
-  --text-secondary: #d1d6dd;
-  --text-muted: #a4adb9;
-  --accent: #6ddfc3;
-  --accent-hover: #87f2d3;
-  --accent-soft: rgba(102, 228, 193, 0.105);
-  --accent-ring: rgba(82, 222, 187, 0.36);
-  --accent-fg: #062624;
-  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72);
-  --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.22);
+  --bg-canvas: #09090b;
+  --bg-sidebar: #101012;
+  --bg-panel: #111113;
+  --bg-card: #151517;
+  --bg-elevated: #232326;
+  --bg-input: #101012;
+  --bg-terminal: #0b0b0d;
+  --border-subtle: #27272a;
+  --border-strong: #39393e;
+  --text-primary: #fafafa;
+  --text-secondary: #d4d4d8;
+  --text-muted: #a1a1aa;
+  --accent: #fafafa;
+  --accent-hover: #e4e4e7;
+  --accent-soft: #ffffff0f;
+  --accent-ring: #ffffff3d;
+  --accent-fg: #09090b;
+  --brand: #6ee7c4;
+  --brand-fg: #05271e;
+  --shadow-modal: 0 12px 40px #0007, 0 2px 8px #0003;
+  --shadow-card: 0 1px 2px #0002;
 }
 
 [data-theme="nord"] {
+  --bg-sidebar: var(--bg-panel);
   color-scheme: dark;
   --bg-canvas: #1f242e;
   --bg-panel: #252b37;
@@ -56,6 +60,7 @@
 }
 
 [data-theme="emerald"] {
+  --bg-sidebar: var(--bg-panel);
   color-scheme: dark;
   --bg-canvas: #060e0b;
   --bg-panel: #0a1611;
@@ -78,6 +83,7 @@
 }
 
 [data-theme="sunset"] {
+  --bg-sidebar: var(--bg-panel);
   color-scheme: dark;
   --bg-canvas: #120e15;
   --bg-panel: #19141e;
@@ -101,24 +107,27 @@
 
 [data-theme="daylight"] {
   color-scheme: light;
-  --bg-canvas: #f1f5f9;
-  --bg-panel: #f8fafc;
+  --bg-canvas: #ffffff;
+  --bg-sidebar: #fafafa;
+  --bg-panel: #ffffff;
   --bg-card: #ffffff;
-  --bg-elevated: #e2e8f0;
+  --bg-elevated: #f0f0f2;
   --bg-input: #ffffff;
-  --bg-terminal: #0f172a;
-  --border-subtle: rgba(15, 23, 42, 0.10);
-  --border-strong: rgba(15, 23, 42, 0.19);
-  --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #475569;
-  --accent: #0284c7;
-  --accent-hover: #0369a1;
-  --accent-soft: rgba(2, 132, 199, 0.11);
-  --accent-ring: rgba(2, 132, 199, 0.34);
+  --bg-terminal: #111113;
+  --border-subtle: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-secondary: #3f3f46;
+  --text-muted: #63636d;
+  --accent: #18181b;
+  --accent-hover: #27272a;
+  --accent-soft: #09090b0d;
+  --accent-ring: #18181b40;
   --accent-fg: #ffffff;
-  --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.18);
-  --shadow-card: 0 1px 6px rgba(15, 23, 42, 0.06);
+  --brand: #04765f;
+  --brand-fg: #ffffff;
+  --shadow-modal: 0 12px 40px #09090b17, 0 2px 8px #09090b08;
+  --shadow-card: 0 1px 2px #09090b08;
 }
 
 html,
@@ -130,7 +139,8 @@ body,
   overflow: hidden;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Inter", "Segoe UI", Roboto, sans-serif;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  text-rendering: optimizeLegibility;
 }
 
 .font-mono-code {

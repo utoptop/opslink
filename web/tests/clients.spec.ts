@@ -59,7 +59,7 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     await page.screenshot({
       path: info.outputPath(name + '.png'),
       animations: 'disabled',
-      mask: [view.locator('.ac-mono-chip')],
+      mask: [view.locator('.ac-mono-chip, .ac-activity code')],
       maskColor: '#56647d',
     });
   };
@@ -124,18 +124,32 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     });
     await page.goto(base);
     const copied = () => page.evaluate(() => navigator.clipboard.readText());
-    const tab = (label: string) => view.getByRole('tablist', { name: '授权中心视图' }).getByText(label).click();
+    const switchTab = async (group: string, name: RegExp) => {
+      const target = view.getByRole('tablist', { name: group }).getByRole('tab', { name });
+      await target.click();
+      await expect(target).toHaveAttribute('aria-selected', 'true');
+    };
+    const tab = (label: string) => switchTab('授权中心视图', new RegExp(label));
+    const pane = (label: string) => switchTab('密钥详情', new RegExp(label));
     const refresh = () => view.getByRole('button', { name: '刷新授权中心' }).click();
     const dialog = page.getByRole('dialog');
     await page.locator('.rail nav').getByRole('button', { name: '授权中心' }).click();
     await expect(view).toContainText('点击上方按钮创建第一把客户端密钥');
+    const directory = view.locator('.ac-col--list');
     const form = view.locator('.ac-col--editor');
+    await expect(directory).toBeVisible();
+    await expect(form).toHaveCount(0);
+    await view.getByRole('button', { name: '新建密钥', exact: true }).click();
+    await expect(form).toBeVisible();
+    await expect(directory).toBeHidden();
+    await expect(form.getByRole('tab', { name: '基本设置' })).toHaveAttribute('aria-selected', 'true');
     const preview = view.locator('.ac-col--preview');
     const issue = form.getByRole('button', { name: '创建并签发密钥' });
     await expect(issue).toBeDisabled();
     await form.getByPlaceholder(/Claude 生产巡检/).fill('Gemini CLI · Staging');
     await form.getByPlaceholder('30', { exact: true }).fill('7');
     await form.getByRole('radio', { name: /仅手动解锁时运行/ }).click();
+    await pane('资源权限');
     await form.getByLabel(/reports-staging/).check();
     const role = form.getByLabel('主机 reports-staging 角色预设');
     await expect(role).toHaveValue('readonly');
@@ -144,12 +158,18 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     const operate = toolsPicker.getByLabel('server_exec');
     await expect(operate).not.toBeChecked();
     await operate.check();
+    await pane('安全策略');
     await expect(form.getByRole('button', { name: '面板审批', exact: true })).toHaveAttribute('data-selected', 'true');
+    await pane('预览与模拟');
     const access = preview.locator('.ac-preview-section').first();
     await expect(access).toContainText('server_exec');
     await snapshot('client-scopes');
+    await pane('资源权限');
     await operate.uncheck();
+    await pane('预览与模拟');
+    await expect(access).toBeVisible();
     await expect(access).not.toContainText('server_exec');
+    await pane('资源权限');
     // Restrict the profile to exactly the three cached-monitoring tools under test.
     const allowed = ['hosts_list', 'fleet_status', 'host_metrics'];
     for (const label of await toolsPicker.locator('label:has(:checked)').allTextContents()) {
@@ -159,6 +179,8 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     await issue.click();
     const token = await view.locator('.ac-issued-token span').innerText();
     expect(/^olk_[\w-]{43}$/.test(token)).toBe(true);
+    await expect(form.getByRole('button', { name: '保存更改' })).toBeVisible();
+    await pane('接入配置');
     const selector = preview.getByLabel('配置格式');
     const connect = preview.getByRole('button', { name: '测试连接' });
     const report = preview.locator('[data-ok]');
@@ -185,6 +207,10 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     await selector.selectOption('Codex');
     await copy.click();
     expect(await copied()).toContain('bearer_token_env_var = "OPSLINK_API_KEY"');
+    const copiedNotice = page.locator('.ui-toast').filter({ hasText: '已复制到剪贴板' });
+    await expect(copiedNotice).toHaveCount(1);
+    await copiedNotice.getByRole('button', { name: '关闭通知' }).click();
+    await expect(copiedNotice).toHaveCount(0);
     await selector.selectOption('GPT Actions');
     await expect(preview.locator('.ac-code-pre')).toHaveText(api + '/client/openapi.json');
     await expect(view).toContainText('HTTPS public_url');
@@ -205,6 +231,7 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     await expect(view.locator('.ac-issued-banner')).toHaveCount(0);
     const key = view.locator('.ac-key-row').filter({ hasText: 'Gemini CLI · Staging' });
     await expect(key).toContainText('1 主机');
+    await pane('预览与模拟');
     await expect(access).toContainText('reports-staging');
     await expect(access).not.toContainText('billing-production');
     const issued = (await (await page.request.get(api + '/clients')).json()).keys[0];
@@ -232,6 +259,7 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     expect(names).not.toContain('terminal_tail');
     expect(names).toContain('fleet_status');
     expect(names.sort()).toEqual([...allowed].sort());
+    await pane('接入配置');
     for (const mode of ['MCP', 'OpenAI', 'Gemini', 'REST']) {
       await selector.selectOption(mode);
       await expect(preview.locator('.ac-code-pre')).toContainText(
@@ -249,8 +277,11 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     await snapshot('clients');
     await page.setViewportSize({ width: 390, height: 844 });
     await snapshot('mobile-clients');
-    await tab('调用审计');
+    await form.getByRole('button', { name: '查看此密钥的调用审计' }).click();
+    await expect(form).toHaveCount(0);
+    await expect(view.getByRole('tab', { name: '调用审计' })).toHaveAttribute('aria-selected', 'true');
     const calls = view.locator('.ac-activity-card');
+    await expect(calls.getByLabel('筛选密钥')).toHaveValue(issued.id);
     for (const x of ['MCP', 'REST', 'OPENAI', 'GEMINI', '无权限']) await expect(calls).toContainText(x);
     await snapshot('mobile-calls');
     await page.setViewportSize({ width: 1360, height: 880 });
@@ -316,6 +347,7 @@ test('Client API · scoped setup, same-origin probes, Turbo, approvals, history,
     await tab('客户端授权');
     await expect(view.locator('.ac-issued-banner')).toHaveCount(0);
     await key.click();
+    await expect(form.getByRole('tab', { name: '基本设置' })).toHaveAttribute('aria-selected', 'true');
     await form.getByRole('button', { name: '撤销', exact: true }).click();
     await dialog.getByRole('button', { name: '确认撤销' }).click();
     await expect(key).toContainText('已撤销');

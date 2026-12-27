@@ -233,7 +233,7 @@ async function installCommonMocks(page: Page) {
             redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
             client_uri: '',
             logo_uri: '',
-            requested_scope: 'mcp:tools',
+            requested_scope: req.postDataJSON().scope || 'mcp:tools',
             resource: 'https://ops.example.com/mcp',
             pkce_enabled: true,
           },
@@ -261,14 +261,34 @@ async function installCommonMocks(page: Page) {
             cloud_accounts: [{
               account_id: 'cloud-1', name: 'Cloud A', provider: 'test', owner_ws: 'personal',
               visible_in_workspaces: [{ workspace_id: 'personal', allow_write: true }],
+            }, {
+              account_id: 'cloud-2', name: 'Cloud B', provider: 'test', owner_ws: 'personal',
+              visible_in_workspaces: [{ workspace_id: 'personal', allow_write: false }],
             }],
-            github_accounts: [{ account_id: 'git-1', label: 'Git A', github_login: 'example' }],
+            github_accounts: [
+              { account_id: 'git-1', label: 'Git A', github_login: 'example' },
+              { account_id: 'git-2', label: 'Git B', github_login: 'other' },
+            ],
             keys: [{
               id: 'k-1', name: 'Selected key', kind: 'client', status: 'active',
               version: 4, workspace_id: 'personal', workspace_name: 'Personal',
               host_ids: ['h-1'], host_tags: [], scopes: ['monitor'], authorized_host_count: 1,
               authorized_cloud_count: 0, authorized_github_count: 0,
               cloud_grants: [], github_grants: [], run_mode: 'manual', hint: 'example',
+            }, {
+              id: 'k-2', name: 'Account key', kind: 'client', status: 'active',
+              version: 5, workspace_id: 'personal', workspace_name: 'Personal',
+              host_ids: [], host_tags: [], authorized_host_count: 0, run_mode: 'manual', hint: 'accounts',
+              scopes: ['cloud.read', 'cloud.write', 'github.read', 'github.write'],
+              authorized_cloud_count: 2, authorized_github_count: 2, cloud_scope_mode: 'explicit',
+              cloud_grants: [
+                { account_id: 'cloud-1', allow_read: true, allow_write: true, allow_delete: 'deny' },
+                { account_id: 'cloud-2', allow_read: true, allow_write: false, allow_delete: 'deny' },
+              ],
+              github_grants: [
+                { account_id: 'git-1', allow_read: true, allow_write: true, allow_delete: 'approval', repo_allowlist: ['example/app'] },
+                { account_id: 'git-2', allow_read: true, allow_write: false, allow_delete: 'deny', repo_allowlist: [] },
+              ],
             }],
           },
         }),
@@ -353,22 +373,29 @@ test('Access Center displays standard MCP quick-connect bar, OAuth apps tab, and
 
   await page.setViewportSize({ width: 1360, height: 860 });
   await page.goto('/');
-  await page.getByRole('button', { name: '授权中心' }).click();
+  await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '授权中心' }).click();
 
-  // Standard MCP quick-connect banner visible
-  await expect(page.getByText('https://ops.example.com/mcp', { exact: true })).toBeVisible();
-  await expect(page.getByText('Standard MCP · OAuth 2.1')).toBeVisible();
+  const endpoint = page.locator('.ac-endpoint');
+  await expect(endpoint.getByRole('heading', { name: 'MCP 连接地址' })).toBeVisible();
+  await expect(endpoint.getByText('https://ops.example.com/mcp', { exact: true })).toBeVisible();
+  await expect(endpoint.getByText('OAuth 2.1', { exact: true })).toBeVisible();
   await expect(page.getByText('OAuth · Antigravity IDE')).toBeVisible();
 
   // Quick-Connect Guide modal opens cleanly
-  await page.getByRole('button', { name: /直连指南/ }).click();
+  await endpoint.getByRole('button', { name: /直连指南/ }).click();
   await expect(page.getByText('ChatGPT (Connectors / Apps)')).toBeVisible();
   await page.keyboard.press('Escape');
 
   // Switch to OAuth Apps tab & register a manual OAuth client
-  await page.getByRole('button', { name: /OAuth 应用/ }).click();
-  await expect(page.getByText('RFC 9728 Protected Resource Metadata')).toBeVisible();
-  await expect(page.getByText('Antigravity IDE')).toBeVisible();
+  const apps = page.getByRole('tab', { name: /OAuth 应用/ });
+  await apps.click();
+  await expect(apps).toHaveAttribute('aria-selected', 'true');
+  const panel = page.getByRole('tabpanel', { name: /OAuth 应用/ });
+  const metadata = panel.getByText('RFC 9728 Protected Resource Metadata');
+  await expect(metadata).toBeHidden();
+  await panel.getByText('OAuth 2.1 发现端点').click();
+  await expect(metadata).toBeVisible();
+  await expect(panel.getByText('Antigravity IDE', { exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: '手动注册 OAuth 客户端' }).click();
   await page.getByPlaceholder('e.g. Custom GPT / Internal Plugin').fill('ChatGPT Custom');
@@ -392,11 +419,15 @@ test('OAuth 2.1 consent page inspects ChatGPT client and submits authorization',
 
   await expect(page.getByText(/授权「ChatGPT」访问 OpsLink MCP/)).toBeVisible();
   await expect(page.getByText('PKCE S256')).toBeVisible();
+  await expect(page.getByText('https://chatgpt.com/connector_platform_oauth_redirect', { exact: true })).toBeVisible();
+  await expect(page.getByText('mcp:tools', { exact: true })).toBeVisible();
   await expect(page.getByText('prod-node-1')).toBeVisible();
 
   const approve = page.getByRole('button', { name: '批准并授权连接' });
   await expect(approve).toBeDisabled();
   await expect(page.getByLabel('主机权限预设')).toHaveValue('readonly');
+  await page.getByText(/此预设允许的工具/).click();
+  await expect(page.getByText('hosts_list, host_metrics')).toBeVisible();
   await page.getByLabel('Git A').check();
   await page.getByLabel('Cloud A').check();
   await page.getByLabel('作用域空间').selectOption('testing');
@@ -405,8 +436,14 @@ test('OAuth 2.1 consent page inspects ChatGPT client and submits authorization',
   await expect(page.getByLabel('Git A')).not.toBeChecked();
   await expect(page.getByLabel('Cloud A')).not.toBeChecked();
   await page.getByRole('checkbox', { name: /prod-node-1/ }).check();
+  await page.getByRole('spinbutton', { name: '授权有效期（天）' }).fill('366');
+  await expect(approve).toBeDisabled();
+  await page.getByRole('spinbutton', { name: '授权有效期（天）' }).fill('30');
+  await expect(approve).toBeEnabled();
   await page.getByLabel('Cloud A').check();
-  await page.getByLabel('Cloud A').locator('..').getByRole('combobox').selectOption('read_write');
+  const grant = page.getByRole('combobox', { name: '账户权限', exact: true });
+  await expect(grant).toHaveValue('read');
+  await grant.selectOption('read_write');
   const request = page.waitForRequest((req) => req.url().endsWith('/oauth/authorize/decision'));
   await approve.click();
   expect((await request).postDataJSON().new_key).toMatchObject({
@@ -448,15 +485,67 @@ test('Panel Outbound Proxy settings save custom proxy and run connectivity test 
 
 test('OAuth reuse requires an explicit versioned key selection', async ({ page }) => {
   await installCommonMocks(page);
+  await page.setViewportSize({ width: 375, height: 812 });
   await page.goto('/oauth/authorize?client_id=omc_chatgpt_1&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fconnector_platform_oauth_redirect&response_type=code&state=st123&code_challenge=abc12345678901234567890123456789012345678901&code_challenge_method=S256');
-  await page.getByRole('button', { name: /复用已有密钥/ }).click();
+  const reuse = page.getByRole('button', { name: /复用已有密钥/ });
+  await reuse.click();
   const approve = page.getByRole('button', { name: '批准并授权连接' });
   await expect(approve).toBeDisabled();
-  await page.getByRole('combobox').selectOption('k-1');
+  const key = page.getByLabel('选择已有客户端密钥');
+  await key.selectOption('k-1');
+  await expect(approve).toBeEnabled();
+  await page.getByRole('button', { name: '新建专属授权' }).click();
+  await reuse.click();
+  await expect(key).toHaveValue('');
+  await expect(approve).toBeDisabled();
+  await key.selectOption('k-1');
   await expect(page.getByText('prod-node-1')).toBeVisible();
+  await expect(page.getByText('monitor', { exact: true })).toBeVisible();
+  expect(await page.locator('.oc-page').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   const request = page.waitForRequest((req) => req.url().endsWith('/oauth/authorize/decision'));
   await approve.click();
   const payload = (await request).postDataJSON();
   expect(payload).toMatchObject({ approved: true, existing_key_id: 'k-1', existing_key_version: 4 });
   expect(payload).not.toHaveProperty('new_key');
+});
+
+test('OAuth dedicated GitHub access defaults to read and denies DELETE even for writes', async ({ page }) => {
+  await installCommonMocks(page);
+  await page.goto('/oauth/authorize?client_id=omc_chatgpt_1&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fconnector_platform_oauth_redirect&code_challenge=abc12345678901234567890123456789012345678901&code_challenge_method=S256');
+  await page.getByLabel('Git A').check();
+  const grant = page.getByRole('combobox', { name: '账户权限', exact: true });
+  await expect(grant).toHaveValue('read');
+  await expect(grant.locator('option')).toHaveCount(2);
+  await expect(grant.locator('option[value="delete_approval"]')).toHaveCount(0);
+  await grant.selectOption('read_write');
+  await expect(page.getByText(/GitHub 写入可直接执行/)).toBeVisible();
+  await page.getByLabel('高危云资源删除').selectOption('allow');
+  const request = page.waitForRequest(req => req.url().endsWith('/oauth/authorize/decision'));
+  await page.getByRole('button', { name: '批准并授权连接' }).click();
+  expect((await request).postDataJSON().new_key.github_grants).toEqual([{
+    account_id: 'git-1', permission_preset: 'custom', allow_read: true, allow_write: true,
+    allow_delete: 'deny', repo_allowlist: [],
+  }]);
+});
+
+test('OAuth reuse intersects write-only scopes with each cloud and GitHub account', async ({ page }) => {
+  await installCommonMocks(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto('/oauth/authorize?client_id=omc_chatgpt_1&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fconnector_platform_oauth_redirect&code_challenge=abc12345678901234567890123456789012345678901&code_challenge_method=S256&scope=cloud.write%20github.write');
+  await page.getByRole('button', { name: /复用已有密钥/ }).click();
+  await page.getByLabel('选择已有客户端密钥').selectOption('k-2');
+  const preview = page.locator('.oc-key');
+  await expect(preview.getByText('cloud.write, github.write')).toBeVisible();
+  await expect(preview.getByText(/Cloud A · 仅写入/)).toBeVisible();
+  await expect(preview.getByText(/Git A · 仅写入/)).toBeVisible();
+  await expect(preview.getByText('example/app')).toBeVisible();
+  await expect(preview.getByText(/仅拦截高危 DELETE/)).toBeVisible();
+  await expect(preview).not.toContainText('Cloud B');
+  await expect(preview).not.toContainText('Git B');
+  await expect(page.getByText(/GitHub 写入可直接执行/)).toBeVisible();
+  const request = page.waitForRequest(req => req.url().endsWith('/oauth/authorize/decision'));
+  await page.getByRole('button', { name: '批准并授权连接' }).click();
+  expect((await request).postDataJSON()).toMatchObject({
+    scope: 'cloud.write github.write', existing_key_id: 'k-2', existing_key_version: 5,
+  });
 });

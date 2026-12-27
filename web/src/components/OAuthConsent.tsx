@@ -1,28 +1,43 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Bot,
+  ArrowUpRight,
   Check,
+  ChevronRight,
   Cloud,
   GitBranch,
   KeyRound,
-  Lock,
   Server,
   ShieldAlert,
   ShieldCheck,
-  Unlock,
+  UserRound,
   XCircle,
 } from 'lucide-react';
 import { ApiError, request } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { Brand } from './Sidebar';
 import { ThemeLangSwitcher } from './ThemeLangSwitcher';
-import { Button, ErrorBanner, FormField, Input, Select, Skeleton, StatusBadge } from '../ui';
-import './access-center.css';
+import { Button, ErrorBanner, FormField, Input, Select, Skeleton } from '../ui';
+import './oauth-consent.css';
 
 type GuardrailVal = 'allow' | 'approval' | 'deny';
 type HostPreset = 'readonly' | 'standard' | 'full';
 type CloudPreset = 'read' | 'read_write' | 'delete_approval';
+type AccountGrant = {
+  account_id: string;
+  allow_read: boolean;
+  allow_write: boolean;
+  allow_delete: GuardrailVal;
+  repo_allowlist?: string[];
+};
+
+function effectiveAccounts(grants: AccountGrant[], scopes: string[], provider: 'cloud' | 'github') {
+  return grants.flatMap((grant) => {
+    const read = grant.allow_read && scopes.includes(provider + '.read');
+    const write = grant.allow_write && scopes.includes(provider + '.write');
+    return read || write ? [{ grant, read, write }] : [];
+  });
+}
 
 type InspectPayload = {
   client: {
@@ -73,6 +88,7 @@ type InspectPayload = {
       workspace_id: string;
       workspace_name: string;
       run_mode: 'unattended' | 'manual';
+      direct?: boolean;
       status: string;
       version: number;
       scopes: string[];
@@ -80,14 +96,80 @@ type InspectPayload = {
       host_ids: string[];
       effective_tools: string[];
       cloud_scope_mode: string;
-      cloud_grants: { account_id: string }[];
-      github_grants: { account_id: string }[];
+      cloud_grants: AccountGrant[];
+      github_grants: AccountGrant[];
       authorized_host_count: number;
       authorized_cloud_count: number;
       authorized_github_count?: number;
     }[];
   };
 };
+
+function AccountRow({
+  name, detail, writable, grants, setGrants, id, provider,
+}: {
+  provider: 'cloud' | 'github';
+  name: string;
+  detail: string;
+  writable: boolean;
+  grants: Record<string, CloudPreset>;
+  setGrants: React.Dispatch<React.SetStateAction<Record<string, CloudPreset>>>;
+  id: string;
+}) {
+  const zh = useI18n().locale === 'zh';
+  const inputId = useId();
+  const preset = grants[id];
+  return (
+    <div className="oc-row">
+      <input
+        id={inputId}
+        type="checkbox"
+        checked={Boolean(preset)}
+        onChange={(e) => {
+          const checked = e.target.checked;
+          setGrants((prev) => {
+            const next = { ...prev };
+            if (checked) next[id] = 'read';
+            else delete next[id];
+            return next;
+          });
+        }}
+      />
+      <label htmlFor={inputId} id={inputId + '-label'}>
+        <bdi>{name}</bdi>
+        {detail && <small>{detail}</small>}
+      </label>
+      {preset && (
+        <Select
+          selectSize="sm"
+          aria-label={zh ? '账户权限' : 'Account permissions'}
+          aria-describedby={inputId + '-label'}
+          value={preset}
+          onChange={(e) => {
+            const value = e.target.value as CloudPreset;
+            setGrants((prev) => ({ ...prev, [id]: value }));
+          }}
+        >
+          <option value="read">{zh ? '只读' : 'Read only'}</option>
+          {writable && (
+            <>
+              <option value="read_write">
+                {provider === 'github'
+                  ? (zh ? '读写，禁止 DELETE' : 'Read/write, no DELETE')
+                  : (zh ? '读写，禁高危删除' : 'Read/write, block high-risk deletes')}
+              </option>
+              {provider === 'cloud' && (
+                <option value="delete_approval">
+                  {zh ? '读写，高危删除审批' : 'Read/write, review high-risk deletes'}
+                </option>
+              )}
+            </>
+          )}
+        </Select>
+      )}
+    </div>
+  );
+}
 
 const BRAND_LABEL: Record<string, string> = {
   chatgpt: 'ChatGPT / OpenAI',
@@ -108,7 +190,7 @@ export function OAuthConsent({
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh';
-  const t = useCallback((a: string, b: string) => (zh ? a : b), [zh]);
+  const t = (a: string, b: string) => (zh ? a : b);
 
   const params = useMemo(() => {
     const sp = new URLSearchParams(window.location.search);
@@ -125,6 +207,7 @@ export function OAuthConsent({
   }, []);
 
   const [loading, setLoading] = useState(true);
+  const missingParams = !params.client_id || !params.redirect_uri;
   const [error, setError] = useState('');
   const [data, setData] = useState<InspectPayload | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -153,13 +236,7 @@ export function OAuthConsent({
   });
 
   useEffect(() => {
-    if (!params.client_id || !params.redirect_uri) {
-      setError(
-        t(
-          '缺少必要的 OAuth 参数（client_id 或 redirect_uri），请从 AI 客户端重新发起连接。',
-          'Missing required OAuth parameters (client_id or redirect_uri). Restart login from your AI client.',
-        ),
-      );
+    if (missingParams) {
       setLoading(false);
       return;
     }
@@ -191,7 +268,7 @@ export function OAuthConsent({
     return () => {
       cancelled = true;
     };
-  }, [params, t]);
+  }, [params, missingParams]);
 
   const wsHosts = useMemo(() => {
     if (!data) return [];
@@ -233,10 +310,10 @@ export function OAuthConsent({
     );
   }, [bindMode, runMode, wsHosts, selectedHosts]);
 
+  const validDays = Number.isInteger(Number(days)) && Number(days) >= 1 && Number(days) <= 365;
   const canApprove = bindMode === 'existing' ? Boolean(existingKey) :
     selectedResourceCount > 0 && !hasUnverifiedUnattendedHost
-      && (selectedHosts.length === 0 || hostTools.length > 0)
-      && Number.isInteger(Number(days)) && Number(days) >= 1 && Number(days) <= 365;
+      && (selectedHosts.length === 0 || hostTools.length > 0) && validDays;
 
   async function submitDecision(approved: boolean) {
     if (!data || submitting || (approved && !canApprove)) return;
@@ -275,10 +352,12 @@ export function OAuthConsent({
             })),
             github_grants: Object.entries(githubGrants).map(([account_id, preset]) => ({
               account_id,
-              permission_preset: preset === 'read_write' ? 'custom' : preset,
+              // GitHub's legacy "approval" policy only blocks high-risk DELETEs.
+              // A dedicated OAuth grant must never silently enable other DELETEs.
+              permission_preset: preset === 'read_write' ? 'custom' : 'read',
               allow_read: true,
-              allow_write: preset !== 'read',
-              allow_delete: preset === 'delete_approval' ? 'approval' : 'deny',
+              allow_write: preset === 'read_write',
+              allow_delete: 'deny',
               repo_allowlist: [],
             })),
             guardrails,
@@ -299,468 +378,459 @@ export function OAuthConsent({
     }
   }
 
+  const client = data?.client;
+  const keyScopes = existingKey?.scopes.filter(permits) ?? [];
+  const keyHosts = existingKey && keyScopes.some((s) => !s.startsWith('cloud.') && !s.startsWith('github.'))
+    ? data?.overview.hosts.filter((h) => existingKey.host_ids.includes(h.id)).map((h) => h.name)
+    : [];
+  const keyClouds = effectiveAccounts(existingKey?.cloud_grants ?? [], keyScopes, 'cloud');
+  const keyGitHub = effectiveAccounts(existingKey?.github_grants ?? [], keyScopes, 'github');
+  const accessLabel = (read: boolean, write: boolean) =>
+    !write ? t('只读', 'Read only') : read ? t('读写', 'Read/write') : t('仅写入', 'Write only');
+  const githubDeleteLabel = (policy: GuardrailVal) => {
+    if (policy === 'deny') return t('禁止 DELETE', 'DELETE blocked');
+    if (policy === 'approval') return t(
+      '仅拦截高危 DELETE，其他 DELETE 可直接执行',
+      'High-risk DELETE requests are blocked. Other DELETE requests can run directly.',
+    );
+    return t('允许 DELETE', 'DELETE allowed');
+  };
+  const runLabel = (mode: 'manual' | 'unattended') => mode === 'manual'
+    ? t('仅手动解锁时运行', 'Only when the vault is unlocked')
+    : t('后台独立运行', 'Unattended');
+  const hostCount = selectedHosts.length;
+  const cloudCount = Object.keys(cloudGrants).length;
+  const githubCount = Object.keys(githubGrants).length;
+  const clearHosts = hostCount > 0 && (hostCount === wsHosts.length || !hostTools.length);
+  const resourceSummary = (hosts: number, clouds: number, github: number) => t(
+    `主机 ${hosts} · 云账户 ${clouds} · GitHub ${github}`,
+    `Hosts ${hosts} · Cloud ${clouds} · GitHub ${github}`,
+  );
+
   return (
-    <div className="oauth-consent-page">
-      <header className="oauth-consent-header">
+    <div className="oc-page" lang={zh ? 'zh' : 'en'}>
+      <header className="oc-header">
         <Brand />
-        <div className="ui-inline-md">
-          {username && <span className="ac-mono-chip">{username}</span>}
-          <ThemeLangSwitcher />
-          <Button size="sm" variant="ghost" onClick={onExitToConsole}>
-            {t('进入控制台', 'Open Console')}
+        <div>
+          <Button size="sm" variant="ghost" disabled={submitting} onClick={onExitToConsole}>
+            {t('进入控制台', 'Console')} <ArrowUpRight size={14} />
           </Button>
+          <ThemeLangSwitcher compact />
         </div>
       </header>
 
-      <main className="oauth-consent-main">
-        <section className="oauth-consent-card">
-          {loading ? (
-            <div style={{ padding: 24 }}>
-              <Skeleton rows={5} />
+      <main className="oc-main">
+        {loading ? (
+          <div className="oc-panel oc-state" role="status" aria-label={t('验证授权请求', 'Checking request')}>
+            <Skeleton rows={5} />
+          </div>
+        ) : !data || !client ? (
+          <section className="oc-panel oc-state">
+            <h1><XCircle size={20} /> {t('无法验证授权请求', 'Invalid authorization request')}</h1>
+            <ErrorBanner message={missingParams ? t(
+              '缺少 client_id 或 redirect_uri，请从 AI 客户端重新发起连接。',
+              'Missing client_id or redirect_uri. Restart the connection from your AI client.',
+            ) : error} />
+            <Button onClick={onExitToConsole}>{t('返回 OpsLink 面板', 'Back to OpsLink')}</Button>
+          </section>
+        ) : (
+          <>
+            <div className="oc-heading">
+              <h1>
+                {t(
+                  `授权「${client.client_name}」访问 OpsLink MCP`,
+                  `Authorize "${client.client_name}" for OpsLink MCP`,
+                )}
+              </h1>
+              <p>{t('核对回调地址和请求范围，只授予客户端所需的权限。', 'Check the redirect URI and scope. Grant only the access this client needs.')}</p>
             </div>
-          ) : !data ? (
-            <div style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <div className="ui-inline-md">
-                <XCircle size={20} className="ui-text-danger" />
-                <h1 style={{ margin: 0, fontSize: 'var(--font-lg)' }}>
-                  {t('无法验证授权请求', 'Invalid Authorization Request')}
-                </h1>
-              </div>
-              <ErrorBanner message={error} />
-              <div>
-                <Button variant="secondary" onClick={onExitToConsole}>
-                  {t('返回 OpsLink 面板', 'Back to OpsLink')}
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="oauth-consent-hero">
-                <div className="oauth-consent-brand-icon">
-                  <Bot size={22} />
+            <div className="oc-columns">
+              <aside className="oc-request">
+                <div className="oc-line">
+                  <h2>{t('OAuth 2.1 授权请求', 'OAuth 2.1 request')}</h2>
+                  {client.pkce_enabled && <span className="oc-pkce"><ShieldCheck size={14} />PKCE S256</span>}
                 </div>
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div className="ui-inline-md" style={{ flexWrap: 'wrap' }}>
-                    <h1 style={{ margin: 0, fontSize: 'var(--font-lg)', fontWeight: 700 }}>
-                      {t(
-                        `授权「${data.client.client_name}」访问 OpsLink MCP`,
-                        `Authorize "${data.client.client_name}" for OpsLink MCP`,
-                      )}
-                    </h1>
-                    <StatusBadge
-                      tone="info"
-                      dot={false}
-                      label={BRAND_LABEL[data.client.brand] || 'MCP Client'}
-                    />
-                    {data.client.pkce_enabled && (
-                      <StatusBadge tone="success" dot={false} label="PKCE S256" />
-                    )}
+                <dl>
+                  {username && (
+                    <div>
+                      <dt>{t('当前账号', 'Signed in as')}</dt>
+                      <dd><UserRound size={14} /> <bdi>{username}</bdi></dd>
+                    </div>
+                  )}
+                  <div>
+                    <dt>{t('客户端类型（推测）', 'Detected client type')}</dt>
+                    <dd>{BRAND_LABEL[client.brand] || 'MCP Client'}</dd>
                   </div>
-                  <p className="ac-subtitle" style={{ marginTop: 4 }}>
-                    {t(
-                      '请核对回调地址和请求范围。可在「授权中心」撤销授权，密钥轮换或更改权限后需要重新授权。',
-                      'Review the redirect and requested scope. Revoke access in Access Center. Rotating the key or changing permissions requires new consent.',
-                    )}
-                  </p>
-                </div>
-              </div>
+                  <div>
+                    <dt>{t('回调地址', 'Redirect URI')}</dt>
+                    <dd><code dir="ltr">{client.redirect_uri}</code></dd>
+                  </div>
+                  <div>
+                    <dt>{t('目标 MCP 资源', 'MCP resource')}</dt>
+                    <dd><code dir="ltr">{client.resource}</code></dd>
+                  </div>
+                  <div>
+                    <dt>{t('请求范围', 'Requested scope')}</dt>
+                    <dd><code dir="ltr">{client.requested_scope}</code></dd>
+                  </div>
+                  <div>
+                    <dt>{t('注册方式 / 客户端 ID', 'Registration / Client ID')}</dt>
+                    <dd><code dir="ltr">{client.registration_source.toUpperCase()} · {client.client_id}</code></dd>
+                  </div>
+                </dl>
+                <p>{t(
+                  '可在授权中心撤销连接。轮换密钥或更改权限后需重新授权。',
+                  'Revoke access in Access Center. Key rotation or permission changes require new consent.',
+                )}</p>
+              </aside>
 
-              <div className="oauth-consent-meta">
-                <div>
-                  <span>{t('回调地址 (Redirect URI)', 'Redirect URI')}</span>
-                  <code dir="ltr">{data.client.redirect_uri}</code>
-                </div>
-                <div>
-                  <span>{t('目标 MCP 资源', 'MCP Resource')}</span>
-                  <code dir="ltr">{data.client.resource}</code>
-                  <span>{t('请求范围', 'Requested scope')}</span>
-                  <code dir="ltr">{data.client.requested_scope}</code>
-                </div>
-                <div>
-                  <span>{t('注册方式 / Client ID', 'Registration / Client ID')}</span>
-                  <code dir="ltr">
-                    {data.client.registration_source.toUpperCase()} · {data.client.client_id}
-                  </code>
-                </div>
-              </div>
+              <div className="oc-panel">
+                <fieldset disabled={submitting}>
+                  <div className="oc-switch" role="group" aria-label={t('授权方式', 'Access method')}>
+                    <button
+                      type="button"
+                      aria-pressed={bindMode === 'new'}
+                      onClick={() => {
+                        setExistingKeyId('');
+                        setBindMode('new');
+                      }}
+                    >
+                      <ShieldCheck size={15} />{t('新建专属授权', 'Dedicated access')}
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={bindMode === 'existing'}
+                      disabled={!activeClientKeys.length}
+                      onClick={() => setBindMode('existing')}
+                    >
+                      <KeyRound size={15} />
+                      {t('复用已有密钥', 'Existing key')} ({activeClientKeys.length})
+                    </button>
+                  </div>
 
-              {error && (
-                <div style={{ padding: '0 20px' }}>
-                  <ErrorBanner message={error} onDismiss={() => setError('')} />
-                </div>
-              )}
-
-              <div className="oauth-consent-body">
-                {/* Binding mode toggle */}
-                <div className="ac-segmented" role="tablist">
-                  <button
-                    type="button"
-                    aria-pressed={bindMode === 'new'}
-                    onClick={() => setBindMode('new')}
-                  >
-                    <ShieldCheck size={14} />
-                    {t('新建专属授权（推荐）', 'Create dedicated access (Recommended)')}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={bindMode === 'existing'}
-                    disabled={activeClientKeys.length === 0}
-                    onClick={() => setBindMode('existing')}
-                  >
-                    <KeyRound size={14} />
-                    {t(`复用已有密钥 (${activeClientKeys.length})`, `Use existing key (${activeClientKeys.length})`)}
-                  </button>
-                </div>
-
-                {bindMode === 'existing' ? (
-                  <FormField
-                    label={t('选择已有客户端密钥', 'Select an existing Access Key')}
-                    hint={t(
-                      '仅授予所选密钥与请求范围重合的权限。密钥的护栏和运行模式继续生效。',
-                      'Only permissions shared by the key and requested scope are granted. Guardrails and run mode remain in effect.',
-                    )}
-                  >
-                    <Select value={existingKeyId} onChange={(e) => setExistingKeyId(e.target.value)}>
-                      <option value="">{t('请选择密钥', 'Select a key')}</option>
-                      {activeClientKeys.map((k) => (
-                        <option key={k.id} value={k.id}>
-                          {k.name} ({k.hint}… · {k.run_mode === 'unattended' ? t('后台独立', 'Unattended') : t('仅解锁', 'Manual')} ·{' '}
-                          {k.authorized_host_count}H / {k.authorized_cloud_count}C / {k.authorized_github_count || 0}GH)
-                        </option>
-                      ))}
-                    </Select>
-                    {existingKey && (
-                      <div style={{ overflowWrap: 'anywhere' }}>
-                        <strong>{existingKey.workspace_name}</strong>
-                        <p>{existingKey.scopes.filter(permits).join(', ')}</p>
-                        {existingKey.scopes.some((s) => permits(s) && !s.startsWith('cloud.') && !s.startsWith('github.')) &&
-                          <p>{data.overview.hosts.filter((h) => existingKey.host_ids.includes(h.id)).map((h) => h.name).join(', ')}</p>}
-                        {permits('cloud.read') && <p>{data.overview.cloud_accounts.filter((c) => existingKey.cloud_grants.some((g) => g.account_id === c.account_id)).map((c) => c.name).join(', ')}</p>}
-                        {permits('github.read') && <p>{data.overview.github_accounts?.filter((g) => existingKey.github_grants.some((x) => x.account_id === g.account_id)).map((g) => g.label).join(', ')}</p>}
-                      </div>
-                    )}
-                  </FormField>
-                ) : (
-                  <div className="oauth-consent-form">
-                    <div className="ac-form-grid">
-                      <FormField label={t('授权名称', 'Authorization name')} required>
-                        <Input
-                          value={keyName}
-                          maxLength={100}
-                          onChange={(e) => setKeyName(e.target.value)}
-                          placeholder="ChatGPT · MCP"
-                        />
-                      </FormField>
-                      <FormField label={t('作用域空间', 'Workspace scope')}>
-                        <Select
-                          aria-label={t('作用域空间', 'Workspace scope')}
-                          value={workspaceId}
-                          onChange={(e) => {
-                            setWorkspaceId(e.target.value);
-                            setSelectedHosts([]);
-                            setCloudGrants({});
-                            setGithubGrants({});
-                            setHostPreset('readonly');
-                          }}
-                        >
-                          {data.overview.workspaces.map((w) => (
-                            <option key={w.id} value={w.id}>
-                              {w.kind === 'personal' ? t('个人空间 · ', 'Personal · ') : `${w.organization} / `}
-                              {w.name}
+                  {bindMode === 'existing' ? (
+                    <section>
+                      <FormField
+                        htmlFor="oc-existing"
+                        label={t('选择已有客户端密钥', 'Select an existing access key')}
+                        hint={t(
+                          '仅授予密钥与请求范围重合的权限，沿用密钥的运行模式和护栏。',
+                          'Only permissions shared by the key and requested scope apply. Run mode and guardrails stay in effect.',
+                        )}
+                      >
+                        <Select id="oc-existing" value={existingKeyId} onChange={(e) => setExistingKeyId(e.target.value)}>
+                          <option value="">{t('请选择密钥', 'Select a key')}</option>
+                          {activeClientKeys.map((k) => (
+                            <option key={k.id} value={k.id}>
+                              {k.name} ({k.hint}… · {runLabel(k.run_mode)} · {k.workspace_name})
                             </option>
                           ))}
                         </Select>
                       </FormField>
-                      <FormField label={t('运行模式', 'Run mode')}>
-                        <Select
-                          value={runMode}
-                          onChange={(e) => setRunMode(e.target.value as 'unattended' | 'manual')}
-                        >
-                          <option value="unattended" disabled={!data.overview.unattended.ready}>
-                            {t('后台独立运行（锁库/重启后仍可用）', 'Unattended (works when vault locked)')}
-                            {!data.overview.unattended.ready ? ` · ${t('未就绪', 'Not configured')}` : ''}
-                          </option>
-                          <option value="manual">
-                            {t('仅手动解锁时运行', 'Manual (vault must be unlocked)')}
-                          </option>
-                        </Select>
-                      </FormField>
-                      <FormField label={t('授权有效期（天）', 'Validity (days)')}>
-                        <Input
-                          type="number"
-                          min={1}
-                          max={365}
-                          value={days}
-                          onChange={(e) => setDays(e.target.value)}
-                        />
-                      </FormField>
-                    </div>
-
-                    {/* Hosts */}
-                    <div className="oauth-consent-section">
-                      <div className="ui-flex-between" style={{ gap: 8, flexWrap: 'wrap' }}>
-                        <strong className="ui-inline">
-                          <Server size={14} />
-                          {t(`主机访问 (${selectedHosts.length}/${wsHosts.length})`, `Hosts (${selectedHosts.length}/${wsHosts.length})`)}
-                        </strong>
-                        <div className="ui-inline-md">
-                          <Select
-                            selectSize="sm"
-                            aria-label={t('主机权限预设', 'Host permission preset')}
-                            value={hostPreset}
-                            onChange={(e) => setHostPreset(e.target.value as HostPreset)}
-                            className="ui-w-auto"
-                          >
-                            <option value="readonly">{t('只读监控', 'Read-only')}</option>
-                            <option value="standard">{t('标准运维', 'Standard Ops')}</option>
-                            <option value="full">{t('完整执行', 'Full Execution')}</option>
-                          </Select>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            disabled={!hostTools.length && !selectedHosts.length}
-                            onClick={() =>
-                              setSelectedHosts(
-                                selectedHosts.length === wsHosts.length ? [] : wsHosts.map((h) => h.id),
-                              )
-                            }
-                          >
-                            {selectedHosts.length === wsHosts.length ? t('全不选', 'Clear') : t('全选', 'Select all')}
-                          </Button>
-                        </div>
-                      </div>
-                      <small className="ui-text-muted" style={{ overflowWrap: 'anywhere' }}>
-                        {hostTools.length > 0
-                          ? t('此预设允许的工具', 'Allowed tools') + ' · ' + hostTools.join(', ')
-                          : t('此预设与请求范围没有共同工具', 'No tools in this preset match the requested scope')}
-                      </small>
-                      {wsHosts.length === 0 ? (
-                        <small className="ui-text-muted">{t('该空间暂无主机', 'No hosts in this workspace')}</small>
-                      ) : (
-                        <div className="oauth-consent-checklist">
-                          {wsHosts.map((h) => {
-                            const checked = selectedHosts.includes(h.id);
-                            return (
-                              <label key={h.id} className="oauth-consent-checkitem">
-                                <input
-                                  type="checkbox"
-                                  disabled={!hostTools.length && !checked}
-                                  checked={checked}
-                                  onChange={(e) => {
-                                    setSelectedHosts((prev) =>
-                                      e.target.checked ? [...prev, h.id] : prev.filter((id) => id !== h.id),
-                                    );
-                                  }}
-                                />
-                                <span className="truncate" style={{ fontWeight: 600 }}>
-                                  {h.name}
-                                </span>
-                                <small className="ui-text-muted truncate">{h.hostname}</small>
-                                <StatusBadge
-                                  tone={h.fingerprint_status === 'verified' ? 'success' : 'warning'}
-                                  dot={false}
-                                  label={h.fingerprint_status === 'verified' ? t('已验指纹', 'Verified') : t('未验指纹', 'Unverified')}
-                                />
-                              </label>
-                            );
-                          })}
-                        </div>
-                      )}
-                      {hasUnverifiedUnattendedHost && (
-                        <div className="ui-inline" style={{ fontSize: 'var(--font-xs)', color: 'var(--color-warning)' }}>
-                          <AlertTriangle size={13} />
-                          {t(
-                            '后台独立运行模式需要已确认 SSH 指纹；未确认主机请先在主机页验证或切回「仅手动解锁」。',
-                            'Unattended mode requires verified SSH fingerprints. Verify unverified hosts first or use Manual mode.',
+                      {existingKey && (
+                        <>
+                          <dl className="oc-key" aria-live="polite">
+                            <div><dt>{t('密钥', 'Key')}</dt><dd><bdi>{existingKey.name}</bdi> <code>({existingKey.hint}…)</code></dd></div>
+                            <div><dt>{t('工作空间', 'Workspace')}</dt><dd>{existingKey.workspace_name}</dd></div>
+                            <div><dt>{t('运行模式', 'Run mode')}</dt><dd>{runLabel(existingKey.run_mode)}</dd></div>
+                            <div><dt>{t('授权范围', 'Granted scopes')}</dt><dd><code>{keyScopes.join(', ')}</code></dd></div>
+                            {!!keyHosts?.length && <div><dt>{t('主机', 'Hosts')}</dt><dd>{keyHosts.join(', ')}</dd></div>}
+                            {keyClouds.map(({ grant, read, write }) => (
+                              <div key={'cloud-' + grant.account_id}>
+                                <dt>{t('云账户', 'Cloud account')}</dt>
+                                <dd>
+                                  <bdi>{data.overview.cloud_accounts.find((c) => c.account_id === grant.account_id)?.name || grant.account_id}</bdi>
+                                  {' · '}{accessLabel(read, write)}
+                                </dd>
+                              </div>
+                            ))}
+                            {keyGitHub.map(({ grant, read, write }) => (
+                              <div key={'github-' + grant.account_id}>
+                                <dt>{t('GitHub 账户', 'GitHub account')}</dt>
+                                <dd>
+                                  <bdi>{data.overview.github_accounts?.find((g) => g.account_id === grant.account_id)?.label || grant.account_id}</bdi>
+                                  {' · '}{accessLabel(read, write)}
+                                  {write && ' · ' + githubDeleteLabel(grant.allow_delete)}
+                                  <p>{grant.repo_allowlist?.length ? grant.repo_allowlist.join(', ') : t('所有可访问仓库', 'All accessible repositories')}</p>
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+                          {existingKey.direct && (
+                            <p className="oc-caution"><AlertTriangle size={14} />{t('此密钥已启用直接执行。', 'Direct execution is enabled for this key.')}</p>
                           )}
-                        </div>
+                        </>
                       )}
-                    </div>
+                    </section>
+                  ) : (
+                    <>
+                      <section className="oc-grid">
+                        <FormField htmlFor="oc-name" label={t('授权名称', 'Authorization name')}>
+                          <Input
+                            id="oc-name"
+                            value={keyName}
+                            maxLength={100}
+                            onChange={(e) => setKeyName(e.target.value)}
+                            placeholder={client.client_name + ' · MCP'}
+                          />
+                        </FormField>
+                        <FormField htmlFor="oc-workspace" label={t('作用域空间', 'Workspace scope')}>
+                          <Select
+                            id="oc-workspace"
+                            value={workspaceId}
+                            onChange={(e) => {
+                              setWorkspaceId(e.target.value);
+                              setSelectedHosts([]);
+                              setCloudGrants({});
+                              setGithubGrants({});
+                              setHostPreset('readonly');
+                            }}
+                          >
+                            {data.overview.workspaces.map((w) => (
+                              <option key={w.id} value={w.id}>
+                                {w.kind === 'personal' ? t('个人空间 · ', 'Personal · ') : w.organization + ' / '}
+                                {w.name}
+                              </option>
+                            ))}
+                          </Select>
+                        </FormField>
+                        <FormField htmlFor="oc-mode" label={t('运行模式', 'Run mode')}>
+                          <Select
+                            id="oc-mode"
+                            value={runMode}
+                            onChange={(e) => setRunMode(e.target.value as 'unattended' | 'manual')}
+                          >
+                            <option value="manual">{runLabel('manual')}</option>
+                            <option value="unattended" disabled={!data.overview.unattended.ready}>
+                              {runLabel('unattended')}
+                              {!data.overview.unattended.ready ? t(' · 未就绪', ' · Not configured') : ''}
+                            </option>
+                          </Select>
+                        </FormField>
+                        <FormField
+                          htmlFor="oc-days"
+                          label={t('授权有效期（天）', 'Validity (days)')}
+                          error={!validDays && t('请输入 1 到 365 之间的整数', 'Enter a whole number from 1 to 365')}
+                        >
+                          <Input
+                            id="oc-days"
+                            type="number"
+                            min={1}
+                            max={365}
+                            value={days}
+                            invalid={!validDays}
+                            onChange={(e) => setDays(e.target.value)}
+                          />
+                        </FormField>
+                        {runMode === 'unattended' && (
+                          <p className="oc-caution">
+                            <AlertTriangle size={14} />
+                            {t('后台独立运行允许客户端在锁库或重启后继续访问。', 'Unattended access continues after vault lock or restart.')}
+                          </p>
+                        )}
+                      </section>
 
-                    {/* Cloud Accounts */}
-                    {canSelectCloud && wsClouds.length > 0 && (
-                      <div className="oauth-consent-section">
-                        <strong className="ui-inline">
-                          <Cloud size={14} />
-                          {t(`云账户 (${Object.keys(cloudGrants).length}/${wsClouds.length})`, `Cloud accounts (${Object.keys(cloudGrants).length}/${wsClouds.length})`)}
-                        </strong>
-                        <div className="oauth-consent-checklist">
-                          {wsClouds.map((c) => {
-                            const preset = cloudGrants[c.account_id];
-                            return (
-                              <div key={c.account_id} className="oauth-consent-checkitem">
-                                <input
-                                  type="checkbox"
-                                  aria-label={c.name}
-                                  checked={Boolean(preset)}
-                                  onChange={(e) => {
-                                    setCloudGrants((prev) => {
-                                      const next = { ...prev };
-                                      if (e.target.checked) next[c.account_id] = 'read';
-                                      else delete next[c.account_id];
-                                      return next;
-                                    });
-                                  }}
-                                />
-                                <span className="truncate" style={{ fontWeight: 600 }}>
-                                  {c.name}
-                                </span>
-                                <small className="ui-text-muted">{c.provider}</small>
-                                {preset && (
-                                  <Select
-                                    selectSize="sm"
-                                    value={preset}
-                                    onChange={(e) =>
-                                      setCloudGrants((prev) => ({
-                                        ...prev,
-                                        [c.account_id]: e.target.value as CloudPreset,
-                                      }))
-                                    }
-                                    className="ui-w-auto"
-                                  >
-                                    <option value="read">{t('只读', 'Read')}</option>
-                                    {permits('cloud.write') && c.visible_in_workspaces.some((v) => v.workspace_id === workspaceId && v.allow_write) && (
-                                      <>
-                                        <option value="read_write">{t('读写，禁止删除', 'Read/write, no delete')}</option>
-                                        <option value="delete_approval">{t('读写，删除需审批', 'Read/write, approval for delete')}</option>
-                                      </>
-                                    )}
-                                  </Select>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* GitHub Accounts */}
-                    {githubAccounts.length > 0 && (
-                      <div className="oauth-consent-section">
-                        <strong className="ui-inline">
-                          <GitBranch size={14} />
-                          {t(`GitHub 账户 (${Object.keys(githubGrants).length}/${githubAccounts.length})`, `GitHub accounts (${Object.keys(githubGrants).length}/${githubAccounts.length})`)}
-                        </strong>
-                        <div className="oauth-consent-checklist">
-                          <small>{t('仅在个人空间授权。所选账户的所有可访问仓库均在范围内。', 'Personal workspace only. Includes all repositories accessible to each selected account.')}</small>
-                          {githubAccounts.map((g) => {
-                            const preset = githubGrants[g.account_id];
-                            return (
-                              <div key={g.account_id} className="oauth-consent-checkitem">
-                                <input
-                                  type="checkbox"
-                                  aria-label={g.label}
-                                  checked={Boolean(preset)}
-                                  onChange={(e) => {
-                                    setGithubGrants((prev) => {
-                                      const next = { ...prev };
-                                      if (e.target.checked) next[g.account_id] = 'read';
-                                      else delete next[g.account_id];
-                                      return next;
-                                    });
-                                  }}
-                                />
-                                <span className="truncate" style={{ fontWeight: 600 }}>
-                                  {g.label}
-                                </span>
-                                {g.github_login && <small className="ui-text-muted">@{g.github_login}</small>}
-                                {preset && (
-                                  <Select
-                                    selectSize="sm"
-                                    value={preset}
-                                    onChange={(e) =>
-                                      setGithubGrants((prev) => ({
-                                        ...prev,
-                                        [g.account_id]: e.target.value as CloudPreset,
-                                      }))
-                                    }
-                                    className="ui-w-auto"
-                                  >
-                                    <option value="read">{t('只读', 'Read')}</option>
-                                    {permits('github.write') && (
-                                      <>
-                                        <option value="read_write">{t('读写，禁止删除', 'Read/write, no delete')}</option>
-                                        <option value="delete_approval">{t('读写，删除需审批', 'Read/write, approval for delete')}</option>
-                                      </>
-                                    )}
-                                  </Select>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* High-risk Guardrails */}
-                    <div className="oauth-consent-section">
-                      <strong className="ui-inline">
-                        <ShieldAlert size={14} />
-                        {t('高危操作护栏', 'High-risk Guardrails')}
-                      </strong>
-                      <div className="ac-form-grid">
-                        {(
-                          [
-                            ['dangerous_shell', t('危险 Shell 命令', 'Dangerous shell')],
-                            ['force_container', t('强删/停止容器', 'Force container ops')],
-                            ['delete_cloud', t('删除云/GitHub资源', 'Delete cloud/GitHub')],
-                          ] as const
-                        ).map(([field, label]) => (
-                          <FormField key={field} label={label}>
+                      <section>
+                        <div className="oc-line">
+                          <h2><Server size={16} />{t('主机访问', 'Hosts')} <small>{hostCount} / {wsHosts.length}</small></h2>
+                          <div>
                             <Select
                               selectSize="sm"
-                              value={guardrails[field]}
-                              onChange={(e) =>
-                                setGuardrails((p) => ({
-                                  ...p,
-                                  [field]: e.target.value as GuardrailVal,
-                                }))
-                              }
+                              aria-label={t('主机权限预设', 'Host permission preset')}
+                              value={hostPreset}
+                              onChange={(e) => setHostPreset(e.target.value as HostPreset)}
                             >
-                              <option value="approval">{t('OpsLink 面板审批', 'Require approval')}</option>
-                              <option value="deny">{t('禁止执行', 'Deny')}</option>
-                              <option value="allow">{t('直接放行', 'Allow')}</option>
+                              <option value="readonly">{t('只读监控', 'Read-only')}</option>
+                              <option value="standard">{t('标准运维', 'Standard Ops')}</option>
+                              <option value="full">{t('完整执行', 'Full Execution')}</option>
                             </Select>
-                          </FormField>
-                        ))}
-                      </div>
+                            {wsHosts.length > 0 && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!hostTools.length && !hostCount}
+                                onClick={() => setSelectedHosts(clearHosts ? [] : wsHosts.map((h) => h.id))}
+                              >
+                                {clearHosts ? t('全不选', 'Clear') : t('全选', 'Select all')}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                        {!wsHosts.length ? (
+                          <p>{t('该空间暂无主机', 'No hosts in this workspace')}</p>
+                        ) : (
+                          <>
+                            {hostTools.length > 0 ? (
+                              <details className="oc-tools">
+                                <summary>
+                                  <ChevronRight size={14} />
+                                  {t('此预设允许的工具', 'Allowed tools')} ({hostTools.length})
+                                </summary>
+                                <code>{hostTools.join(', ')}</code>
+                              </details>
+                            ) : (
+                              <p>{t('此预设与请求范围没有共同工具', 'No tools in this preset match the requested scope')}</p>
+                            )}
+                            <div className="oc-list">
+                              {wsHosts.map((h) => {
+                                const checked = selectedHosts.includes(h.id);
+                                return (
+                                  <label key={h.id} className="oc-row">
+                                    <input
+                                      type="checkbox"
+                                      disabled={!hostTools.length && !checked}
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        const next = e.target.checked;
+                                        setSelectedHosts((prev) => next ? [...prev, h.id] : prev.filter((id) => id !== h.id));
+                                      }}
+                                    />
+                                    <span>
+                                      <bdi>{h.name}</bdi>
+                                      <small dir="ltr">{h.hostname}:{h.port}</small>
+                                    </span>
+                                    <small data-fingerprint={h.fingerprint_status}>
+                                      {h.fingerprint_status === 'verified' ? t('已验指纹', 'Verified')
+                                        : h.fingerprint_status === 'changed' ? t('指纹已变更', 'Key changed')
+                                          : t('未验指纹', 'Unverified')}
+                                    </small>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </>
+                        )}
+                        {hasUnverifiedUnattendedHost && (
+                          <p className="oc-caution" role="alert">
+                            <AlertTriangle size={14} />
+                            {t(
+                              '请先在主机页验证 SSH 指纹，或改为仅手动解锁时运行。',
+                              'Verify SSH fingerprints on the Hosts page or use manual mode.',
+                            )}
+                          </p>
+                        )}
+                      </section>
+
+                      {canSelectCloud && wsClouds.length > 0 && (
+                        <section>
+                          <h2><Cloud size={16} />{t('云账户', 'Cloud accounts')} <small>{cloudCount} / {wsClouds.length}</small></h2>
+                          <div className="oc-list">
+                            {wsClouds.map((c) => (
+                              <AccountRow
+                                provider="cloud"
+                                key={c.account_id}
+                                id={c.account_id}
+                                name={c.name}
+                                detail={c.provider}
+                                writable={permits('cloud.write') && c.visible_in_workspaces.some((v) => v.workspace_id === workspaceId && v.allow_write)}
+                                grants={cloudGrants}
+                                setGrants={setCloudGrants}
+                              />
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      {githubAccounts.length > 0 && (
+                        <section>
+                          <h2><GitBranch size={16} />{t('GitHub 账户', 'GitHub accounts')} <small>{githubCount} / {githubAccounts.length}</small></h2>
+                          <p>{t(
+                            '仅限个人空间。授权包括所选账户可访问的全部仓库。',
+                            'Personal workspace only. Includes every repository the selected accounts can access.',
+                          )}</p>
+                          <div className="oc-list">
+                            {githubAccounts.map((g) => (
+                              <AccountRow
+                                provider="github"
+                                key={g.account_id}
+                                id={g.account_id}
+                                name={g.label}
+                                detail={g.github_login ? '@' + g.github_login : ''}
+                                writable={permits('github.write')}
+                                grants={githubGrants}
+                                setGrants={setGithubGrants}
+                              />
+                            ))}
+                          </div>
+                        </section>
+                      )}
+
+                      <section>
+                        <h2><ShieldAlert size={16} />{t('高危操作护栏', 'High-risk operations')}</h2>
+                        <div className="oc-grid oc-guardrails">
+                          {([
+                            ['dangerous_shell', t('危险 Shell 命令', 'Dangerous shell commands')],
+                            ['force_container', t('强删或停止容器', 'Force remove or stop containers')],
+                            ['delete_cloud', t('高危云资源删除', 'High-risk cloud deletes')],
+                          ] as const).map(([field, label]) => (
+                            <FormField key={field} htmlFor={'oc-' + field} label={label}>
+                              <Select
+                                id={'oc-' + field}
+                                selectSize="sm"
+                                value={guardrails[field]}
+                                onChange={(e) => {
+                                  const value = e.target.value as GuardrailVal;
+                                  setGuardrails((prev) => ({ ...prev, [field]: value }));
+                                }}
+                              >
+                                <option value="approval">{t('面板审批', 'Require approval')}</option>
+                                <option value="deny">{t('禁止执行', 'Deny')}</option>
+                                <option value="allow">{t('直接放行', 'Allow')}</option>
+                              </Select>
+                            </FormField>
+                          ))}
+                        </div>
+                        {Object.values(guardrails).includes('allow') && (
+                          <p className="oc-caution"><AlertTriangle size={14} />
+                            {t('部分高危操作已设为直接放行，请确认权限。', 'Review high-risk operations set to Allow before approving.')}
+                          </p>
+                        )}
+                      </section>
+                    </>
+                  )}
+                </fieldset>
+
+                <footer>
+                  {(bindMode === 'existing' ? keyGitHub.some((a) => a.write) : Object.values(githubGrants).includes('read_write')) && (
+                    <p className="oc-caution oc-github-warning">
+                      <AlertTriangle size={14} />
+                      {t(
+                        'GitHub 写入可直接执行，不受云资源删除护栏控制。',
+                        'GitHub writes can run directly. Cloud deletion rules do not apply to GitHub.',
+                      )}
+                    </p>
+                  )}
+                  {error && <ErrorBanner message={error} onDismiss={() => setError('')} />}
+                  <div className="oc-line">
+                    <p role="status">
+                      {bindMode === 'new'
+                        ? !selectedResourceCount
+                          ? t('请至少选择一项资源', 'Select at least one resource')
+                          : resourceSummary(hostCount, cloudCount, githubCount)
+                        : existingKey
+                          ? t('密钥版本 ', 'Key version ') + existingKey.version
+                          : t('请选择密钥', 'Select a key')}
+                    </p>
+                    <div>
+                      <Button disabled={submitting} onClick={() => void submitDecision(false)}>
+                        {t('拒绝', 'Deny')}
+                      </Button>
+                      <Button
+                        variant="primary"
+                        loading={submitting}
+                        disabled={submitting || !canApprove}
+                        icon={<Check size={15} />}
+                        onClick={() => void submitDecision(true)}
+                      >
+                        {t('批准并授权连接', 'Approve & Authorize')}
+                      </Button>
                     </div>
                   </div>
-                )}
+                </footer>
               </div>
-
-              <footer className="oauth-consent-footer">
-                <div className="ui-inline" style={{ fontSize: 'var(--font-xs)', color: 'var(--text-muted)' }}>
-                  {runMode === 'unattended' && bindMode === 'new' ? <Unlock size={13} /> : <Lock size={13} />}
-                  {bindMode === 'new'
-                    ? t(
-                        `已选 ${selectedHosts.length} 主机 · ${Object.keys(cloudGrants).length} 云 · ${Object.keys(githubGrants).length} GitHub`,
-                        `${selectedHosts.length} hosts · ${Object.keys(cloudGrants).length} clouds · ${Object.keys(githubGrants).length} GitHub`,
-                      )
-                    : t('仅批准所选密钥与请求范围的交集', 'Grant only the intersection with the selected key')}
-                </div>
-                <div className="ui-inline-md">
-                  <Button
-                    variant="secondary"
-                    disabled={submitting}
-                    onClick={() => void submitDecision(false)}
-                  >
-                    {t('拒绝', 'Deny')}
-                  </Button>
-                  <Button
-                    variant="primary"
-                    loading={submitting}
-                    disabled={submitting || !canApprove}
-                    icon={<Check size={15} />}
-                    onClick={() => void submitDecision(true)}
-                  >
-                    {t('批准并授权连接', 'Approve & Authorize')}
-                  </Button>
-                </div>
-              </footer>
-            </>
-          )}
-        </section>
+            </div>
+          </>
+        )}
       </main>
     </div>
   );

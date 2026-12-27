@@ -238,8 +238,9 @@ async function installMocks(page: Page, opts: MockOpts = {}) {
   });
 }
 
-test.describe('OpsLink 3.1.0 Access Center & Entry Convergence', () => {
-  test('desktop 1280px+ three-column layout, batch TOFU save, Dry-Run, and light/dark themes', async ({ page }) => {
+test.describe('OpsLink Access Center', () => {
+  test('desktop key directory and dedicated details, batch TOFU save, Dry-Run, and light/dark themes', async ({ page }) => {
+    const actions = { container_action: ['restart'] };
     const savedCalls: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
     const dryRunCalls: Array<Record<string, unknown>> = [];
     await page.setViewportSize({ width: 1366, height: 860 });
@@ -254,43 +255,39 @@ test.describe('OpsLink 3.1.0 Access Center & Entry Convergence', () => {
       onDryRun: (body) => dryRunCalls.push(body),
     });
 
+    const restricted = buildOverview();
+    restricted.keys[0].actions = actions;
+    await page.route('**/api/v1/access-center/overview', route => route.fulfill({ json: restricted }));
     await page.goto('/');
     await expect(page.locator('header.workbar')).toBeVisible();
     // Navigate via Sidebar -> 授权中心
     await page.locator('aside.rail nav button', { hasText: '授权中心' }).click();
     await expect(page.locator('.ac-shell')).toBeVisible();
 
-    // Verify 3-column layout side-by-side & zero horizontal overflow
-    const listBox = await page.locator('.ac-col--list').boundingBox();
-    const editorBox = await page.locator('.ac-col--editor').boundingBox();
-    const previewBox = await page.locator('.ac-col--preview').boundingBox();
-    expect(listBox && editorBox && previewBox).toBeTruthy();
-    expect(listBox!.x).toBeLessThan(editorBox!.x);
-    expect(editorBox!.x).toBeLessThan(previewBox!.x);
-    expect(listBox!.x + listBox!.width).toBeLessThanOrEqual(editorBox!.x + 2);
-    expect(editorBox!.x + editorBox!.width).toBeLessThanOrEqual(previewBox!.x + 2);
-
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    expect(overflow).toBeLessThanOrEqual(1);
-
-    // Verify both olk_ and ows_ keys appear in unified list with run-mode badges & resource summaries
-    await expect(page.locator('.ac-col--list')).toContainText('Claude Automation');
-    await expect(page.locator('.ac-col--list')).toContainText('Team A CI Key');
-    await expect(page.locator('.ac-col--list')).toContainText('后台独立');
-    await expect(page.locator('.ac-col--list')).toContainText('仅解锁');
-    await expect(page.locator('.ac-col--list')).toContainText('1 主机 · 1 云账户');
-
-    // Verify all 4 sequential cards in center column
-    const cards = page.locator('.ac-col--editor .ac-card');
-    await expect(cards).toHaveCount(4);
-    await expect(page.locator('.ac-col--editor')).toContainText('身份与作用域');
-    await expect(page.locator('.ac-col--editor')).toContainText('运行模式');
-    await expect(page.locator('.ac-col--editor')).toContainText('资源授权矩阵');
-    await expect(page.locator('.ac-col--editor')).toContainText('安全护栏与审批策略');
-
-    // Verify Hosts & Clouds tabs in Card 3
-    await expect(page.locator('.ac-col--editor')).toContainText('已确认');
-    await expect(page.locator('.ac-col--editor')).toContainText('需确认');
+    const directory = page.locator('.ac-col--list');
+    const editor = page.locator('.ac-col--editor');
+    const pane = (name: string) => editor.getByRole('tab', { name: new RegExp(name) }).click();
+    await expect(directory).toBeVisible();
+    await expect(editor).toHaveCount(0);
+    await expect(directory).toContainText('Claude Automation');
+    await expect(directory).toContainText('Team A CI Key');
+    await expect(directory).toContainText('后台独立');
+    await expect(directory).toContainText('仅解锁');
+    await expect(directory.locator('.ac-key-row').first()).toContainText('1 主机');
+    await expect(directory.locator('.ac-key-row').first()).toContainText('1 云账户');
+    await directory.getByRole('button', { name: /Claude Automation/ }).click();
+    await expect(directory).toBeHidden();
+    await expect(editor).toContainText('密钥信息');
+    await expect(editor).toContainText('运行模式');
+    await expect(editor.getByRole('tab', { name: '基本设置' })).toHaveAttribute('aria-selected', 'true');
+    await pane('安全策略');
+    await expect(editor).toContainText('操作审批策略');
+    await pane('资源权限');
+    await expect(editor).toContainText('选择授权资源');
+    await expect(editor).toContainText('已确认');
+    await expect(editor).toContainText('需确认');
+    await expect(editor.locator('.ac-mode-grid')).toHaveCount(0);
+    expect(await editor.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
 
     // Check unverified host h-edge-2 -> triggers dirty badge + batch TOFU confirmation before atomic save
     const edgeRow = page.locator('.ac-resource-row', { hasText: 'edge-us-2' });
@@ -302,7 +299,7 @@ test.describe('OpsLink 3.1.0 Access Center & Entry Convergence', () => {
     await expect(page.locator('.ac-col--editor')).toContainText('Cloudflare Main');
 
     // Click Save -> should open batch TOFU modal for edge-us-2
-    await page.getByRole('button', { name: /原子保存并生效/ }).click();
+    await page.getByRole('button', { name: '保存更改' }).click();
     await expect(page.getByText('批量确认 SSH 主机指纹 (TOFU)')).toBeVisible();
     await expect(page.getByRole('dialog').locator('input').nth(1)).toHaveValue('SHA256:edgeUs2ProbedKey123456');
 
@@ -310,14 +307,18 @@ test.describe('OpsLink 3.1.0 Access Center & Entry Convergence', () => {
     await page.getByRole('button', { name: /确认全部指纹并原子保存/ }).click();
     await expect.poll(() => savedCalls.length).toBe(1);
     expect(savedCalls[0].method).toBe('PUT');
+    expect(savedCalls[0].body.actions).toEqual(actions);
     expect(savedCalls[0].body.confirm_fingerprints).toBeTruthy();
 
-    // Run Dry-Run in right column
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await pane('预览与模拟');
     const preview = page.locator('.ac-col--preview');
-    await expect(preview).toContainText('实时生效预览');
+    await expect(preview).toContainText('已保存的授权');
     await preview.getByRole('button', { name: 'rm -rf /tmp/x' }).click();
     await preview.getByRole('button', { name: /执行|运行|开始测试|模拟测试/ }).click();
     await expect.poll(() => dryRunCalls.length).toBe(1);
+    expect(dryRunCalls[0].draft).toMatchObject({ actions });
+    await expect(preview).toContainText('操作限制');
     await expect(preview).toContainText('触发安全护栏');
 
     // Toggle theme from obsidian (dark) to daylight (light) and verify contrast tokens change
@@ -347,23 +348,158 @@ test.describe('OpsLink 3.1.0 Access Center & Entry Convergence', () => {
     await page.locator('header.workbar button').first().click();
     await expect(page.locator('aside.rail')).toBeVisible();
     await page.locator('aside.rail nav button', { hasText: '授权中心' }).click();
-    await expect(page.locator('.ac-grid')).toHaveAttribute('data-mobile-view', 'list');
+    await expect(page.locator('.ac-col--list')).toBeVisible();
 
     const listOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(listOverflow).toBeLessThanOrEqual(1);
 
     // Click a key to enter detail view
     await page.locator('.ac-key-row', { hasText: 'Claude Automation' }).click();
-    await expect(page.locator('.ac-grid')).toHaveAttribute('data-mobile-view', 'detail');
+    await expect(page.locator('.ac-col--editor')).toBeVisible();
 
     const detailOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(detailOverflow).toBeLessThanOrEqual(1);
 
     // Switch to preview pane on mobile
-    await page.locator('.ac-mobile-subtabs').getByRole('button', { name: /预览与模拟/ }).click();
-    await expect(page.locator('.ac-grid')).toHaveAttribute('data-mobile-pane', 'preview');
+    await page.getByRole('tab', { name: /预览与模拟/ }).click();
     await expect(page.locator('.ac-col--preview')).toBeVisible();
+    for (const width of [320, 375, 768, 1024]) {
+      await page.setViewportSize({ width, height: 812 });
+      for (const name of ['基本设置', '资源权限', '安全策略', '预览与模拟', '接入配置']) {
+        await page.getByRole('tab', { name: new RegExp(name) }).click();
+        const editor = page.locator('.ac-col--editor');
+        expect(await editor.evaluate(el => el.scrollWidth - el.clientWidth), name + ' ' + width).toBeLessThanOrEqual(1);
+      }
+    }
+    await page.getByRole('button', { name: '返回列表' }).click();
+    await expect(page.locator('.ac-key-row').first()).toBeFocused();
     expect(pageErrors).toEqual([]);
+  });
+
+  test('filter reset, keyboard navigation and discarding a draft never issue a grant', async ({ page }) => {
+    const writes: unknown[] = [];
+    await installMocks(page, { onSave: (...args) => writes.push(args) });
+    await page.goto('/');
+    await page.locator('.rail nav').getByRole('button', { name: '授权中心' }).click();
+    const directory = page.locator('.ac-col--list');
+    const first = page.getByRole('tab', { name: /客户端授权/ });
+    await first.press('ArrowRight');
+    await expect(page.getByRole('tab', { name: /OAuth 应用/ })).toBeFocused();
+    await page.keyboard.press('Home');
+    await expect(first).toHaveAttribute('aria-selected', 'true');
+    await directory.getByLabel('按连接方式筛选').selectOption('oauth');
+    await expect(directory).toContainText('无匹配密钥');
+    await directory.getByRole('button', { name: '重置筛选' }).click();
+    await expect(directory.locator('.ac-key-row')).toHaveCount(2);
+    await directory.getByLabel('按工作空间筛选').selectOption('ws-team-a');
+    await expect(directory.locator('.ac-key-row')).toHaveCount(1);
+    await page.getByRole('button', { name: '新建密钥', exact: true }).click();
+    await expect(page.getByLabel('绑定工作空间')).toHaveValue('ws-team-a');
+    await page.getByLabel('密钥名称').fill('review-only');
+    await page.getByRole('tab', { name: /资源权限/ }).click();
+    await expect(page.getByText('edge-us-2')).toHaveCount(0);
+    await page.getByRole('tab', { name: '预览与模拟' }).click();
+    await expect(page.getByLabel('目标主机').locator('option')).toHaveCount(1);
+    await expect(page.locator('.ac-col--preview')).toContainText('草稿权限预览');
+    await page.getByRole('button', { name: '返回列表' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '放弃并切换' }).click();
+    await expect(directory.getByLabel('按工作空间筛选')).toHaveValue('ws-team-a');
+    await expect(directory.locator('.ac-key-row')).toContainText('Team A CI Key');
+    expect(writes).toHaveLength(0);
+  });
+
+  test('filtered bulk edits and workspace changes keep permissions explicit', async ({ page }) => {
+    const runs: Record<string, unknown>[] = [];
+    await installMocks(page, { onDryRun: body => runs.push(body) });
+    const base = buildOverview();
+    await page.route('**/api/v1/access-center/overview', route => route.fulfill({ json: {
+      ...base,
+      github_accounts: [{ id: 'gh', account_id: 'gh', label: 'Ops QA', auth_kind: 'pat', scopes: [], orgs: [], status: 'verified' }],
+    }}));
+    await page.goto('/');
+    await page.locator('.rail nav').getByRole('button', { name: '授权中心' }).click();
+    await page.getByRole('button', { name: '新建密钥', exact: true }).click();
+    const editor = page.locator('.ac-col--editor');
+    await editor.getByLabel('密钥名称').fill('scoped');
+    await editor.getByRole('tab', { name: /资源权限/ }).click();
+    await expect(editor.getByLabel('批量设置角色预设')).toBeDisabled();
+    await editor.getByPlaceholder('搜索资源…').fill('prod');
+    await editor.getByRole('button', { name: /全选/ }).click();
+    await editor.getByLabel('批量设置角色预设').selectOption('full');
+    await editor.getByPlaceholder('搜索资源…').clear();
+    await expect(editor.getByLabel('主机 prod-eu-1 角色预设')).toHaveValue('full');
+    await expect(editor.getByLabel(/edge-us-2/)).not.toBeChecked();
+    await editor.getByLabel(/edge-us-2/).check();
+    await expect(editor.getByLabel('主机 edge-us-2 角色预设')).toHaveValue('readonly');
+    await editor.getByRole('tab', { name: /云账户/ }).click();
+    await editor.getByRole('checkbox', { name: /Cloudflare Main/ }).check();
+    const cloud = editor.getByLabel('云账户 Cloudflare Main 权限预设');
+    await expect(cloud).toHaveValue('read');
+    await cloud.selectOption('custom');
+    await editor.getByLabel(/允许读取/).uncheck();
+    await editor.getByLabel(/允许写入/).check();
+    await expect(editor.getByLabel(/允许读取/)).toBeChecked();
+    await expect(editor.getByLabel(/允许读取/)).toBeDisabled();
+    await editor.getByRole('tab', { name: /GitHub/ }).click();
+    await editor.getByRole('checkbox', { name: /Ops QA/ }).check();
+    await expect(editor.getByLabel('GitHub 账户 Ops QA 权限预设')).toHaveValue('read');
+    await editor.getByRole('tab', { name: '基本设置' }).click();
+    await editor.getByLabel('绑定工作空间').selectOption('ws-team-a');
+    await editor.getByRole('tab', { name: /预览与模拟/ }).click();
+    await editor.getByRole('button', { name: '运行权限模拟' }).click();
+    await expect.poll(() => runs.length).toBe(1);
+    expect(runs[0].draft).toMatchObject({
+      workspace_id: 'ws-team-a', host_ids: [], host_roles: {}, host_tags: [], github_grants: [], cloud_grants: [],
+    });
+  });
+
+  test('a successful issuance followed by a failed refresh retries only the overview', async ({ page }) => {
+    const methods: string[] = [];
+    const opts: MockOpts = { empty: true, onSave: method => { methods.push(method); opts.errorMode = true; } };
+    await installMocks(page, opts);
+    await page.goto('/');
+    await page.locator('.rail nav').getByRole('button', { name: '授权中心' }).click();
+    await page.getByRole('button', { name: '新建密钥', exact: true }).click();
+    await page.getByLabel('密钥名称').fill('Claude Automation');
+    await expect(page.getByRole('button', { name: '创建并签发密钥' })).toBeDisabled();
+    await expect(page.getByRole('radio', { name: /仅手动解锁时运行/ })).toHaveAttribute('aria-checked', 'true');
+    await page.getByRole('button', { name: '选择资源', exact: true }).click();
+    await page.getByLabel(/prod-eu-1/).check();
+    await page.getByRole('button', { name: '创建并签发密钥' }).click();
+    const detail = page.locator('.ac-col--editor');
+    await expect(detail.getByRole('alert')).toContainText('Mock overview failure');
+    await expect(detail.getByRole('button', { name: '创建并签发密钥' })).toHaveCount(0);
+    await expect(detail.getByRole('button', { name: '保存更改' })).toBeDisabled();
+    opts.empty = false;
+    opts.errorMode = false;
+    await detail.getByRole('button', { name: /重试/ }).click();
+    await expect(detail.locator('.ac-key-status')).toHaveText('有效');
+    expect(methods).toEqual(['POST']);
+  });
+
+  test('long English names, pagination and filter reset on a narrow viewport', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('aegis_locale', 'en'));
+    await installMocks(page);
+    const sample = buildOverview();
+    const keys = Array.from({ length: 25 }, (_, i) => ({
+      ...sample.keys[0], id: 'test-' + i, name: 'Client' + i + '-'+ 'x'.repeat(80), workspace_name: 'project-'.repeat(10),
+    }));
+    await page.route('**/api/v1/access-center/overview', route => route.fulfill({ json: { ...sample, keys }}));
+    await page.goto('/');
+    await page.locator('.rail nav').getByRole('button', { name: 'Access Center' }).click();
+    const rows = page.locator('.ac-key-row');
+    await expect(rows).toHaveCount(12);
+    await page.setViewportSize({width: 320, height: 844});
+    await page.getByRole('button', { name: 'Next page' }).click();
+    await expect(rows.first()).toContainText('Client12-');
+    const directory = page.locator('.ac-col--list');
+    await directory.getByPlaceholder(/Search keys/).fill('Client0-');
+    await expect(rows).toHaveCount(1);
+    expect(await directory.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    await rows.first().click();
+    const editor = page.locator('.ac-col--editor');
+    await expect(editor.getByRole('heading', { name: /Client0-/ })).toBeVisible();
+    expect(await editor.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
   });
 
   test('empty state, error state, and Workspaces entry convergence', async ({ page }) => {

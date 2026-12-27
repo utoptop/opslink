@@ -10,11 +10,11 @@ export function Brand({ compact = false }: { compact?: boolean }) {
       <svg aria-hidden="true" width={compact ? 28 : 34} viewBox="0 0 36 36" fill="none">
         <path
           d="m16 3-11 6q-2 1-2 4v10q0 3 2 4l11 6q2 1 4 0l11-6q2-1 2-4V13q0-3-2-4L20 3q-2-1-4 0Z"
-          fill="var(--accent)"
+          fill="var(--brand)"
         />
         <path
           d="M10 13l5 5-5 5m9 0h7"
-          stroke="var(--accent-fg)"
+          stroke="var(--brand-fg)"
           strokeWidth="2.9"
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -54,7 +54,7 @@ export function Sidebar(p: SidebarProps) {
   const counts: Partial<Record<WorkspaceMode, number>> = {
     hosts: p.hosts.length, terminal: p.tabs, approvals: p.pendingApprovals,
   };
-  const mins = p.authStatus.seconds_until_auto_lock;
+  const lockSeconds = p.authStatus.seconds_until_auto_lock;
   return (
     <aside ref={rail} id="app-navigation" className="rail" aria-label={zh ? '侧边栏' : 'Sidebar'}>
       <div className="rail-head">
@@ -79,7 +79,7 @@ export function Sidebar(p: SidebarProps) {
                 >
                   <Icon size={16} aria-hidden="true" />
                   <span className="truncate">{name}</span>
-                  {!!counts[id] && <small>{counts[id]}</small>}
+                  {!!counts[id] && <small data-pending={id === 'approvals'}>{counts[id]}</small>}
                 </button>
               ))}
             </div>
@@ -121,16 +121,16 @@ export function Sidebar(p: SidebarProps) {
         <span className="min-w-0 truncate">
           {p.authStatus.username || t('sidebar.vaultUnlocked')}
           <small>
-            {mins != null
-              ? (zh ? '自动锁定 · ' : 'Lock in ') + Math.ceil(mins / 60) + ' min'
+            {lockSeconds != null
+              ? zh ? `${Math.ceil(lockSeconds / 60)} 分钟后锁定` : `Lock in ${Math.ceil(lockSeconds / 60)} min`
               : t('sidebar.vaultUnlocked')}
           </small>
         </span>
         <button type="button" title={t('nav.lockVault')} onClick={p.onLockVault}>
-          <Lock size={15} />
+          <Lock size={16} />
         </button>
         <button type="button" title={t('nav.logout')} onClick={p.onLogout}>
-          <LogOut size={15} />
+          <LogOut size={16} />
         </button>
       </footer>
     </aside>

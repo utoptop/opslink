@@ -631,23 +631,24 @@ test.describe('OpsLink 3.2.0 Comprehensive Verification', () => {
     await page.keyboard.press('Escape');
     await expect(page.locator('.ui-modal')).toHaveCount(0);
 
-    // Switch to Access Center -> verify 3-column .ac-grid side-by-side layout is completely intact
+    // Access Center loads only the directory until a key is selected.
     await page.locator('aside.rail nav button', { hasText: '授权中心' }).click();
-    await expect(page.locator('.ac-shell')).toBeVisible();
-    // Verify no redundant <h1> inside Access Center content
-    await expect(page.locator('.ac-shell h1')).toHaveCount(0);
-
-    const checkThreeColumns = async () => {
-      const listBox = await page.locator('.ac-col--list').boundingBox();
-      const editorBox = await page.locator('.ac-col--editor').boundingBox();
-      const previewBox = await page.locator('.ac-col--preview').boundingBox();
-      expect(listBox && editorBox && previewBox).toBeTruthy();
-      expect(listBox!.x).toBeLessThan(editorBox!.x);
-      expect(editorBox!.x).toBeLessThan(previewBox!.x);
-      expect(listBox!.x + listBox!.width).toBeLessThanOrEqual(editorBox!.x + 2);
-      expect(editorBox!.x + editorBox!.width).toBeLessThanOrEqual(previewBox!.x + 2);
+    const checkDirectory = async () => {
+      const view = page.locator('.ac-shell');
+      await expect(view.getByRole('heading', { name: '授权中心', exact: true })).toHaveCount(1);
+      await expect(view.locator('.ac-col--list')).toBeVisible();
+      await expect(view.locator('.ac-col--editor')).toHaveCount(0);
+      await expect(view.locator('.ac-col--preview')).toHaveCount(0);
+      await expect(view.locator('.aia-grid')).toHaveCount(0);
+      const list = view.locator('.ac-key-table');
+      await expect(list).toBeVisible();
+      expect(await list.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      await view.locator('.ac-key-row').first().click();
+      await expect(view.locator('.ac-col--list')).toBeHidden();
+      await expect(view.locator('.ac-col--editor .ac-form-grid').first()).toBeVisible();
+      expect(await view.locator('.ac-form-grid').first().evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length)).toBe(2);
     };
-    await checkThreeColumns();
+    await checkDirectory();
 
     // Return to AI Admin -> verify .aia-grid is STILL 2-column after Access Center CSS loaded
     await page.locator('aside.rail nav button', { hasText: 'AI 管理中心' }).click();
@@ -664,10 +665,10 @@ test.describe('OpsLink 3.2.0 Comprehensive Verification', () => {
     const aiOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(aiOverflow).toBeLessThanOrEqual(1);
 
-    // Back to Access Center once more -> verify 3-column layout STILL intact
+    // Back to Access Center once more -> verify the directory and editor layout again
     await page.locator('aside.rail nav button', { hasText: '授权中心' }).click();
     await expect(page.locator('.ac-shell')).toBeVisible();
-    await checkThreeColumns();
+    await checkDirectory();
 
     expect(tracker.nativeDialogs).toEqual([]);
     expect(pageErrors).toEqual([]);

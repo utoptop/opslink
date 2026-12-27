@@ -1006,7 +1006,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const push = useCallback(
     (message: string, tone: ToastTone = 'info') => {
       const id = ++seq.current;
-      setItems((prev) => [...prev.slice(-3), { id, message, tone }]);
+      // Refresh the timeout on a repeated message without covering more of the page.
+      // Each timer dismisses only its own id, even when the same message is pushed again.
+      setItems((prev) => [
+        ...prev.filter((item) => item.message !== message || item.tone !== tone).slice(-3),
+        { id, message, tone },
+      ]);
       window.setTimeout(() => dismiss(id), 4000);
     },
     [dismiss],

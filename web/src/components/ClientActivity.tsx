@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, History, Inbox, ListFilter, ShieldAlert } from 'lucide-react';
+import { useEffect, useId, useState } from 'react';
+import { ArrowLeft, ArrowRight, Check, ChevronDown, Clock3, History, Inbox, ListFilter, Server, ShieldAlert, X } from 'lucide-react';
 import { redactTerminal } from './TerminalContext';
 import { ApiError, request } from '../lib/api';
 import type { Translate } from './clientTemplates';
-import { Button, ConfirmModal, EmptyState, ErrorBanner, Select, Skeleton, StatusBadge } from '../ui';
+import { Button, ConfirmModal, EmptyState, ErrorBanner, SearchInput, Select, Skeleton, StatusBadge } from '../ui';
+import './client-activity.css';
 
 export type Change = {
   id: string;
@@ -36,32 +37,58 @@ type Call = {
 };
 type CallsPage = { calls: Call[]; has_more: boolean };
 type Helpers = { t: Translate; host: (id: string) => string };
-const statusNames: Record<string, string> = {
-  pending: '待审批',
-  pending_approval: '待审批',
-  cancelled: '已取消',
-  timeout: '已超时',
-  queued: '排队中',
-  running: '执行中',
-  success: '成功',
-  ok: '成功',
-  failed: '失败',
-  expired: '已过期',
-  unknown: '待核实',
-  rejected: '已拒绝',
-  locked: '已锁定',
-  denied: '无权限',
-  invalid: '参数无效',
-  limited: '限流',
+const statusNames: Record<string, [string, string]> = {
+  pending: ['待审批', 'Pending approval'],
+  pending_approval: ['待审批', 'Pending approval'],
+  cancelled: ['已取消', 'Cancelled'],
+  timeout: ['已超时', 'Timed out'],
+  queued: ['排队中', 'Queued'],
+  running: ['执行中', 'Running'],
+  success: ['成功', 'Success'],
+  ok: ['成功', 'Success'],
+  failed: ['失败', 'Failed'],
+  expired: ['已过期', 'Expired'],
+  unknown: ['待核实', 'Unconfirmed'],
+  rejected: ['已拒绝', 'Rejected'],
+  locked: ['已锁定', 'Locked'],
+  denied: ['无权限', 'Denied'],
+  invalid: ['参数无效', 'Invalid arguments'],
+  limited: ['限流', 'Rate limited'],
 };
-const format = (s: number) => new Date(s * 1000).toLocaleString();
+
+function stateOf(row: Change) {
+  return (row.status === 'rejected' || row.status === 'expired') && !row.phase
+    ? row.status
+    : row.state || row.status;
+}
+
+function statusName(state: string, t: Translate) {
+  return Object.hasOwn(statusNames, state) ? t(...statusNames[state]) : state;
+}
+
 function Status({ state, t }: { state: string; t: Translate }) {
   const tone = ['success', 'ok'].includes(state)
     ? 'success'
     : ['pending', 'pending_approval', 'queued', 'unknown', 'running'].includes(state)
       ? 'warning'
-      : 'danger';
-  return <StatusBadge tone={tone} label={t(statusNames[state] || state, state)} />;
+      : ['expired', 'cancelled'].includes(state) ? 'neutral' : 'danger';
+  return <StatusBadge className="ac-activity-status" tone={tone} label={statusName(state, t)} />;
+}
+
+const dates: Record<string, Intl.DateTimeFormat> = {
+  zh: new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' }),
+  en: new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium' }),
+};
+const clock = new Intl.DateTimeFormat('en-GB', { timeStyle: 'medium' });
+
+function Timestamp({ seconds, t }: { seconds: number; t: Translate }) {
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return <>—</>;
+  return (
+    <time dateTime={date.toISOString()}>
+      <span>{dates[t('zh', 'en')].format(date)}</span>{' '}<span>{clock.format(date)}</span>
+    </time>
+  );
 }
 
 function safeJSON(value: unknown) {
@@ -110,7 +137,7 @@ function Result({ id, t }: { id: string; t: Translate }) {
   const value = data.result as Record<string, unknown>;
   if (typeof value.stdout !== 'string' && typeof value.stderr !== 'string')
     return (
-      <pre className="ac-activity-pre" dir="ltr">
+      <pre className="ac-activity-pre" dir="ltr" tabIndex={0}>
         {safeJSON(data.result)}
       </pre>
     );
@@ -129,7 +156,7 @@ function Result({ id, t }: { id: string; t: Translate }) {
           text.length > 0 && (
             <div key={stream} className="ac-activity-stream">
               <h4>{stream}</h4>
-              <pre className="ac-activity-pre" dir="ltr">
+              <pre className="ac-activity-pre" dir="ltr" tabIndex={0}>
                 {redactTerminal(text)}
               </pre>
               {!!value[stream + '_truncated'] && (
@@ -140,7 +167,7 @@ function Result({ id, t }: { id: string; t: Translate }) {
       )}
       <details className="ac-activity-details">
         <summary>{t('退出码与执行详情', 'Exit code and details')}</summary>
-        <pre className="ac-activity-pre" dir="ltr">
+        <pre className="ac-activity-pre" dir="ltr" tabIndex={0}>
           {safeJSON(meta)}
         </pre>
       </details>
@@ -167,47 +194,97 @@ export function Approvals({
     kind: 'approve' | 'reject' | 'cancel';
   } | null>(null);
 
-  if (!rows.length) {
-    return (
-      <EmptyState
-        icon={<Inbox size={22} />}
-        title={t('暂无操作请求', 'No requests yet')}
-        description={t('来自外部客户端与 MCP 工具的待审批及历史操作会展示在此处。', 'Pending and recent client API / MCP requests appear here.')}
-      />
-    );
-  }
+  const [query, search] = useState('');
+  const [status, filterStatus] = useState('');
+  const titleId = useId();
+  const resultId = useId();
+  const needle = query.trim().toLowerCase();
+  // Only search the metadata already shown. Never index payloads or remote output.
+  const matches = rows.filter((r) =>
+    (!status || stateOf(r) === status) &&
+    (!needle || [r.key_name, r.tool, host(r.host_id), r.request_id].some((s) => s?.toLowerCase().includes(needle))),
+  );
+  const statuses = new Set(rows.map(stateOf));
+  if (status) statuses.add(status);
+
   return (
-    <div className="ac-activity-stack">
-      {rows.map((r) => {
-        const state =
-          (r.status === 'rejected' || r.status === 'expired') && !r.phase ? r.status : r.state || r.status;
+    <section className="ac-activity ac-activity-stack" aria-labelledby={titleId}>
+      <header className="ac-activity-toolbar">
+        <h2 id={titleId}>
+          {t('近期操作请求', 'Recent requests')}
+          <span className="ac-activity-count" aria-live="polite" aria-atomic="true">
+            {matches.length}{matches.length !== rows.length && ' / ' + rows.length}
+          </span>
+        </h2>
+        {(rows.length > 0 || query || status) && (
+          <div className="ac-activity-filters">
+            <SearchInput
+              value={query}
+              onChange={search}
+              placeholder={t('搜索密钥、工具、主机或请求 ID', 'Search key, tool, host or request ID')}
+            />
+            <Select
+              aria-label={t('筛选请求状态', 'Filter by request status')}
+              value={status}
+              onChange={(e) => filterStatus(e.target.value)}
+            >
+              <option value="">{t('全部状态', 'All statuses')}</option>
+              {[...statuses].map((state) => (
+                <option value={state} key={state}>{statusName(state, t)}</option>
+              ))}
+            </Select>
+          </div>
+        )}
+      </header>
+      {!rows.length ? (
+        <EmptyState
+          icon={<Inbox size={21} />}
+          title={t('暂无操作请求', 'No requests yet')}
+          description={t('客户端与 MCP 工具的待审批及近期操作会显示在这里。', 'Pending and recent client and MCP requests appear here.')}
+        />
+      ) : !matches.length && (
+        <EmptyState
+          title={t('没有符合条件的请求', 'No matching requests')}
+          actions={
+            <Button size="sm" onClick={() => { search(''); filterStatus(''); }}>
+              {t('清除筛选', 'Clear filters')}
+            </Button>
+          }
+        />
+      )}
+      {matches.map((r) => {
+        const state = stateOf(r);
         const pending = state === 'pending' || state === 'pending_approval';
         const preview = pending && r.arguments ? safeJSON(r.arguments) : undefined;
         const masked =
           !!preview && (preview !== JSON.stringify(r.arguments, null, 2) || preview.includes('[REDACTED]'));
+        const mode = r.mode === 'turbo' ? 'Turbo' : r.mode === 'direct'
+          ? t('直控', 'Direct') : t('逐次审批', 'Approval');
+        const canView = ['success', 'failed', 'unknown', 'timeout'].includes(state);
+        const open = expanded === r.id && canView;
+        const target = host(r.host_id);
+        const requestLabel = `${titleId}-${r.id}`;
 
-        const mode =
-          r.mode === 'turbo'
-            ? 'Turbo'
-            : r.mode === 'direct'
-              ? t('直控', 'Direct')
-              : t('逐次审批', 'Approval');
         return (
-          <article className="ac-activity-card" key={r.id} data-pending={pending}>
+          <article className="ac-activity-card" key={r.id} data-pending={pending} aria-labelledby={requestLabel}>
             <header className="ac-activity-head">
-              <h3>{r.key_name}</h3>
-              <code className="ac-mono-chip">{r.tool}</code>
-              <small className="ac-activity-meta">{mode}</small>
+              <h3 id={requestLabel}>
+                <bdi>{r.key_name}</bdi>
+                <code dir="ltr">{r.tool}</code>
+              </h3>
               <Status state={state} t={t} />
-            </header>
-            <p className="ac-activity-meta">
-              {host(r.host_id)} · {format(r.created)} · <code>{r.request_id}</code>
-              {r.svc && t(' · 后台独立运行', ' · Unattended')}
-              {r.queue_ms != null && t(' · 排队 ', ' · Queued ') + r.queue_ms + ' ms'}
-            </p>
-            {state === 'queued' && (
-              <footer className="ac-activity-foot">
+              <div className="ac-activity-meta">
+                {target && <span><Server size={13} aria-hidden="true" /><bdi>{target}</bdi></span>}
+                <span><Clock3 size={13} aria-hidden="true" /><Timestamp seconds={r.created} t={t} /></span>
+                <span>{mode}</span>
+                {r.svc && <span>{t('后台独立运行', 'Unattended')}</span>}
+                {r.queue_ms != null && <span>{t('排队', 'Queued')} {r.queue_ms} ms</span>}
+                <span>{t('请求 ID', 'Request ID')} <code dir="ltr">{r.request_id}</code></span>
+              </div>
+              {state === 'queued' && (
                 <Button
+                  className="ac-activity-action"
+                  aria-describedby={requestLabel}
                   size="sm"
                   variant="danger"
                   disabled={busy}
@@ -215,8 +292,21 @@ export function Approvals({
                 >
                   {t('取消排队', 'Cancel request')}
                 </Button>
-              </footer>
-            )}
+              )}
+              {canView && (
+                <Button
+                  className="ac-activity-action"
+                  aria-describedby={requestLabel}
+                  size="sm"
+                  aria-expanded={open}
+                  aria-controls={open ? resultId : undefined}
+                  onClick={() => show(open ? '' : r.id)}
+                >
+                  {open ? t('隐藏结果', 'Hide result') : t('查看结果', 'View result')}
+                  <ChevronDown size={14} aria-hidden="true" />
+                </Button>
+              )}
+            </header>
             {['unknown', 'timeout'].includes(state) && (
               <ErrorBanner
                 tone="warning"
@@ -226,11 +316,14 @@ export function Approvals({
                 )}
               />
             )}
-            {pending ? (
+            {pending && (
               <>
-                <pre className="ac-activity-pre" dir="ltr">
-                  {preview}
-                </pre>
+                {preview && (
+                  <div className="ac-activity-arguments">
+                    <h4>{t('请求参数', 'Request arguments')}</h4>
+                    <pre className="ac-activity-pre" dir="ltr" tabIndex={0}>{preview}</pre>
+                  </div>
+                )}
                 {r.result_locked && (
                   <ErrorBanner
                     tone="warning"
@@ -248,13 +341,18 @@ export function Approvals({
                 )}
                 <footer className="ac-activity-foot">
                   <small className="ac-activity-hint">
-                    <ShieldAlert size={14} />
-                    {t('核实主机和参数，截止', 'Check host and arguments. Expires')} {format(r.created + 600)}
+                    <ShieldAlert size={15} aria-hidden="true" />
+                    <span>
+                      {t('批准前请核实主机和参数。审批截止', 'Check the host and arguments before approval. Expires')}{' '}
+                      <Timestamp seconds={r.created + 600} t={t} />
+                    </span>
                   </small>
                   <div className="ac-activity-actions">
                     <Button
                       size="sm"
                       variant="danger"
+                      aria-describedby={requestLabel}
+                      icon={<X size={14} aria-hidden="true" />}
                       disabled={busy}
                       onClick={() => setPendingConfirm({ row: r, kind: 'reject' })}
                     >
@@ -263,6 +361,8 @@ export function Approvals({
                     <Button
                       size="sm"
                       variant="primary"
+                      aria-describedby={requestLabel}
+                      icon={<Check size={14} aria-hidden="true" />}
                       disabled={busy || !r.arguments || masked}
                       onClick={() => setPendingConfirm({ row: r, kind: 'approve' })}
                     >
@@ -271,28 +371,17 @@ export function Approvals({
                   </div>
                 </footer>
               </>
-            ) : (
-              ['success', 'failed', 'unknown', 'timeout'].includes(state) && (
-                <>
-                  <footer className="ac-activity-foot">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      aria-expanded={expanded === r.id}
-                      onClick={() => show(expanded === r.id ? '' : r.id)}
-                    >
-                      {expanded === r.id ? t('隐藏结果', 'Hide result') : t('查看结果', 'View result')}
-                    </Button>
-                  </footer>
-                  {expanded === r.id && <Result id={r.id} t={t} />}
-                </>
-              )
+            )}
+            {open && (
+              <div id={resultId} className="ac-activity-output">
+                <Result id={r.id} t={t} />
+              </div>
             )}
           </article>
         );
       })}
       <ConfirmModal
-        open={Boolean(pendingConfirm)}
+        open={Boolean(pendingConfirm && rows.length)}
         title={
           pendingConfirm
             ? pendingConfirm.kind === 'approve'
@@ -335,7 +424,7 @@ export function Approvals({
           else decide(row.id, kind === 'approve');
         }}
       />
-    </div>
+    </section>
   );
 }
 
@@ -355,6 +444,8 @@ export function Calls({
   const [loading, load] = useState(false);
   const [filter, select] = useState(initial);
   const [history, page] = useState<number[]>([]);
+  const [attempt, retry] = useState(0);
+  const titleId = useId();
   const before = history.at(-1);
   useEffect(() => {
     const c = new AbortController();
@@ -379,22 +470,25 @@ export function Calls({
         if (!c.signal.aborted) load(false);
       });
     return () => c.abort();
-  }, [before, filter, revision]);
+  }, [before, filter, revision, attempt]);
   const go = (pages: number[]) => {
     page(pages);
+    fail('');
     set(undefined);
   };
   return (
-    <section className="ac-activity-card">
-      <header className="ac-activity-head">
-        <h3 className="ac-activity-title">
-          <History size={16} />
+    <section className="ac-activity ac-activity-card" aria-labelledby={titleId} aria-busy={loading}>
+      <header className="ac-activity-toolbar">
+        <h2 id={titleId}>
           {t('工具调用记录', 'Tool calls')}
-        </h3>
-        <div className="ac-activity-filter">
-          <ListFilter size={15} />
+          <span className="ac-activity-period">
+            <History size={14} aria-hidden="true" />
+            {t('近 30 天', 'Last 30 days')}
+          </span>
+        </h2>
+        <label className="ac-activity-filter">
+          <ListFilter size={15} aria-hidden="true" />
           <Select
-            selectSize="sm"
             aria-label={t('筛选密钥', 'Filter by key')}
             value={filter}
             onChange={(e) => {
@@ -409,45 +503,76 @@ export function Calls({
               </option>
             ))}
           </Select>
-        </div>
+        </label>
       </header>
-      {error && <ErrorBanner message={error} onRetry={() => go([...history])} />}
+      {error && (
+        <ErrorBanner
+          message={error}
+          onRetry={() => {
+            fail('');
+            retry((n) => n + 1);
+          }}
+        />
+      )}
       {!data && !error && <Skeleton rows={3} label={t('正在加载调用记录…', 'Loading call log…')} />}
       {data && !data.calls.length && (
-        <EmptyState title={t('暂无调用记录', 'No calls yet')} description={t('客户端 MCP 与 REST API 调用审计日志将在此处记录。', 'MCP and REST API audit entries appear here.')} />
+        <EmptyState
+          icon={<History size={21} />}
+          title={t('暂无调用记录', 'No calls yet')}
+          description={filter
+            ? t('此密钥在近 30 天内没有调用记录。', 'No calls for this key in the last 30 days.')
+            : t('客户端的 MCP 和 REST API 调用会显示在这里。', 'MCP and REST API calls appear here.')}
+        />
       )}
-      {data?.calls.map((row) => (
-        <div className="ac-activity-call-row" key={row.id}>
-          <div>
-            <strong>{row.key_name}</strong>
-            <small className="ac-activity-meta">{format(row.created)}</small>
-          </div>
-          <div>
-            <code className="ac-mono-chip">{row.tool}</code>
-            <small className="ac-activity-meta">
-              {row.protocol.toUpperCase()} · {row.host_id ? host(row.host_id) : '—'}
-            </small>
-          </div>
-          <div>
-            <Status state={row.status} t={t} />
-            <small className="ac-activity-meta">{row.duration_ms} ms</small>
-          </div>
-          {row.request_id && <code className="ac-mono-chip">{row.request_id}</code>}
-        </div>
-      ))}
+      {!!data?.calls.length && (
+        <table className="ac-activity-table" aria-labelledby={titleId}>
+          <thead>
+            <tr>
+              <th scope="col">{t('调用时间', 'Time')}</th>
+              <th scope="col">{t('密钥', 'Key')}</th>
+              <th scope="col">{t('工具与主机', 'Tool and host')}</th>
+              <th scope="col">{t('状态', 'Status')}</th>
+              <th scope="col">{t('请求 ID', 'Request ID')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.calls.map((row) => (
+              <tr className="ac-activity-call-row" key={row.id}>
+                <td className="ac-activity-when"><Timestamp seconds={row.created} t={t} /></td>
+                <td className="ac-activity-key">
+                  <strong><bdi>{row.key_name}</bdi></strong>
+                  <small>{row.protocol.toUpperCase()}</small>
+                </td>
+                <td className="ac-activity-tool">
+                  <code dir="ltr">{row.tool}</code>
+                  {row.host_id && <small><bdi>{host(row.host_id)}</bdi></small>}
+                </td>
+                <td className="ac-activity-outcome">
+                  <Status state={row.status} t={t} />
+                  <small>{row.duration_ms} ms</small>
+                </td>
+                <td className="ac-activity-request">
+                  <span aria-hidden="true">{t('请求 ID', 'Request ID')}</span>
+                  {row.request_id ? <code dir="ltr">{row.request_id}</code> : '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       {(history.length > 0 || data?.has_more) && (
-        <footer className="ac-activity-foot">
+        <footer className="ac-activity-foot ac-activity-pages">
           <Button
             size="sm"
             variant="secondary"
-            icon={<ArrowLeft size={13} />}
+            icon={<ArrowLeft size={13} aria-hidden="true" />}
             disabled={loading || !history.length}
             onClick={() => go(history.slice(0, -1))}
           >
             {t('上一页', 'Previous')}
           </Button>
-          <span className="ac-activity-meta">
-            {t('第', 'Page')} {history.length + 1}
+          <span aria-live="polite" aria-atomic="true">
+            {t(`第 ${history.length + 1} 页`, `Page ${history.length + 1}`)}
           </span>
           <Button
             size="sm"
@@ -458,7 +583,7 @@ export function Calls({
             }}
           >
             {t('下一页', 'Next')}
-            <ArrowRight size={13} />
+            <ArrowRight size={13} aria-hidden="true" />
           </Button>
         </footer>
       )}

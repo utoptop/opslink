@@ -314,6 +314,8 @@ test('3.0 · isolated server membership, cloud intake, asset links, review, key 
     await expect(center.getByLabel('按工作空间筛选')).toHaveValue(space);
     const key = center.locator('.ac-key-row', { hasText: 'local-client' });
     await key.click();
+    const keyEditor = center.locator('.ac-col--editor');
+    await expect(keyEditor.getByRole('tab', { name: '基本设置' })).toHaveAttribute('aria-selected', 'true');
     const machine = (value: string) =>
       fetch(path + '/monitor', { headers: { Authorization: 'Bearer ' + value } });
     expect((await machine(token)).ok).toBeTruthy();
@@ -324,20 +326,20 @@ test('3.0 · isolated server membership, cloud intake, asset links, review, key 
         token,
       ),
     ).toBeFalsy();
-    await center.getByRole('button', { name: '无感轮换' }).click();
+    await keyEditor.getByRole('button', { name: '无感轮换' }).click();
     await dialog.locator('select').selectOption('300');
     await dialog.getByRole('button', { name: '确认签发新令牌' }).click();
     const replacement = await center.locator('.ac-issued-token span').innerText();
     expect(replacement.startsWith('ows_') && replacement !== token).toBeTruthy();
-    await center.getByRole('button', { name: '隐藏', exact: true }).click();
+    await keyEditor.getByRole('button', { name: '隐藏', exact: true }).click();
     expect((await machine(token)).ok).toBeTruthy();
     expect((await machine(replacement)).ok).toBeTruthy();
-    await center.getByRole('button', { name: '撤销', exact: true }).click();
+    await keyEditor.getByRole('button', { name: '撤销', exact: true }).click();
     await dialog.getByRole('button', { name: '确认撤销' }).click();
     await expect(key).toContainText('已撤销');
     expect((await machine(token)).status).toBe(401);
     expect((await machine(replacement)).status).toBe(401);
-    await center.getByRole('button', { name: '删除', exact: true }).click();
+    await keyEditor.getByRole('button', { name: '删除', exact: true }).click();
     await expect(dialog).toContainText('历史审计与调用日志将保留');
     await dialog.getByRole('button', { name: '确认删除' }).click();
     await expect(key).toHaveCount(0);
@@ -479,9 +481,11 @@ test('3.0 · personal credentials allow dynamic monitoring, in-place changes, ov
     const click = (label: string) => editor.getByRole('button', { name: label, exact: true }).click();
     const confirm = (label: string) => page.getByRole('dialog').getByRole('button', { name: label }).click();
     await key.click();
+    await editor.getByRole('tab', { name: '接入配置' }).click();
     await preview.getByLabel('测试密钥').fill(token);
     await preview.getByRole('button', { name: '测试连接' }).click();
     await expect(preview.locator('[data-ok]')).toContainText('已跳过主机查询');
+    await editor.getByRole('tab', { name: '基本设置' }).click();
     await click('无感轮换');
     await confirm('确认签发新令牌');
     const next = await area.locator('.ac-issued-token span').innerText();

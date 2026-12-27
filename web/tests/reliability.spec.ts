@@ -289,6 +289,7 @@ test('2.9 · monitor policy, service grants, rotation, independent session and s
       return res.json();
     };
     await key.click();
+    await expect(panel.getByRole('tab', { name: '基本设置' })).toHaveAttribute('aria-selected', 'true');
     await expect(panel.locator('.ac-readiness-bar')).toHaveAttribute('data-ready', 'true');
     await expect(panel.locator('.ac-readiness-bar')).toContainText('密钥就绪');
     await expect(key).toContainText('仅解锁');
@@ -392,7 +393,9 @@ test('2.9 · monitor policy, service grants, rotation, independent session and s
     await checkService('manual', 'manual');
     await checkCollection('enabled');
 
-    // Exercise immediate replacement through the current UI as well.
+    // Reopen the current key from the directory after the out-of-band rotation.
+    await panel.getByRole('button', { name: '返回列表' }).click();
+    await expect(key).toBeVisible();
     await key.click();
     await panel.getByRole('button', { name: '无感轮换' }).click();
     await dialog.locator('select').selectOption('0');
@@ -435,7 +438,8 @@ test('2.9 · monitor policy, service grants, rotation, independent session and s
         },
       }),
     );
-    await clients.getByRole('button', { name: /审批队列/ }).click();
+    await panel.getByRole('button', { name: '返回列表' }).click();
+    await clients.getByRole('tab', { name: /审批队列/ }).click();
     await refresh();
     const approvals = clients.locator('.ac-activity-stack');
     await expect(approvals).toContainText('排队中');
@@ -459,7 +463,7 @@ test('2.9 · monitor policy, service grants, rotation, independent session and s
     const db = await post('/clients', {
       name: 'DB fixture', host_ids: [h.id], days: 1, scopes: ['database'], password,
     });
-    await clients.getByRole('button', { name: /客户端授权/ }).click();
+    await clients.getByRole('tab', { name: /客户端授权/ }).click();
     await refresh();
     const dbKey = clients.locator('.ac-key-row').filter({ hasText: 'DB fixture' });
     await dbKey.click();
