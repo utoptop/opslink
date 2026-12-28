@@ -1,0 +1,589 @@
+/* The workspace follows the available pane, including the collapsed sidebar. */
+.gh-shell {
+  --gh-line: 1px solid var(--border-subtle);
+  --gh-hover: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --gh-active: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  container: github / inline-size;
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.gh-page {
+  padding: clamp(24px, 3cqi, 44px) max(3.5cqi, (100% - 1280px)/2) 48px;
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  overflow-wrap: anywhere;
+}
+.gh-page > * {
+  flex: none;
+}
+.gh-page :where(section, article, label, nav, button, div, fieldset, form) {
+  min-width: 0;
+}
+.gh-page svg {
+  flex-shrink: 0;
+}
+.gh-page :where(h1, h2, h3, strong) {
+  color: var(--text-primary);
+  font-weight: 620;
+}
+.gh-heading h1 {
+  font-size: 26px;
+  letter-spacing: -0.035em;
+  line-height: 1.28;
+}
+.gh-heading p {
+  margin-top: 6px;
+  font-size: 14px;
+}
+.gh-page h2 {
+  font-size: 16px;
+}
+.gh-page :where(p, small, dt, .gh-meta, .gh-details, .gh-hint, .gh-pager) {
+  color: var(--text-muted);
+}
+.gh-page small {
+  font-size: 12px;
+}
+.gh-page code,
+.gh-page pre {
+  font-size: 12px;
+}
+.gh-page pre,
+.gh-form textarea,
+.gh-endpoint {
+  padding: 12px;
+  border: var(--gh-line);
+  border-radius: 7px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+.gh-page pre {
+  overflow: auto;
+  max-width: 100%;
+  max-height: 54dvh;
+  margin-top: 8px;
+  white-space: pre-wrap;
+  tab-size: 2;
+  unicode-bidi: plaintext;
+}
+.gh-page .gh-code {
+  white-space: pre;
+  margin: 0;
+  max-height: 65dvh;
+  border: none;
+}
+.gh-page :is(button:not(:disabled), summary, label:has(input[type='checkbox'])) {
+  cursor: pointer;
+}
+.gh-page :is(summary, button):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.gh-page .gh-error {
+  color: var(--color-danger);
+}
+.gh-page details > summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.gh-heading,
+.gh-row,
+.gh-wrap,
+.gh-item,
+.gh-account header,
+.gh-account footer,
+.gh-tabs,
+.gh-tabs button,
+.gh-segment,
+.gh-segment button,
+.gh-toolbar,
+.gh-hint,
+.gh-check,
+.gh-path,
+.gh-path span,
+.gh-details,
+.gh-repo,
+.gh-repo-name,
+.gh-list-header,
+.gh-pager,
+.gh-meta,
+.gh-data > div,
+.gh-endpoint,
+.gh-code-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.gh-heading h1,
+.gh-box h2,
+.gh-link,
+.gh-selected,
+.gh-live {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+}
+.gh-row,
+.gh-heading,
+.gh-account footer,
+.gh-list-header,
+.gh-data > div,
+.gh-endpoint {
+  justify-content: space-between;
+}
+.gh-row,
+.gh-wrap,
+.gh-toolbar,
+.gh-details,
+.gh-path,
+.gh-meta,
+.gh-list-header {
+  flex-wrap: wrap;
+}
+.gh-stack,
+.gh-event,
+.gh-expanded,
+.gh-form,
+.gh-data,
+.gh-form label:not(.gh-check),
+.gh-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 16px;
+}
+.gh-stack {
+  gap: 20px;
+}
+.gh-field,
+.gh-form label:not(.gh-check),
+.gh-data,
+.gh-event {
+  gap: 7px;
+}
+.gh-data > div {
+  align-items: baseline;
+  gap: 16px;
+}
+.gh-data dt {
+  flex: none;
+  max-width: 45%;
+}
+.gh-data dd {
+  text-align: end;
+}
+.gh-form textarea {
+  resize: vertical;
+  font: 13px/1.6 var(--font-mono, monospace);
+  width: 100%;
+}
+.gh-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 12px;
+}
+.gh-segment {
+  border: var(--gh-line);
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--bg-canvas);
+}
+.gh-segment button {
+  flex: 1;
+  justify-content: center;
+  border-radius: 5px;
+  padding: 7px;
+}
+.gh-segment button[aria-pressed='true'],
+.gh-page .ui-btn[aria-pressed='true'] {
+  background: var(--gh-active);
+  color: var(--text-primary);
+}
+.gh-check {
+  color: var(--text-secondary);
+  gap: 7px;
+}
+.gh-page input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  flex: none;
+  cursor: pointer;
+}
+.gh-page .gh-setup {
+  overflow: visible;
+  max-width: 100%;
+}
+.gh-setup .proj-git-app {
+  border: none;
+  background: transparent;
+}
+.gh-setup > a {
+  padding: 10px 0;
+}
+.gh-heading .ui-btn {
+  height: 36px;
+  font-size: 13px;
+}
+.gh-heading .ui-btn[aria-label] {
+  width: 36px;
+  padding: 0;
+}
+.gh-tabs {
+  position: relative;
+  gap: clamp(17px, 2cqi, 31px);
+  overflow-x: auto;
+  box-shadow: inset 0 -1px var(--border-subtle);
+  scrollbar-width: thin;
+  max-width: 100%;
+}
+.gh-tabs button {
+  padding: 10px 1px 12px;
+  flex: none;
+  border-bottom: 2px solid transparent;
+  font-size: 14px;
+  color: var(--text-muted);
+  font-weight: 500;
+  white-space: nowrap;
+  gap: 7px;
+}
+.gh-tabs button:hover {
+  color: var(--text-primary);
+}
+.gh-tabs button[aria-current] {
+  color: var(--text-primary);
+  border-color: currentColor;
+  font-weight: 600;
+}
+.gh-stack .gh-tabs button {
+  font-size: 13px;
+}
+.gh-toolbar select,
+.gh-page .gh-account-line select {
+  width: auto;
+  min-width: 100px;
+  max-width: min(100%, 255px);
+}
+.gh-toolbar .ui-btn {
+  min-height: 34px;
+}
+.gh-toolbar .ui-btn--sm {
+  font-size: 13px;
+}
+.gh-search {
+  position: relative;
+  flex: 1 1 220px;
+  max-width: 410px;
+}
+.gh-search:first-child {
+  margin-right: auto;
+}
+.gh-search svg {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+}
+.gh-search input[type='search'] {
+  padding-left: 34px;
+}
+.gh-code-search {
+  flex: 1;
+  margin-right: auto;
+  max-width: 390px;
+  gap: 6px;
+}
+.gh-account-line {
+  padding-bottom: 16px;
+  border-bottom: var(--gh-line);
+}
+.gh-account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 370px), 1fr));
+  gap: 16px;
+}
+.gh-account,
+.gh-box,
+.gh-list {
+  border: var(--gh-line);
+  border-radius: 12px;
+  background: var(--bg-panel);
+}
+.gh-account,
+.gh-box {
+  padding: 20px;
+}
+.gh-account {
+  display: flex;
+  flex-direction: column;
+  gap: 19px;
+}
+.gh-account header strong {
+  font-size: 15px;
+}
+.gh-account footer {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: var(--gh-line);
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.gh-account footer .ui-btn {
+  font-size: 12px;
+}
+.gh-monogram {
+  display: grid;
+  place-items: center;
+  width: 39px;
+  height: 39px;
+  flex: none;
+  background: var(--gh-hover);
+  border: var(--gh-line);
+  border-radius: 10px;
+  font-weight: 650;
+  font-size: 15px;
+}
+.gh-name {
+  flex: 1;
+  min-width: 0;
+}
+.gh-name strong,
+.gh-name small,
+.gh-name code {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gh-name small {
+  margin-top: 2px;
+}
+.gh-hint {
+  border-top: var(--gh-line);
+  padding-top: 15px;
+  font-size: 12px;
+}
+.gh-hint p {
+  flex: 1;
+}
+.gh-live,
+.gh-selected {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.gh-live::before {
+  content: '';
+  background: var(--color-success);
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.gh-list {
+  overflow: hidden;
+}
+.gh-list > * + * {
+  border-top: var(--gh-line);
+}
+.gh-list-header {
+  min-height: 46px;
+  padding: 8px 18px;
+  color: var(--text-secondary);
+  background: var(--gh-hover);
+}
+.gh-repo,
+.gh-item,
+.gh-event {
+  padding: 15px 18px;
+  width: 100%;
+  gap: 14px;
+  text-align: start;
+}
+.gh-item {
+  min-height: 51px;
+}
+.gh-repo-name {
+  flex: 1;
+  text-align: start;
+  align-items: flex-start;
+  gap: 14px;
+}
+.gh-repo-name > svg {
+  margin-top: 3px;
+  color: var(--text-muted);
+}
+.gh-repo-name strong {
+  font-size: 14px;
+}
+.gh-details {
+  font-size: 12px;
+  margin-top: 6px;
+  gap: 6px;
+}
+.gh-item > svg,
+.gh-repo > small,
+.gh-item > code {
+  color: var(--text-muted);
+}
+.gh-item[aria-expanded='true'] svg:last-child {
+  transform: rotate(90deg);
+}
+.gh-item:hover,
+.gh-repo:hover,
+.gh-item[aria-expanded='true'] {
+  background: var(--gh-hover);
+}
+.gh-repo-name:hover strong,
+.gh-path button:hover,
+.gh-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.gh-page .gh-repo .ui-btn[aria-pressed='true'] {
+  color: var(--color-warning);
+  background: none;
+}
+.gh-expanded {
+  padding: 14px 18px 18px;
+}
+.gh-expanded p {
+  white-space: pre-wrap;
+  max-height: 22rem;
+  overflow: auto;
+  color: var(--text-secondary);
+}
+.gh-link {
+  font-size: 12px;
+  gap: 4px;
+}
+.gh-path {
+  font-weight: 550;
+}
+.gh-path span {
+  color: var(--text-secondary);
+}
+.gh-pager {
+  justify-content: flex-end;
+}
+.gh-meta {
+  font-size: 12px;
+  gap: 20px;
+}
+@container github (max-width: 660px) {
+  .gh-page {
+    gap: 17px;
+    padding: 22px 15px 42px;
+  }
+  .gh-heading {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 13px;
+  }
+  .gh-heading h1 {
+    font-size: 23px;
+  }
+  .gh-page .gh-stack {
+    gap: 15px;
+  }
+  .gh-heading p {
+    font-size: 13px;
+  }
+  .gh-account,
+  .gh-box {
+    padding: 15px;
+  }
+  .gh-account-line,
+  .gh-hint {
+    flex-wrap: wrap;
+  }
+  .gh-account-line .gh-wrap:first-child {
+    width: 100%;
+  }
+  .gh-page .gh-account-line select {
+    flex: 1;
+  }
+  .gh-toolbar select {
+    flex: 1;
+    max-width: 100%;
+  }
+  .gh-toolbar,
+  .gh-wrap,
+  .gh-meta {
+    gap: 8px;
+  }
+  .gh-search,
+  .gh-code-search {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .gh-item,
+  .gh-repo,
+  .gh-event,
+  .gh-list-header {
+    padding: 12px;
+    gap: 9px;
+  }
+  .gh-repo > small,
+  .gh-repo-name > svg,
+  .gh-item > code {
+    display: none;
+  }
+  .gh-repo-name strong,
+  .gh-record .gh-name strong {
+    white-space: normal;
+  }
+  .gh-check {
+    flex-wrap: wrap;
+  }
+  .gh-hint {
+    align-items: flex-start;
+  }
+  .gh-hint p {
+    min-width: 80%;
+  }
+  .gh-page .ui-btn {
+    min-height: 35px;
+  }
+  .gh-page .ui-modal-body,
+  .gh-page .ui-modal-head,
+  .gh-page .ui-modal-foot {
+    padding: 13px;
+  }
+}
+@container github (max-width: 385px) {
+  .gh-selected {
+    display: none;
+  }
+  .gh-account footer .ui-btn {
+    padding-inline: 7px;
+  }
+  .gh-segment button {
+    font-size: 12px;
+  }
+  .gh-page .gh-tabs {
+    gap: 16px;
+  }
+}
+
+.gh-diff {
+  margin-top: 8px;
+}
+.gh-diff > div:first-child {
+  color: var(--color-danger);
+}
+.gh-diff > div:last-child {
+  color: var(--color-success);
+}
+.gh-diff pre {
+  white-space: pre;
+  color: var(--text-secondary);
+}

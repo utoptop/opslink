@@ -74,7 +74,7 @@ export function Deployment({
   context,
 }: Props) {
   const t = useText();
-  const github = keys.filter((k) => k.kind === 'github');
+  const github = keys.filter((k) => k.kind === 'github' && k.status !== 'disabled' && k.status !== 'expired');
   const service = draft.service;
   const [environment, selectEnvironment] = useState(draft.environment ?? '');
   const [editing, edit] = useState(draft.editing || !service);
@@ -228,6 +228,10 @@ export function Deployment({
             <dd>{pathOf(plan)}</dd>
             {isCompose && (
               <>
+                {plan.checks && <>
+                  <dt>{t('提交检查', 'Commit checks')}</dt>
+                  <dd>{plan.checks.total} {t('项通过，安全检查', 'passed · security')} {plan.checks.security} · {plan.checks.sha.slice(0,12)}</dd>
+                </>}
                 <dt>Compose</dt>
                 <dd>
                   <a
@@ -249,8 +253,8 @@ export function Deployment({
           <p className="proj-attention">
             {isCompose
               ? t(
-                  '将构建并运行此提交的代码，更新同名服务。请检查 Compose 与 Dockerfile。每次使用独立目录，持久数据请使用命名卷。',
-                  'Builds and runs this commit and updates the stack. Inspect Compose and Dockerfile first. Use named volumes for persistent data.',
+                  '将拉取固定摘要的镜像并更新服务。健康检查失败时，系统会尝试恢复上一已验证版本。请自行备份持久数据。',
+                  'Pulls digest-pinned images and updates the stack. Failed health checks trigger a best-effort rollback to the previous verified release. Back up persistent data.',
                 )
               : t('仅解压源码，不会启动服务。', 'Only extracts the source. No services will start.')}
           </p>
@@ -514,6 +518,10 @@ export function Deployment({
                   />
                 </label>
               )}
+              {isCompose && <p className="proj-info">{t(
+                '该提交需通过 CI 和安全检查。请使用 @sha256:… 固定镜像，部署时不会重新构建。',
+                'CI and security checks must pass for this commit. Pin each image by digest (@sha256:…). Deployment pulls the pinned images without rebuilding.',
+              )}</p>}
               <p className="proj-info">
                 <LockKeyhole />
                 {save

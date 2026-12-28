@@ -1,5 +1,5 @@
 import {
-  Activity, Boxes, Building2, ClipboardCheck, FolderOpen, KeyRound, LayoutDashboard,
+  Activity, Boxes, Building2, ClipboardCheck, FolderOpen, GitFork, KeyRound, LayoutDashboard,
   Server, SlidersHorizontal, Sparkles, Terminal, Users, Workflow, type LucideIcon,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -14,7 +14,11 @@ const pages: Record<PageId, Page> = {
   hosts: { icon: Server, zh: '主机库', en: 'Hosts', aliases: 'server SSH 服务器' },
   terminal: { icon: Terminal, zh: '终端', en: 'Terminal', aliases: 'SSH shell' },
   sftp: { icon: FolderOpen, zh: '文件（SFTP）', en: 'Files (SFTP)' },
-  projects: { icon: Boxes, zh: '项目与部署', en: 'Projects & Deploy', aliases: 'GitHub Compose Docker 容器', admin: true },
+  projects: { icon: Boxes, zh: '项目与部署', en: 'Projects & Deploy', aliases: 'Compose Docker 容器', admin: true },
+  github: {
+    icon: GitFork, zh: 'GitHub', en: 'GitHub', admin: true,
+    aliases: 'Git repositories issues pull requests releases actions packages webhooks 仓库 代码 分支 账号',
+  },
   workspaces: { icon: Building2, zh: '工作空间', en: 'Workspaces', aliases: '团队 云账户 cloud team' },
   ai: { icon: Sparkles, zh: 'AI Copilot', en: 'AI Copilot', aliases: '智能体 agent' },
   access: {
@@ -30,7 +34,7 @@ const pages: Record<PageId, Page> = {
 const sections: { zh: string; en: string; ids: PageId[] }[] = [
   { zh: '概览', en: 'Overview', ids: ['overview', 'monitor'] },
   { zh: '基础设施', en: 'Infrastructure', ids: ['hosts', 'terminal', 'sftp'] },
-  { zh: '集成', en: 'Integrations', ids: ['projects', 'workspaces'] },
+  { zh: '集成', en: 'Integrations', ids: ['projects', 'github', 'workspaces'] },
   { zh: 'AI 与 MCP', en: 'AI & MCP', ids: ['ai', 'access'] },
   { zh: '运维', en: 'Operations', ids: ['ops', 'approvals'] },
   { zh: '安全', en: 'Security', ids: ['users'] },

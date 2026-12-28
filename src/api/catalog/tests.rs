@@ -173,8 +173,15 @@ fn manifest_uses_only_project_callbacks_and_read_permissions() -> AppResult<()> 
     );
     assert_eq!(
         app["default_permissions"],
-        json!({"contents":"read","metadata":"read"})
+        json!({"contents":"read","metadata":"read","checks":"read"})
     );
+    let grants = serde_json::from_value(app["default_permissions"].clone())?;
+    assert!(registration_permissions(&grants));
+    for (key, value) in [("checks","none"), ("contents","write"), ("issues","read"), ("actions","admin")] {
+        let mut unexpected = grants.clone();
+        unexpected.insert(key.into(), value.into());
+        assert!(!registration_permissions(&unexpected));
+    }
     assert_eq!(app["public"], false);
     assert_eq!(app["hook_attributes"]["active"], false);
     assert_eq!(
@@ -216,4 +223,28 @@ async fn manifest_state_is_session_bound_one_time_and_expires() -> AppResult<()>
             Ok(())
         })
         .await
+}
+
+#[tokio::test]
+async fn registration_rechecks_admin_and_unlock_epoch_before_storing_ciphertext() -> AppResult<()> {
+    Database::open_in_memory()?.with_conn(|c| {
+        c.execute_batch("INSERT INTO users(username,role,password) VALUES('owner','admin','');
+            INSERT INTO sessions(token_hash,created_at,last_seen_at,expires_at)
+                VALUES('session','0','0','3000-01-01');
+            INSERT INTO identities(token,username,grant_epoch) VALUES('session','owner','epoch')")?;
+        let auth = UnlockedAuth { session: AuthSession {
+            token_hash: "session".into(),
+            identity: Identity { username: "owner".into(), role: "admin".into(), grant: Some("epoch".into()) },
+        }};
+        let store = || record_registration(c, &auth, "encrypted-fixture", "fixture");
+        c.execute("UPDATE users SET role='viewer'", [])?;
+        assert!(store().is_err());
+        c.execute("UPDATE users SET role='admin'", [])?;
+        c.execute("UPDATE identities SET grant_epoch='changed'", [])?;
+        assert!(store().is_err());
+        c.execute("UPDATE identities SET grant_epoch='epoch'", [])?;
+        store()?;
+        assert!(store().is_err());
+        Ok(())
+    }).await
 }

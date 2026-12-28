@@ -206,6 +206,8 @@ pub(in crate::api::client_api) fn output_schema(name: &str) -> Value {
             v["properties"]["contents"] = json!({"type":"object"});
             v
         }
+        "github_capabilities" => json!({"type":"object","properties":{"account_id":{"type":"string"},"operations":{"type":"array","items":{"type":"object"}},"untrusted":{"type":"boolean"}},"required":["account_id","operations"]}),
+        "github_operation" => json!({"type":"object","properties":{"plan":{"type":"object"},"data":{},"meta":{"type":"object"},"untrusted":{"type":"boolean"}},"required":["untrusted"]}),
         "github_api_call" => {
             let mut v = object(
                 "ok:b account_id auth_kind method path http_status:i truncated:b original_bytes:i returned_bytes:i rate_limit_remaining:i? untrusted:b",

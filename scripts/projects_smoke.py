@@ -1,7 +1,8 @@
 """Verify release extraction and the GitHub→OpsLink→SSH path in disposable fixtures.
 
-Usage: python3 -I -B scripts/projects_smoke.py [--public] [--compose]
-Requirements: asyncssh, local debug binary and a cached debian:bookworm-slim.
+Usage: python3 -I -B scripts/projects_smoke.py [--shell-only] [--public] [--compose]
+--shell-only requires just Python and GNU/Linux utilities, and always uses a fake Docker.
+Requirements: local Docker socket, asyncssh, local debug binary and a cached debian:bookworm-slim.
 No Docker socket or host directories are mounted, and the remote Compose command
 is captured by a fixture. --compose also runs two built-in offline releases
 with the host CLI. No downloaded repository workloads ever execute.
@@ -10,14 +11,12 @@ with the host CLI. No downloaded repository workloads ever execute.
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
-import asyncio, io, secrets, json, subprocess, tarfile, os, sys, socket, http.cookiejar, urllib.request, urllib.error
+import asyncio, io, secrets, json, subprocess, tarfile, os, sys, socket, http.cookiejar, urllib.request, urllib.error, urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (ROOT / "src/api/deploy_project.sh").read_text()
 DOCKER = [
     "docker",
-    "--context",
-    "desktop-linux",
     "run",
     "--rm",
     "--interactive",
@@ -85,25 +84,102 @@ def compose_config():
     )
 
 
+# This is the only Docker executable available to the shell-only fixture.
+# No registry, daemon, SSH or user environment is needed to exercise rollback.
+DOCKER_STUB = r"""#!/bin/sh
+set -eu
+echo "$*" >> "$HOME/commands"
+case "$1" in
+  ps) if test -f "$HOME/active"; then cat "$HOME/active"; fi ;;
+  pull) test "${FAIL_PULL:-}" != 1 ;;
+  image) test "$2" = inspect && test "${FAIL_INSPECT:-}" != 1 ;;
+  compose)
+    test -f "$5"
+    dir=$(basename "$(dirname "$5")")
+    case "$6" in
+      config)
+        case "$7" in
+          --quiet) exit 0 ;;
+          --images)
+            if test "${UNPINNED:-}" = "$dir"; then echo "sample:latest"
+            else printf 'ghcr.io/local/probe@sha256:%064d\n' 1; fi ;;
+          --hash) test "$8" = '*'; printf 'probe %064d\n' 1 ;;
+          *) exit 2 ;;
+        esac ;;
+      up)
+        test "$7 $8 $9 ${10} ${11} ${12} ${13}" = "-d --no-build --pull never --wait --wait-timeout 120"
+        echo "$5" > "$HOME/active"
+        test "${FAIL_UP:-}" != "$dir" && test "${FAIL_UP:-}" != all ;;
+      *) exit 4 ;;
+    esac ;;
+  *) exit 5 ;;
+esac
+"""
+
+
+def shell_only():
+    with TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        docker = home / "docker"
+        docker.write_text(DOCKER_STUB)
+        docker.chmod(0o700)
+        root = home / ".opslink/projects/ol-demo"
+
+        def deploy(version, code, name="root/compose.yml", link=False, manifest="compose.yml", **env):
+            data = archive(name, link)
+            log = home / "commands"
+            log.write_text("")
+            run = subprocess.run(
+                ["/bin/sh", "-c", SCRIPT, "sh", "ol-demo", version, manifest, str(len(data))],
+                input=data, env={"HOME": tmp, "PATH": f"{tmp}:/usr/bin:/bin", **env}, timeout=10,
+            )
+            assert run.returncode == code, (version, code, run.returncode)
+            calls = log.read_text().splitlines()
+            assert not any("--build" in call or " down" in call for call in calls)
+            return calls
+
+        for version, name, link, code in [
+            ("link", "root/compose.yml", True, 54),
+            ("escape", "root/../escape", False, 54),
+            ("module", "root/.gitmodules", False, 54),
+            ("missing", "root/other", False, 55),
+        ]:
+            assert not deploy(version, code, name, link)
+        assert not deploy("../outside", 50)
+        assert not deploy("outside", 55, manifest="../bad.yml")
+        assert not deploy("pull-only", 0, manifest="-")
+        for calls in [
+            deploy("latest", 60, UNPINNED="latest"),
+            deploy("offline", 61, FAIL_PULL="1"),
+            deploy("missing-image", 61, FAIL_INSPECT="1"),
+        ]:
+            assert not any(" up " in call for call in calls)
+        calls = deploy("first", 0)
+        pulled = next(i for i, c in enumerate(calls) if c.startswith("pull "))
+        started = next(i for i, c in enumerate(calls) if " up " in c)
+        assert pulled < started and "@sha256:" in calls[pulled]
+        calls = deploy("second", 62, FAIL_UP="second")
+        assert [c.split("/compose.yml")[0].split("/")[-1] for c in calls if " up " in c] == ["second", "first"]
+        assert (root / ".current").read_text().strip() == "first"
+        deploy("third", 0)
+        assert (root / ".current").read_text().strip() == "third"
+        assert (root / ".previous").read_text().strip() == "first"
+        previous = root / "third/compose.yml"
+        contents = previous.read_bytes()
+        previous.write_bytes(contents + b"# drift\n")
+        calls = deploy("drift", 64)
+        assert not any(" up " in call for call in calls)
+        previous.write_bytes(contents)
+        deploy("interrupted", 59, FAIL_UP="all")
+        assert (root / ".current").read_text().strip() == "third"
+        (home / "active").write_text("/outside/compose.yml\n")
+        assert not any(" up " in c for c in deploy("foreign", 57))
+    print("Isolated shell extraction, digest, registry failure, drift and rollback checks OK")
+
+
 def local():
     compose_config()
-    stub = r"""
-cat >/tmp/docker <<'SH'
-#!/bin/sh
-case "$1" in
-  ps) exit 0 ;;
-  compose) test -f "$5" || exit 1
-           case "$6" in
-             config) test "$7" = --quiet ;;
-             up) test "$7 $8 $9" = "-d --build --wait" ;;
-             *) exit 5 ;;
-           esac ;;
-  *) exit 6 ;;
-esac
-SH
-chmod +x /tmp/docker
-export PATH=/tmp:$PATH
-"""
+    stub = "cat >/tmp/docker <<'SH'\n" + DOCKER_STUB + "SH\nchmod +x /tmp/docker\nexport PATH=/tmp:$PATH\n"
     for name, link, code in [
         ("root/compose.yml", False, 0),
         ("root/compose.yml", True, 54),
@@ -126,11 +202,16 @@ export PATH=/tmp:$PATH
 
 
 def live_compose():
-    """Start and upgrade our own fixed, networkless test service on the Mac."""
+    """Start and upgrade our own fixed, networkless test service locally."""
     name = "ol-smoke-" + secrets.token_hex(10)
     with TemporaryDirectory() as base:
-        docker = ["docker", "--context", "desktop-linux"]
+        docker = ["docker"]
         compose = docker + ["compose", "-p", name, "-f"]
+        image = subprocess.check_output(
+            docker + ["image", "inspect", "--format", "{{index .RepoDigests 0}}", "debian:bookworm-slim"],
+            text=True, timeout=20,
+        ).strip()
+        assert "@sha256:" in image
         previous = ""
         prefix = None
         try:
@@ -141,7 +222,7 @@ def live_compose():
                 file.write_text(
                     "services:\n"
                     "  probe:\n"
-                    "    image: debian:bookworm-slim\n"
+                    f"    image: {image}\n"
                     "    pull_policy: never\n"
                     "    network_mode: none\n"
                     "    read_only: true\n"
@@ -159,7 +240,7 @@ def live_compose():
                     args, cwd=root, text=True, timeout=45
                 ).strip()
                 check(prefix + ["config", "--quiet"])
-                check(prefix + ["up", "-d", "--build", "--wait", "--wait-timeout", "30"])
+                check(prefix + ["up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "30"])
                 cid = check(prefix + ["ps", "-q", "probe"])
                 assert cid and cid != previous
                 fmt = '{{.State.Health.Status}} {{index .Config.Labels "opslink.test"}} {{.HostConfig.NetworkMode}}'
@@ -225,14 +306,21 @@ def public():
             sock.bind(("127.0.0.1", 0))
             bind = "127.0.0.1:" + str(sock.getsockname()[1])
         env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}
-        env.update(
-            AEGIS_BIND=bind,
-            AEGIS_DATA_DIR=tmp,
-            AEGIS_SECURE_COOKIE="false",
-            AEGIS_MONITOR_BG_SECS="300",
-            RUST_LOG="error",
+        # Permit a managed HTTPS egress proxy, but never inherit login credentials.
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        if proxy:
+            parsed = urllib.parse.urlsplit(proxy)
+            if parsed.scheme in ("http", "https") and not parsed.username and not parsed.password:
+                env["HTTPS_PROXY"] = proxy
+                env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+        ca_bundle = os.environ.get("OPSLINK_GITHUB_CA_BUNDLE")
+        ca = f'github_ca_bundle={json.dumps(ca_bundle)}\n' if ca_bundle else ""
+        cfg = Path(tmp, "opslink.toml")
+        cfg.write_text(
+            f'[server]\nbind="{bind}"\ndata_dir={json.dumps(tmp)}\nlog="error"\n'
+            + ca + '[monitor]\nbackground_secs=300\n'
         )
-        app = subprocess.Popen([ROOT / "target/debug/aegis-ssh"], env=env, cwd=ROOT)
+        app = subprocess.Popen([ROOT / "target/debug/aegis-ssh", "--config", cfg], env=env, cwd=tmp)
         try:
             import time
 
@@ -252,7 +340,7 @@ def public():
                     with transport.open(req, timeout=40) as response:
                         return json.load(response)
                 except urllib.error.HTTPError as err:
-                    print(path, err.code, err.read()[:250])
+                    print(path, err.code)
                     raise
 
             for _ in range(40):
@@ -335,6 +423,16 @@ def public():
 
 
 if __name__ == "__main__":
+    if "--shell-only" in sys.argv:
+        shell_only()
+        sys.exit(0)
+    # Never start fixtures on a remote Docker context.
+    endpoint = subprocess.check_output(
+        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+        text=True, timeout=10,
+    ).strip()
+    if not endpoint.startswith(("unix://", "npipe://")) or not os.environ.get("DOCKER_HOST", endpoint).startswith(("unix://", "npipe://")):
+        raise SystemExit("A local Docker socket is required for disposable tests")
     local()
     if "--compose" in sys.argv:
         live_compose()

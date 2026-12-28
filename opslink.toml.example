@@ -8,6 +8,9 @@ data_dir = "/data"
 public_url = ""                 # e.g. https://ops.example.org
 log = "aegis_ssh=info,tower_http=info"
 
+# Optional additional root CA for a trusted GitHub egress proxy.
+# github_ca_bundle = "/etc/opslink/github-ca.pem"
+
 [auth]
 # Optional 32-byte random hex key for SSO vault wrapping. Default auto-generates data_dir/sso.key.
 # sso_key = "..." # keep separate from backup.key and include in offline recovery material
@@ -31,6 +34,12 @@ client_id = ""
 client_secret = ""
 
 # Optional alternative to the in-app GitHub App registration wizard.
+# Dedicated GitHub user OAuth App for resource management only.
+# Set server.public_url. Register <public_url>/api/v1/github/oauth/callback.
+# [github_oauth]
+# client_id = ""
+# client_secret = ""
+
 # [github_app]
 # app_id = 12345
 # slug = "your-app-slug"

@@ -69,7 +69,7 @@ pub(super) fn allow_write(c: &Connection, key: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn verify_session(c: &Connection, auth: &UnlockedAuth) -> AppResult<()> {
+pub(super) fn verify_session(c: &Connection, auth: &UnlockedAuth) -> AppResult<()> {
     let id = &auth.session.identity;
     if !c.prepare_cached("SELECT 1 FROM identities i JOIN sessions s ON i.token=s.token_hash JOIN users u ON i.username=u.username WHERE i.token=? AND i.username=? AND i.grant_epoch=? AND unixepoch(s.expires_at)>unixepoch() AND u.role='admin' AND u.disabled=0 AND NOT EXISTS(SELECT 1 FROM ws_subaccounts w WHERE w.username=i.username)")?
         .exists(params![auth.session.token_hash,id.username,id.grant])? {return Err(denied())}

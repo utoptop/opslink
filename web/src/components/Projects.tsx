@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import type { HostDto } from '../types';
 import { request } from '../lib/api';
-import { GitSources, SecretLibrary } from './ProjectConnections';
+import { SecretLibrary } from './ProjectConnections';
 import { Deployment, Releases, ReleaseState, type Draft } from './ProjectDeploy';
 import { Compose } from './Operations';
 import PostgresService from './PostgresService';
@@ -56,20 +56,20 @@ type Props = {
   onCompose: (id: string) => void;
   quick?: boolean;
   initialTab?: Page;
+  initialSource?: Draft['source'];
+  onGitHub: () => void;
 };
-type Page = 'projects' | 'compose' | 'sources' | 'history' | 'secrets';
+type Page = 'projects' | 'compose' | 'history' | 'secrets';
 type Editor = { kind: 'projects'; item?: Project } | { kind: 'environments'; item?: Environment };
 type Entry = Project | Environment | Service;
 
-export default function Projects({ hosts, selected, onCompose, quick = false, initialTab }: Props) {
+export default function Projects({ hosts, selected, onCompose, quick = false, initialTab, initialSource, onGitHub }: Props) {
   const t = useText();
   const { catalog, data, loading, busy, loadError, problem, notice, act, fail, tell, clear, refresh } =
     useProjects();
-  const [callback] = useState(() => new URLSearchParams(location.hash.slice(1)).get('github'));
-  const [host] = useState(() => (callback ? sessionStorage.getItem('opslink.github.host') : null));
   const [composeHost, setComposeHost] = useState<string>(selected || hosts[0]?.id || '');
-  const hostId = host || selected || hosts[0]?.id || '';
-  const [page, setPage] = useState<Page>(callback ? 'sources' : initialTab || 'projects');
+  const hostId = selected || hosts[0]?.id || '';
+  const [page, setPage] = useState<Page>(initialTab || 'projects');
   useEffect(() => {
     if (initialTab) setPage(initialTab);
   }, [initialTab]);
@@ -82,7 +82,7 @@ export default function Projects({ hosts, selected, onCompose, quick = false, in
   const [query, search] = useState('');
   const [sortBy, setSortBy] = useState<'name' | 'services'>('name');
   const [projPage, setProjPage] = useState(1);
-  const [draft, open] = useState<Draft | undefined>(quick && !callback ? {} : undefined);
+  const [draft, open] = useState<Draft | undefined>(initialSource ? { source: initialSource } : quick ? {} : undefined);
   const [focus, setFocus] = useState<string>();
   const [editor, setEditor] = useState<Editor>();
   const [editorDirty, setEditorDirty] = useState(false);
@@ -142,43 +142,9 @@ export default function Projects({ hosts, selected, onCompose, quick = false, in
   const tabs = [
     ['projects', FolderKanban, t('项目', 'Projects')],
     ['compose', Layers3, 'Compose'],
-    ['sources', GitBranch, t('Git 来源', 'Git sources')],
     ['history', History, t('发布历史', 'Deployments')],
     ['secrets', KeyRound, t('部署凭据', 'Deploy credentials')],
   ] as const;
-  useEffect(() => {
-    if (!callback) return;
-    history.replaceState(history.state, '', location.pathname + location.search);
-    sessionStorage.removeItem('opslink.github.host');
-    if (callback === 'select')
-      tell(
-        t(
-          '已授权 GitHub App。若第 3 步没有安装记录，请先为当前账号安装应用，再重新授权。',
-          'Authorized. If step 3 shows no installations, install the app for this account and reconnect.',
-        ),
-      );
-    else if (callback === 'created')
-      tell(
-        t(
-          'GitHub App 已创建。请安装并选择可用仓库。',
-          'App created. Install the app and select repositories.',
-        ),
-      );
-    else if (callback === 'create_failed')
-      fail(
-        t(
-          '创建 GitHub App 失败，请检查权限和回调地址后重试。',
-          'Could not create GitHub App. Check access and callback URL then retry.',
-        ),
-      );
-    else
-      fail(
-        t(
-          '仓库授权未完成，请重试。OpsLink 登录不会自动授权仓库。',
-          'Repository authorization incomplete. Retry separately from OpsLink sign-in.',
-        ),
-      );
-  }, [callback]);
   useEffect(() => {
     setEditorDirty(false);
   }, [editor]);
@@ -343,7 +309,7 @@ export default function Projects({ hosts, selected, onCompose, quick = false, in
               open(undefined);
               clear();
             }}
-            manage={() => navigate('sources')}
+            manage={onGitHub}
             saved={(id) => detail(catalog.environments.find((e) => e.id === id)?.project_id || projectId, id)}
             launched={(id) => {
               navigate('history');
@@ -368,17 +334,10 @@ export default function Projects({ hosts, selected, onCompose, quick = false, in
               }}
             />
           </div>
-        ) : page === 'sources' ? (
-          <GitSources
-            {...controls}
-            config={catalog.github}
-            host={hostId}
-            secrets={() => navigate('secrets')}
-          />
         ) : page === 'history' ? (
           <Releases {...historyProps} releases={data.releases} focus={focus} />
         ) : page === 'secrets' ? (
-          <SecretLibrary {...controls} />
+          <SecretLibrary {...controls} onGitHub={onGitHub} />
         ) : (
           <>
             {!project ? (
@@ -427,7 +386,7 @@ export default function Projects({ hosts, selected, onCompose, quick = false, in
                     </p>
                     <div className="proj-row">
                       {addProject}
-                      <button disabled={busy} onClick={() => navigate('sources')}>
+                      <button disabled={busy} onClick={() => onGitHub()}>
                         <GitBranch />
                         {t('配置 Git 来源', 'Configure Git sources')}
                       </button>

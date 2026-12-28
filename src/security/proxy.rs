@@ -500,7 +500,46 @@ pub fn active_ai_fallback_proxy_url() -> Option<Zeroizing<String>> {
     snap.effective_url.clone()
 }
 
-fn apply_snapshot(builder: ClientBuilder, snap: &RuntimeSnapshot, scope: ProxyScope) -> AppResult<ClientBuilder> {
+// Private egress roots are opt-in for GitHub only. Never change system
+// trust, disable certificate checks or accept a path from an API request.
+fn github_roots(path: &Path) -> Result<Vec<reqwest::Certificate>, ()> {
+    use std::io::Read;
+    const MAX: u64 = 2 * 1024 * 1024;
+    if !path.is_absolute() || !path.is_file() {
+        return Err(());
+    }
+    let mut pem = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| ())?
+        .take(MAX + 1)
+        .read_to_end(&mut pem)
+        .map_err(|_| ())?;
+    if pem.len() as u64 > MAX {
+        return Err(());
+    }
+    let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| ())?;
+    if roots.is_empty() || roots.len() > 512 {
+        return Err(());
+    }
+    Ok(roots)
+}
+
+static GITHUB_ROOTS: LazyLock<Result<Vec<reqwest::Certificate>, ()>> = LazyLock::new(|| {
+    match config::value("OPSLINK_GITHUB_CA_BUNDLE") {
+        Ok(path) => github_roots(Path::new(&path)),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(_) => Err(()),
+    }
+});
+
+fn apply_snapshot(mut builder: ClientBuilder, snap: &RuntimeSnapshot, scope: ProxyScope) -> AppResult<ClientBuilder> {
+    if scope == ProxyScope::Github {
+        let roots = GITHUB_ROOTS.as_ref()
+            .map_err(|_| AppError::BadRequest("Cannot load configured GitHub CA bundle".into()))?;
+        for cert in roots {
+            builder = builder.add_root_certificate(cert.clone());
+        }
+    }
     if !snap.apply_to.allows(scope) {
         return Ok(builder.no_proxy());
     }
@@ -998,4 +1037,17 @@ mod tests {
         // Clean up global runtime snapshot after test
         reset_runtime_for_test();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn github_private_roots_reject_missing_relative_or_empty_files() {
+    assert!(github_roots(Path::new("cert.pem")).is_err());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    assert!(github_roots(file.path()).is_err());
+    std::fs::write(file.path(), b"wrong file type").unwrap();
+    assert!(github_roots(file.path()).is_err());
+    let path = file.path().to_owned();
+    drop(file);
+    assert!(github_roots(&path).is_err());
 }

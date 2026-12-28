@@ -134,6 +134,7 @@ fn field(section: &str, name: &str) -> Option<(String, Kind)> {
         ("server", "bind") => ("AEGIS_BIND", Text),
         ("server", "data_dir") => ("AEGIS_DATA_DIR", Text),
         ("server", "public_url") => ("OPSLINK_PUBLIC_URL", Text),
+        ("server", "github_ca_bundle") => ("OPSLINK_GITHUB_CA_BUNDLE", Text),
         ("server", "log") => ("RUST_LOG", Text),
         ("auth", "vault_idle_secs") => ("AEGIS_VAULT_IDLE_SECS", Integer(60, 315360000)),
         ("auth", "session_ttl_secs") => ("AEGIS_SESSION_TTL_SECS", Integer(300, 315360000)),
@@ -150,6 +151,9 @@ fn field(section: &str, name: &str) -> Option<(String, Kind)> {
         }
         ("database", "engine") => ("OPSLINK_DATABASE_ENGINE", Text),
         ("database", "url") => ("OPSLINK_DATABASE_URL", Text),
+        ("github_oauth", "client_id") => ("OPSLINK_GITHUB_CLIENT_ID", Text),
+        ("github_oauth", "client_secret") => ("OPSLINK_GITHUB_CLIENT_SECRET", Text),
+        ("github_oauth", "redirect_uri") => ("OPSLINK_GITHUB_REDIRECT_URI", Text),
         ("github", "client_id") => ("OPSLINK_GITHUB_SSO_CLIENT_ID", Text),
         ("github", "client_secret") => ("OPSLINK_GITHUB_SSO_CLIENT_SECRET", Text),
         ("google", "client_id") => ("OPSLINK_GOOGLE_CLIENT_ID", Text),
@@ -215,6 +219,7 @@ fn parse(source: &str) -> anyhow::Result<Settings> {
                 "server"
                     | "auth"
                     | "monitor"
+                    | "github_oauth"
                     | "github_app"
                     | "database"
                     | "github"
@@ -267,6 +272,11 @@ fn parse(source: &str) -> anyhow::Result<Settings> {
     }
     for (a, b, section) in [
         (
+            "OPSLINK_GITHUB_CLIENT_ID",
+            "OPSLINK_GITHUB_CLIENT_SECRET",
+            "github_oauth",
+        ),
+        (
             "OPSLINK_GITHUB_SSO_CLIENT_ID",
             "OPSLINK_GITHUB_SSO_CLIENT_SECRET",
             "github",
@@ -291,6 +301,26 @@ fn parse(source: &str) -> anyhow::Result<Settings> {
             out.contains_key(a) == out.contains_key(b),
             "Incomplete {section} credentials"
         );
+    }
+    if let Some(client) = out.get("OPSLINK_GITHUB_CLIENT_ID") {
+        ensure!(
+            Some(client) != out.get("OPSLINK_GITHUB_SSO_CLIENT_ID")
+                && Some(client) != out.get("OPSLINK_GITHUB_APP_CLIENT_ID"),
+            "Resource OAuth requires a separate GitHub OAuth App"
+        );
+        let origin = out
+            .get("OPSLINK_PUBLIC_URL")
+            .context("GitHub resource OAuth requires server.public_url")?;
+        if let Some(callback) = out.get("OPSLINK_GITHUB_REDIRECT_URI") {
+            ensure!(
+                callback
+                    == &format!(
+                        "{}/api/v1/github/oauth/callback",
+                        origin.trim_end_matches('/')
+                    ),
+                "GitHub resource OAuth callback must match server.public_url"
+            );
+        }
     }
     let app_fields = ["ID", "SLUG", "CLIENT_ID", "CLIENT_SECRET", "PRIVATE_KEY"];
     let configured = app_fields
@@ -407,6 +437,15 @@ mod file_tests {
         let sample = parse(include_str!("../opslink.toml.example")).unwrap();
         assert_eq!(sample["AEGIS_DATA_DIR"], "/data");
         assert!(!sample.contains_key("OPSLINK_GITHUB_SSO_CLIENT_ID"));
+        let gh = "[server]\npublic_url='https://ops.example'\n[github_oauth]\nclient_id='resource'\nclient_secret='test'";
+        assert_eq!(parse(gh).unwrap()["OPSLINK_GITHUB_CLIENT_ID"], "resource");
+        assert!(
+            parse(&format!(
+                "{gh}\n[github]\nclient_id='resource'\nclient_secret='test'"
+            ))
+            .is_err()
+        );
+        assert!(parse(&format!("{gh}\nredirect_uri='https://other.example/'")).is_err());
         assert_eq!(sample["OPSLINK_LOGIN_CACHE_SECS"], "1800");
         let s=parse("[server]\npublic_url='https://ops.example'\n[github]\nclient_id='id'\nclient_secret='a$b#c'\n[agent.model_prices.demo]\ninput=2.5\n[diagnostics.targets.host]\nallow_patch=false").unwrap();
         assert_eq!(s["OPSLINK_GITHUB_SSO_CLIENT_SECRET"], "a$b#c");

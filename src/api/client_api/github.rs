@@ -18,7 +18,11 @@ use serde::Serialize;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-const MAX_READ_BYTES: usize = 256 * 1024;
+mod accounts;
+mod user_oauth;
+pub(crate) use accounts::{Subject, permission_scopes, require_active_account, safe_permissions, save_pat, suspend_account};
+
+const MAX_READ_BYTES: usize = 1024 * 1024;
 const MAX_RETURN_BYTES: usize = 64 * 1024;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 
@@ -51,7 +55,7 @@ pub(crate) async fn lock_test_github_api_base(base_url: String) -> TestGithubBas
     TestGithubBaseGuard { _lock: guard }
 }
 
-fn api_base() -> String {
+pub(crate) fn api_base() -> String {
     #[cfg(test)]
     if let Some(url) = TEST_GITHUB_API_BASE
         .read()
@@ -63,7 +67,7 @@ fn api_base() -> String {
     GITHUB_API_BASE.to_owned()
 }
 
-fn http_client() -> AppResult<Client> {
+pub(crate) fn http_client() -> AppResult<Client> {
     #[cfg(test)]
     if TEST_GITHUB_API_BASE
         .read()
@@ -97,9 +101,11 @@ fn http_client() -> AppResult<Client> {
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .merge(user_oauth::routes())
         .route("/github/accounts", get(list_accounts).post(save_account))
         .route("/github/accounts/{id}", delete(delete_account))
         .route("/github/accounts/{id}/verify", post(verify_account))
+        .route("/github/accounts/{id}/status", post(accounts::change_status))
 }
 
 pub(super) fn key_aad(id: &str) -> String {
@@ -183,6 +189,7 @@ pub(super) async fn load_github_account_for_sealing(
     let (ciphertext, _version): (String, i64) = st
         .db
         .with_conn(move |c| {
+            require_active_account(c, &id_q)?;
             c.query_row(
                 "SELECT ciphertext, version FROM project_keys WHERE id=? AND kind='github'",
                 [id_q],
@@ -263,6 +270,10 @@ fn sanitize_json(val: Value, token: &str) -> Value {
                         | "private_key"
                         | "client_secret"
                         | "authorization"
+                        | "secret"
+                        | "password"
+                        | "temporary_clone_token"
+                        | "download_url"
                 ) {
                     out.insert(k, Value::String("[REDACTED]".into()));
                 } else {
@@ -284,6 +295,7 @@ fn bound_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
 }
 
 struct MintResult {
+    expires_at: Option<i64>,
     token: Zeroizing<String>,
     permissions: Value,
     repository_selection: String,
@@ -340,6 +352,7 @@ async fn mint_app_installation_token(
         .unwrap_or("")
         .to_owned();
     Ok(MintResult {
+        expires_at: val["expires_at"].as_str().and_then(accounts::parse_expiry),
         token,
         permissions,
         repository_selection,
@@ -354,6 +367,9 @@ struct GithubHttpResult {
     oauth_scopes: Vec<String>,
     rate_limit_remaining: Option<i64>,
     rate_limit_limit: Option<i64>,
+    rate_limit_reset: Option<i64>,
+    has_more: bool,
+    expires_at: Option<i64>,
 }
 
 async fn raw_github_request(
@@ -408,6 +424,14 @@ async fn raw_github_request(
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.parse::<i64>().ok());
 
+    let rate_limit_reset = resp.headers().get("x-ratelimit-reset")
+        .and_then(|h| h.to_str().ok()).and_then(|s| s.parse::<i64>().ok());
+    let has_more = resp.headers().get_all("link").iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|entry| entry.split(';').skip(1).any(|param| param.trim() == r#"rel="next""#));
+    let expires_at = resp.headers().get("github-authentication-token-expiration")
+        .and_then(|h| h.to_str().ok()).and_then(accounts::parse_expiry);
     let mut buf = Vec::new();
     let mut truncated_read = false;
     while let Some(chunk) = resp
@@ -432,6 +456,9 @@ async fn raw_github_request(
         oauth_scopes,
         rate_limit_remaining,
         rate_limit_limit,
+        rate_limit_reset,
+        has_more,
+        expires_at,
     })
 }
 
@@ -457,6 +484,12 @@ fn parse_github_error_message(body_raw: &[u8], status: u16, token: &str) -> (Str
 // ============================================================================
 
 pub(super) fn list_bound_accounts_conn(c: &Connection) -> AppResult<Vec<Value>> {
+    Ok(list_accounts_conn(c)?.into_iter()
+        .filter(|a| !matches!(a["status"].as_str(), Some("disabled" | "expired")))
+        .collect())
+}
+
+pub(crate) fn list_accounts_conn(c: &Connection) -> AppResult<Vec<Value>> {
     let mut stmt = c.prepare(
         "SELECT pk.id, pk.label, pk.version, pk.updated, pk.verified, \
                 COALESCE(m.auth_kind, CASE WHEN pk.id LIKE 'app-%' THEN 'github_app' WHEN pk.id LIKE 'oauth-%' THEN 'oauth' ELSE 'pat' END), \
@@ -467,7 +500,9 @@ pub(super) fn list_bound_accounts_conn(c: &Connection) -> AppResult<Vec<Value>> 
                 m.last_error, COALESCE(m.verified_at, pk.verified), \
                 (SELECT count(*) FROM access_key_github_grants g \
                    JOIN access_key_profiles p ON p.key_kind=g.key_kind AND p.key_id=g.key_id \
-                  WHERE g.account_id=pk.id AND p.run_mode='unattended') \
+                  WHERE g.account_id=pk.id AND p.run_mode='unattended'), \
+                m.github_id, COALESCE(m.avatar_url,''), m.expires_at, m.installation_token_expires_at, \
+                m.rate_limit_remaining, m.rate_limit_limit, m.rate_limit_reset, m.disabled_at \
          FROM project_keys pk \
          LEFT JOIN github_account_meta m ON m.account_id = pk.id \
          WHERE pk.kind = 'github' \
@@ -483,6 +518,8 @@ pub(super) fn list_bound_accounts_conn(c: &Connection) -> AppResult<Vec<Value>> 
             let permissions: Value = serde_json::from_str(&perms_raw).unwrap_or_else(|_| json!({}));
             let orgs: Value = serde_json::from_str(&orgs_raw).unwrap_or_else(|_| json!([]));
             let verified_at: Option<i64> = r.get(16)?;
+            let expires_at: Option<i64> = r.get(20)?;
+            let disabled_at: Option<i64> = r.get(25)?;
             Ok(json!({
                 "account_id": id,
                 "id": id,
@@ -503,7 +540,19 @@ pub(super) fn list_bound_accounts_conn(c: &Connection) -> AppResult<Vec<Value>> 
                 "repository_selection": r.get::<_, String>(14)?,
                 "last_error": r.get::<_, Option<String>>(15)?,
                 "verified_at": verified_at,
-                "status": if r.get::<_, Option<String>>(15)?.is_some() {
+                "github_id": r.get::<_, Option<i64>>(18)?,
+                "avatar_url": r.get::<_, String>(19)?,
+                "expires_at": expires_at,
+                "installation_token_expires_at": r.get::<_, Option<i64>>(21)?,
+                "rate_limit_remaining": r.get::<_, Option<i64>>(22)?,
+                "rate_limit_limit": r.get::<_, Option<i64>>(23)?,
+                "rate_limit_reset": r.get::<_, Option<i64>>(24)?,
+                "disabled_at": disabled_at,
+                "status": if disabled_at.is_some() {
+                    "disabled"
+                } else if expires_at.is_some_and(|exp| exp <= chrono::Utc::now().timestamp()) {
+                    "expired"
+                } else if r.get::<_, Option<String>>(15)?.is_some() {
                     "error"
                 } else if verified_at.is_some() {
                     "verified"
@@ -569,9 +618,12 @@ pub(crate) fn query_affected_unattended_github_keys(
     Ok(rows)
 }
 
-async fn list_accounts(State(st): State<AppState>, _auth: UnlockedAuth) -> AppResult<Json<Value>> {
+async fn list_accounts(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
     let app_cfg = github_settings(&st).await.ok().flatten();
+    let selection = crate::api::projects::github_overview(&st, &auth).await?;
     let app_info = json!({
+        "enabled": selection["enabled"],
+        "installations": selection["installations"],
         "configured": app_cfg.is_some(),
         "slug": app_cfg.as_ref().map(|a| a.slug.clone()),
         "app_id": app_cfg.as_ref().map(|a| a.app_id.clone()),
@@ -579,7 +631,7 @@ async fn list_accounts(State(st): State<AppState>, _auth: UnlockedAuth) -> AppRe
     });
     let (sso, accounts) = st
         .db
-        .with_conn(|c| Ok((sso_separation_summary(c)?, list_bound_accounts_conn(c)?)))
+        .with_conn(|c| Ok((sso_separation_summary(c)?, list_accounts_conn(c)?)))
         .await?;
     Ok(Json(json!({
         "sso": sso,
@@ -604,120 +656,9 @@ async fn save_account(
     auth: UnlockedAuth,
     Json(input): Json<SaveGithubAccountReq>,
 ) -> AppResult<Json<Value>> {
-    let token = Zeroizing::new(input.token);
-    let label = input.label.trim().to_owned();
-    let raw = token.trim();
-    if label.is_empty()
-        || label.chars().count() > 60
-        || label.chars().any(char::is_control)
-        || !(8..=4096).contains(&raw.len())
-        || !raw.bytes().all(|b| b.is_ascii_graphic())
-        || label.contains(raw)
-    {
-        return Err(bad("请输入有效的 GitHub 账户名称和完整 Token，请勿将令牌用作名称"));
-    }
-    if input
-        .id
-        .as_deref()
-        .is_some_and(|v| v.starts_with("oauth-") || v.starts_with("app-"))
-    {
-        return Err(bad("GitHub App / OAuth 连接请通过 GitHub 重新授权"));
-    }
-    let create = input.id.is_none();
-    let id = input.id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    let aad = key_aad(&id);
-    let ciphertext = st.vault.encrypt(aad.as_bytes(), raw).await?;
-    let actor = auth.session.identity.username.clone();
-    let id_db = id.clone();
-    let label_db = label.clone();
-    let version_in = input.version;
-
-    let (version, affected) = st
-        .db
-        .with_conn(move |c| {
-            let tx = c.unchecked_transaction()?;
-            if tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM project_keys WHERE label=? AND id!=?)",
-                params![label_db, id_db],
-                |r| r.get::<_, bool>(0),
-            )? {
-                return Err(bad("该 GitHub 账户名称已存在"));
-            }
-            let new_ver = if create {
-                tx.execute(
-                    "INSERT INTO project_keys(id, kind, label, ciphertext) VALUES(?, 'github', ?, ?)",
-                    params![id_db, label_db, ciphertext],
-                )?;
-                tx.execute(
-                    "INSERT INTO github_account_meta(account_id, auth_kind, updated_at) \
-                     VALUES(?, 'pat', unixepoch()) \
-                     ON CONFLICT(account_id) DO UPDATE SET auth_kind='pat', updated_at=unixepoch()",
-                    [&id_db],
-                )?;
-                1
-            } else {
-                let running: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM project_releases WHERE key_id=? AND status='running')",
-                    [&id_db],
-                    |r| r.get(0),
-                )?;
-                if running {
-                    return Err(AppError::Conflict("有正在运行的部署任务依赖该 GitHub 凭据".into()));
-                }
-                let updated = if let Some(v) = version_in {
-                    tx.execute(
-                        "UPDATE project_keys SET label=?, ciphertext=?, version=version+1, verified=NULL, updated=unixepoch() \
-                         WHERE id=? AND kind='github' AND version=?",
-                        params![label_db, ciphertext, id_db, v],
-                    )?
-                } else {
-                    tx.execute(
-                        "UPDATE project_keys SET label=?, ciphertext=?, version=version+1, verified=NULL, updated=unixepoch() \
-                         WHERE id=? AND kind='github'",
-                        params![label_db, ciphertext, id_db],
-                    )?
-                };
-                if updated != 1 {
-                    return Err(stale());
-                }
-                tx.query_row(
-                    "SELECT version FROM project_keys WHERE id=?",
-                    [&id_db],
-                    |r| r.get::<_, i64>(0),
-                )?
-            };
-            tx.execute(
-                "INSERT INTO jobs(kind, target, actor, finished, status) VALUES(?, ?, ?, unixepoch(), 'success')",
-                params![
-                    if create { "github.account.create" } else { "github.account.rotate" },
-                    &id_db,
-                    &actor
-                ],
-            )?;
-            let affected = if create {
-                Vec::new()
-            } else {
-                query_affected_unattended_github_keys(&tx, &id_db)?
-            };
-            tx.commit()?;
-            Ok((new_ver, affected))
-        })
-        .await?;
-
-    let verification = if input.verify {
-        Some(verify_account_inner(&st, &id, &auth.session.identity.username).await?)
-    } else {
-        None
-    };
-
-    Ok(Json(json!({
-        "ok": true,
-        "id": id,
-        "account_id": id,
-        "version": version,
-        "affected_unattended_keys": affected,
-        "verification": verification,
-    })))
+    Ok(Json(save_pat(
+        &st, auth, input.id, input.version, input.label, input.token, input.verify,
+    ).await?))
 }
 
 #[derive(Deserialize)]
@@ -734,10 +675,11 @@ async fn delete_account(
     Json(req): Json<DeleteGithubAccountReq>,
 ) -> AppResult<Json<Value>> {
     let removed = id.clone();
-    let actor = auth.session.identity.username;
     st.db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx, &auth)?;
+            let actor = auth.session.identity.username;
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_releases WHERE key_id=? AND status='running')",
                 [&id],
@@ -765,6 +707,7 @@ async fn delete_account(
                 "INSERT INTO jobs(kind, target, actor, finished, status) VALUES('github.account.delete', ?, ?, unixepoch(), 'success')",
                 params![id, actor],
             )?;
+            operations::audit(&tx,&id,&actor,"github.account.delete",&id,"success",&Uuid::new_v4().to_string(),json!({}))?;
             tx.commit()?;
             Ok(())
         })
@@ -773,327 +716,14 @@ async fn delete_account(
     Ok(Json(json!({"removed": true, "id": removed})))
 }
 
-pub(crate) async fn verify_account_inner(
-    st: &AppState,
-    account_id: &str,
-    actor: &str,
-) -> AppResult<Value> {
-    crate::api::projects::github_forget_tokens(st, account_id).await;
-    let id_q = account_id.to_owned();
-    let (version, ciphertext): (i64, String) = st
-        .db
-        .with_conn(move |c| {
-            c.query_row(
-                "SELECT version, ciphertext FROM project_keys WHERE id=? AND kind='github'",
-                [id_q],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| bad("Unknown GitHub account"))
-        })
-        .await?;
-
-    let aad = key_aad(account_id);
-    let plain = st.vault.decrypt(aad.as_bytes(), &ciphertext).await?;
-    let auth_kind = infer_auth_kind(account_id);
-
-    let (
-        github_login,
-        account_type,
-        scopes,
-        permissions,
-        private_repos_access,
-        orgs,
-        installation_id,
-        app_id,
-        repository_selection,
-        rate_remaining,
-        rate_limit,
-    ) = if auth_kind == "github_app" {
-        let reference: AppReference = serde_json::from_str(&plain)
-            .map_err(|_| bad("Invalid GitHub App installation reference"))?;
-        let app = github_settings(st)
-            .await?
-            .ok_or_else(|| bad("GitHub App settings are not configured"))?;
-        if reference.app_id != app.app_id || reference.installation == 0 {
-            return Err(bad("GitHub App installation does not match configured App ID"));
-        }
-        let minted = mint_app_installation_token(&app.client_id, &app.private_key, reference.installation).await?;
-        let repos_res = raw_github_request(
-            HttpMethod::GET,
-            "/installation/repositories",
-            &[("per_page".into(), "30".into())],
-            None,
-            &minted.token,
-        )
-        .await?;
-        if !repos_res.ok {
-            let (msg, details) =
-                parse_github_error_message(&repos_res.body_raw, repos_res.status, &minted.token);
-            record_verify_error(st, account_id, auth_kind, &msg).await;
-            return Err(AppError::Structured {
-                status: StatusCode::BAD_GATEWAY,
-                code: "GITHUB_VERIFY_FAILED".into(),
-                message: msg,
-                details: json!({"upstream_status": repos_res.status, "upstream_error": details}),
-            });
-        }
-        let body: Value = serde_json::from_slice(&repos_res.body_raw)
-            .map_err(|_| AppError::Upstream("Invalid GitHub installation repositories JSON".into()))?;
-        let repos = body["repositories"].as_array().cloned().unwrap_or_default();
-        let mut login = String::new();
-        let mut acc_type = String::from("Installation");
-        let mut org_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut has_private = false;
-        for repo in &repos {
-            if repo["private"].as_bool() == Some(true) {
-                has_private = true;
-            }
-            if let Some(ol) = repo["owner"]["login"].as_str() {
-                if login.is_empty() {
-                    login = ol.to_owned();
-                    acc_type = repo["owner"]["type"]
-                        .as_str()
-                        .unwrap_or("Installation")
-                        .to_owned();
-                }
-                if repo["owner"]["type"].as_str() == Some("Organization") {
-                    org_set.insert(ol.to_owned());
-                }
-            }
-        }
-        let mut scopes_vec: Vec<String> = Vec::new();
-        if let Some(pm) = minted.permissions.as_object() {
-            for (k, v) in pm {
-                if let Some(level) = v.as_str() {
-                    scopes_vec.push(format!("{k}:{level}"));
-                    if k == "contents" && matches!(level, "read" | "write") {
-                        // Installation with contents permission can access any private repos installed
-                        has_private = has_private || minted.repository_selection == "all" || !repos.is_empty();
-                    }
-                }
-            }
-        }
-        scopes_vec.sort();
-        (
-            login,
-            acc_type,
-            scopes_vec,
-            minted.permissions,
-            has_private,
-            org_set.into_iter().collect::<Vec<_>>(),
-            Some(reference.installation as i64),
-            Some(reference.app_id),
-            minted.repository_selection,
-            repos_res.rate_limit_remaining,
-            repos_res.rate_limit_limit,
-        )
-    } else {
-        let user_res = raw_github_request(HttpMethod::GET, "/user", &[], None, &plain).await?;
-        if !user_res.ok {
-            let (msg, details) =
-                parse_github_error_message(&user_res.body_raw, user_res.status, &plain);
-            record_verify_error(st, account_id, auth_kind, &msg).await;
-            return Err(AppError::Structured {
-                status: StatusCode::BAD_GATEWAY,
-                code: "GITHUB_VERIFY_FAILED".into(),
-                message: msg,
-                details: json!({"upstream_status": user_res.status, "upstream_error": details}),
-            });
-        }
-        let user_val: Value = serde_json::from_slice(&user_res.body_raw)
-            .map_err(|_| AppError::Upstream("Invalid GitHub /user JSON".into()))?;
-        let login = user_val["login"]
-            .as_str()
-            .ok_or_else(|| bad("GitHub Token 未返回有效账户 login"))?
-            .to_owned();
-        let acc_type = user_val["type"].as_str().unwrap_or("User").to_owned();
-
-        // Probe private repo visibility cleanly (works for both classic PAT and fine-grained PAT!)
-        let priv_res = raw_github_request(
-            HttpMethod::GET,
-            "/user/repos",
-            &[
-                ("visibility".into(), "private".into()),
-                ("affiliation".into(), "owner,collaborator,organization_member".into()),
-                ("per_page".into(), "1".into()),
-            ],
-            None,
-            &plain,
-        )
-        .await;
-        let has_private_probe = priv_res.as_ref().is_ok_and(|r| {
-            r.ok && serde_json::from_slice::<Value>(&r.body_raw)
-                .ok()
-                .and_then(|v| v.as_array().map(|a| !a.is_empty()))
-                .unwrap_or(false)
-        });
-        let has_repo_scope = user_res
-            .oauth_scopes
-            .iter()
-            .any(|s| s == "repo" || s == "repo:all");
-        let private_access = has_repo_scope || has_private_probe;
-
-        // Probe accessible organizations
-        let orgs_res = raw_github_request(
-            HttpMethod::GET,
-            "/user/orgs",
-            &[("per_page".into(), "30".into())],
-            None,
-            &plain,
-        )
-        .await;
-        let orgs: Vec<String> = orgs_res
-            .ok()
-            .filter(|r| r.ok)
-            .and_then(|r| serde_json::from_slice::<Value>(&r.body_raw).ok())
-            .and_then(|v| v.as_array().cloned())
-            .map(|arr| {
-                arr.into_iter()
-                    .filter_map(|o| o["login"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let token_kind = if plain.starts_with("github_pat_") {
-            "fine_grained_pat"
-        } else if plain.starts_with("ghp_") {
-            "classic_pat"
-        } else if plain.starts_with("gho_") {
-            "oauth_token"
-        } else {
-            auth_kind
-        };
-        let perms = json!({
-            "token_kind": token_kind,
-            "oauth_scopes": user_res.oauth_scopes,
-            "private_repos_probe": has_private_probe,
-            "orgs_count": orgs.len(),
-        });
-        let scopes_out = if user_res.oauth_scopes.is_empty() && token_kind == "fine_grained_pat" {
-            let mut inferred = vec!["fine_grained".to_owned()];
-            if private_access {
-                inferred.push("private_repos".to_owned());
-            }
-            inferred
-        } else {
-            user_res.oauth_scopes
-        };
-        (
-            login,
-            acc_type,
-            scopes_out,
-            perms,
-            private_access,
-            orgs,
-            None,
-            None,
-            String::new(),
-            user_res.rate_limit_remaining,
-            user_res.rate_limit_limit,
-        )
-    };
-
-    let id_save = account_id.to_owned();
-    let actor_save = actor.to_owned();
-    let ak_save = auth_kind.to_owned();
-    let login_save = github_login.clone();
-    let type_save = account_type.clone();
-    let scopes_json = json!(scopes).to_string();
-    let perms_json = permissions.to_string();
-    let orgs_json = json!(orgs).to_string();
-    let sel_save = repository_selection.clone();
-    let app_id_save = app_id.clone();
-
-    st.db
-        .with_conn(move |c| {
-            let tx = c.unchecked_transaction()?;
-            if tx.execute(
-                "UPDATE project_keys SET verified=unixepoch() WHERE id=? AND kind='github' AND version=?",
-                params![id_save, version],
-            )? != 1
-            {
-                return Err(stale());
-            }
-            tx.execute(
-                "INSERT INTO github_account_meta(\
-                    account_id, auth_kind, github_login, account_type, scopes_json, permissions_json, \
-                    private_repos_access, orgs_json, installation_id, app_id, repository_selection, \
-                    last_error, verified_at, updated_at\
-                 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, unixepoch(), unixepoch()) \
-                 ON CONFLICT(account_id) DO UPDATE SET \
-                    auth_kind=excluded.auth_kind, github_login=excluded.github_login, \
-                    account_type=excluded.account_type, scopes_json=excluded.scopes_json, \
-                    permissions_json=excluded.permissions_json, \
-                    private_repos_access=excluded.private_repos_access, orgs_json=excluded.orgs_json, \
-                    installation_id=excluded.installation_id, app_id=excluded.app_id, \
-                    repository_selection=excluded.repository_selection, last_error=NULL, \
-                    verified_at=unixepoch(), updated_at=unixepoch()",
-                params![
-                    id_save,
-                    ak_save,
-                    login_save,
-                    type_save,
-                    scopes_json,
-                    perms_json,
-                    if private_repos_access { 1 } else { 0 },
-                    orgs_json,
-                    installation_id,
-                    app_id_save,
-                    sel_save,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO jobs(kind, target, actor, finished, status) VALUES('github.account.verify', ?, ?, unixepoch(), 'success')",
-                params![id_save, actor_save],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
-
-    Ok(json!({
-        "verified": true,
-        "account_id": account_id,
-        "auth_kind": auth_kind,
-        "purpose": "repo_access",
-        "github_login": github_login,
-        "account_type": account_type,
-        "scopes": scopes,
-        "permissions": permissions,
-        "private_repos_access": private_repos_access,
-        "orgs": orgs,
-        "installation_id": installation_id,
-        "repository_selection": repository_selection,
-        "rate_limit_remaining": rate_remaining,
-        "rate_limit_limit": rate_limit,
-    }))
-}
-
-async fn record_verify_error(st: &AppState, account_id: &str, auth_kind: &str, msg: &str) {
-    let id = account_id.to_owned();
-    let ak = auth_kind.to_owned();
-    let err_msg = msg.chars().take(240).collect::<String>();
-    let _ = st
-        .db
-        .with_conn(move |c| {
-            c.execute(
-                "INSERT INTO github_account_meta(account_id, auth_kind, last_error, updated_at) \
-                 VALUES(?, ?, ?, unixepoch()) \
-                 ON CONFLICT(account_id) DO UPDATE SET last_error=excluded.last_error, updated_at=unixepoch()",
-                params![id, ak, err_msg],
-            )?;
-            Ok(())
-        })
-        .await;
-}
+pub(crate) use accounts::verify_account_inner;
 
 async fn verify_account(
     State(st): State<AppState>,
     auth: UnlockedAuth,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let res = verify_account_inner(&st, &id, &auth.session.identity.username).await?;
+    let res = verify_account_inner(&st, &id, auth).await?;
     Ok(Json(res))
 }
 
@@ -1101,8 +731,11 @@ async fn verify_account(
 // 2. Per-Key Grant Loading & Token Resolution (Manual + Unattended)
 // ============================================================================
 
-#[derive(Clone, Debug)]
+pub(in crate::api) mod operations;
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct GithubKeyContext {
+    pub workspace_proof: Option<String>,
     pub key_kind: String,
     pub admission: (i64,i64),
     pub key_id: String,
@@ -1156,7 +789,7 @@ pub(super) fn load_key_github_grants(
          FROM access_key_github_grants g \
          JOIN project_keys pk ON pk.id = g.account_id AND pk.kind = 'github' \
          LEFT JOIN github_account_meta m ON m.account_id = pk.id \
-         WHERE g.key_kind = ? AND g.key_id = ? \
+         WHERE g.key_kind = ? AND g.key_id = ? AND m.disabled_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>unixepoch()) \
          ORDER BY pk.label, g.account_id",
     )?;
     let rows = stmt
@@ -1173,7 +806,8 @@ pub(super) fn load_key_github_grants(
                 allow_read: r.get::<_, i64>(5)? != 0,
                 allow_write: r.get::<_, i64>(6)? != 0,
                 allow_delete: r.get(7)?,
-                repo_allowlist: serde_json::from_str(&allowlist_raw).unwrap_or_default(),
+                repo_allowlist: serde_json::from_str(&allowlist_raw).map_err(|e|
+                    rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e)))?,
                 generation: r.get(9)?,
                 binding: r.get(10)?,
                 sealed: r.get(11)?,
@@ -1218,7 +852,7 @@ async fn resolve_grant(
     }
     grants
         .into_iter()
-        .find(|g| g.account_id == requested_account_id || g.label.eq_ignore_ascii_case(requested_account_id))
+        .find(|g| g.account_id == requested_account_id)
         .ok_or_else(|| AppError::Structured {
             status: StatusCode::FORBIDDEN,
             code: "CLIENT_SCOPE".into(),
@@ -1502,6 +1136,7 @@ pub(super) async fn tool_github_repos_list(
     let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
 
     let mut raw_repos: Vec<Value> = Vec::new();
+    let mut next_page = false;
     let mut rate_remaining = None;
     let max_fetch_pages = if !query_text.is_empty() || !owner_filter.is_empty() {
         3u64
@@ -1561,6 +1196,7 @@ pub(super) async fn tool_github_repos_list(
         } else {
             val.as_array().cloned().unwrap_or_default()
         };
+        next_page = resp.has_more;
         let batch_len = batch.len();
         raw_repos.extend(batch);
         if (batch_len as u64) < fetch_per_page {
@@ -1653,7 +1289,7 @@ pub(super) async fn tool_github_repos_list(
     }
 
     let total_matched = filtered.len();
-    let has_more = filtered.len() > per_page as usize;
+    let has_more = if max_fetch_pages > 1 { filtered.len() > (page * per_page) as usize } else { next_page };
     if max_fetch_pages > 1 {
         let start = ((page - 1) * per_page) as usize;
         filtered = filtered
@@ -1884,7 +1520,7 @@ pub(super) async fn tool_github_repo_get(
         let encoded_path = normalized_path
             .split('/')
             .filter(|s| !s.is_empty())
-            .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
+            .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>().replace('+',"%20"))
             .collect::<Vec<_>>()
             .join("/");
         let endpoint = if encoded_path.is_empty() {
@@ -1965,6 +1601,7 @@ fn validate_github_api_path(raw: &str, is_write: bool) -> AppResult<(String, Opt
     if !p.starts_with('/')
         || p.len() > 512
         || p.contains("..")
+        || p.contains('%')
         || p.contains("//")
         || p.contains('?')
         || p.contains('#')
@@ -2151,11 +1788,11 @@ pub(super) async fn tool_github_api_call(
                     details: json!({"account_id": grant.account_id, "repo": format!("{o}/{r}")}),
                 });
             }
-        } else if is_write {
+        } else if is_write || path != "/rate_limit" {
             return Err(AppError::Structured {
                 status: StatusCode::FORBIDDEN,
                 code: "CLIENT_SCOPE".into(),
-                message: "Non-repository GitHub mutations are blocked when repo_allowlist is active".into(),
+                message: "Non-repository GitHub calls are blocked when repo_allowlist is active".into(),
                 details: json!({"account_id": grant.account_id, "path": path}),
             });
         }
@@ -2229,19 +1866,30 @@ pub(super) async fn tool_github_api_call(
         return Err(bad("body must be a JSON object or array"));
     }
 
-    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
-    if is_write && ctx.key_kind == "client" {
-        crate::api::client_api::write_boundary(
-            st,ctx.key_id.clone(),ctx.admission,"github_api_call","github.write",
-        ).await?;
+    if is_write {
+        return operations::legacy_write(st, ctx, &grant, &method_str, &path, args).await;
     }
+    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
     let resp = raw_github_request(method, &path, &query_pairs, body_opt, &token).await?;
 
+    // A truncated JSON fragment cannot be safely redacted by field name.
+    if resp.truncated_read {
+        return Err(bad("GitHub response is too large. Reduce per_page or use a smaller file"));
+    }
     let original_bytes = resp.body_raw.len();
     let (body_val, truncated, returned_bytes) = if resp.body_raw.is_empty() {
         (Value::Null, resp.truncated_read, 0usize)
     } else if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body_raw) {
-        let clean = sanitize_json(parsed, &token);
+        let mut clean = sanitize_json(parsed, &token);
+        if clean["encoding"] == "base64" && let Some(raw) = clean["content"].as_str() {
+            let decoded = B64_STD.decode(raw.replace(['\n','\r'], "")).map_err(|_|bad("Invalid GitHub file encoding"))?;
+            let text = std::str::from_utf8(&decoded).map_err(|_|bad("Binary content is unavailable"))?;
+            let safe = sanitize_str(text,&token);
+            if safe != text {
+                clean["content"] = json!(B64_STD.encode(safe));
+                clean["redacted"] = json!(true);
+            }
+        }
         let serialized = clean.to_string();
         if serialized.len() > MAX_RETURN_BYTES {
             let (bounded, _) = bound_utf8_bytes(&serialized, MAX_RETURN_BYTES);
@@ -2311,6 +1959,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tower::ServiceExt;
+    include!("github/operation_tests.rs");
 
     async fn http_json(
         app: &Router,
@@ -2688,7 +2337,7 @@ mod tests {
         assert_eq!(st_rw, StatusCode::OK, "create manual RW key: {rw_val}");
         let rw_token = rw_val["token"].as_str().unwrap().to_owned();
 
-        // 3. Verify cross-client discovery (REST, MCP, OpenAI, Gemini) immediately includes all 4 tools
+        // 3. Verify cross-client discovery (REST, MCP, OpenAI, Gemini) immediately includes all 6 tools
         let (st_tools, _, tools_val) = http_json(
             &app,
             Method::GET,
@@ -2706,6 +2355,8 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         for expected_tool in [
+            "github_operation",
+            "github_capabilities",
             "github_accounts_list",
             "github_repos_list",
             "github_repo_get",
@@ -2733,7 +2384,7 @@ mod tests {
         .await;
         assert_eq!(st_mcp_list, StatusCode::OK);
         assert_strict_jsonrpc_mcp(&mcp_list_val, &hdr_mcp_list, false);
-        assert_eq!(mcp_list_val["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(mcp_list_val["result"]["tools"].as_array().unwrap().len(), 6);
 
         let (st_oai, _, oai_val) = http_json(
             &app,
@@ -2745,7 +2396,7 @@ mod tests {
         )
         .await;
         assert_eq!(st_oai, StatusCode::OK);
-        assert_eq!(oai_val["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(oai_val["tools"].as_array().unwrap().len(), 6);
 
         let (st_gem, _, gem_val) = http_json(
             &app,
@@ -2759,10 +2410,10 @@ mod tests {
         assert_eq!(st_gem, StatusCode::OK);
         assert_eq!(
             gem_val["tools"][0]["functionDeclarations"].as_array().unwrap().len(),
-            4
+            6
         );
 
-        // 4. Execute all 4 tools via MCP & REST while verifying redaction and repo_allowlist
+        // 4. Execute all 6 tools via MCP & REST while verifying redaction and repo_allowlist
         let (st_repos, _, repos_val) = http_json(
             &app,
             Method::POST,
@@ -3048,6 +2699,17 @@ mod tests {
         .await;
         assert_eq!(st_dry_ok, StatusCode::OK);
         assert_eq!(dry_ok["decision"], json!("allow"));
+        for (repo, expected) in [("kiran-test/ix-web","allow"), ("kiran-test/other","deny")] {
+            let (status,_,out) = http_json(
+                &restarted_app, Method::POST,"/api/v1/access-center/dry-run",
+                Some(&cookie4),None,Some(json!({
+                    "key_kind":"client","key_id":ro_id,"simulate_vault_locked":true,
+                    "tool":"github_repo_get","account_id":gh_id,"arguments":{"repo":repo}
+                }))
+            ).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(out["decision"],expected);
+        }
 
         Ok(())
     }
@@ -3392,7 +3054,7 @@ mod tests {
         assert_eq!(save_val["cloud_grants_count"], json!(1));
         assert_eq!(save_val["github_grants_count"], json!(1));
 
-        // 4. Existing API key immediately discovers all 4 GitHub tools + existing SSH & cloud tools via MCP!
+        // 4. Existing API key immediately discovers GitHub tools + existing SSH & cloud tools via MCP!
         let (st_mcp_l, hdr_mcp_l, mcp_l) = http_json(
             &app,
             Method::POST,
