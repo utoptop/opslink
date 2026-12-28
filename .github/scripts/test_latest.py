@@ -123,5 +123,38 @@ class Latest(unittest.TestCase):
         self.check(READBACK=OLD, write=True, fail=True)
 
 
+class SignatureGate(unittest.TestCase):
+    def test_recovery_never_promotes_unverified_content(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            for name, content in {
+                "sleep": "exit 0",
+                "cosign": 'echo "$*" >> checks; exit 10',
+                "docker": r'echo "$*" >> commands; echo "{\"digest\":\"$SOURCE_DIGEST\"}"',
+            }.items():
+                tool = work / name
+                tool.write_text("#!/usr/bin/env bash\n" + content + "\n")
+                tool.chmod(0o700)
+            env = {
+                "PATH": folder + os.pathsep + os.defpath, "HOME": folder, "RUNNER_TEMP": folder,
+                "VERSION": "3.8.0", "RELEASE_SHA": "c" * 40, "SOURCE_DIGEST": SOURCE,
+                "GITHUB_REPOSITORY": "utoptop/opslink", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_WORKFLOW_REF": "utoptop/opslink/.github/workflows/docker-publish.yml@refs/heads/main",
+                "GHCR": GHCR, "HUB": HUB,
+            }
+            result = subprocess.run(
+                ["bash", str(SCRIPT.with_name("publish-index.sh")), "recover"],
+                cwd=work, env=env, timeout=10, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            expected = ("verify --certificate-identity https://github.com/utoptop/opslink/"
+                        ".github/workflows/docker-publish.yml@refs/tags/v3.8.0 "
+                        "--certificate-oidc-issuer https://token.actions.githubusercontent.com "
+                        f"{GHCR}@{SOURCE}")
+            self.assertEqual((work / "checks").read_text().splitlines(), [expected] * 5, result.stdout)
+            self.assertNotIn("create", (work / "commands").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,8 +49,21 @@ verify_index() {
 }
 
 verify_signature() {
-  cosign verify --certificate-identity "$2" \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com "$1" >/dev/null
+  # A pushed signature can take time to appear in the registry's referrers.
+  # Only repeat the read. The expected digest and OIDC identity never change.
+  local wait
+  for wait in 0 4 8 16 32; do
+    if (( wait )); then
+      echo "::notice::Retrying signature verification for $1 after ${wait}s"
+      sleep "$wait"
+    fi
+    if cosign verify --certificate-identity "$2" \
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com "$1" >/dev/null; then
+      return 0
+    fi
+  done
+  echo "::error::Cannot verify $1 against the required signing identity $2" >&2
+  return 1
 }
 
 case "$1" in
