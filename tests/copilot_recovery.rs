@@ -5,6 +5,15 @@ use tempfile::tempdir;
 fn upgrade_fixture(c: &Connection) {
     c.execute_batch("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT);
  INSERT INTO schema_migrations VALUES(8,'previous');
+ -- v3 created audit_logs. v31 indexes its GitHub entries and must preserve
+ -- even an old imported record with invalid details.
+ CREATE TABLE audit_logs(
+   id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, category TEXT NOT NULL,
+   host_id TEXT, host_name TEXT, action TEXT NOT NULL, summary TEXT NOT NULL,
+   status TEXT NOT NULL, details_json TEXT NOT NULL DEFAULT '{}'
+ );
+ INSERT INTO audit_logs(timestamp,category,action,summary,status,details_json)
+ VALUES('0','github','import','historical','done','legacy');
  CREATE TABLE sessions(token_hash TEXT PRIMARY KEY);
  CREATE TABLE hosts(id TEXT PRIMARY KEY,hostname TEXT,port INTEGER,username TEXT,jump_host_id TEXT,name TEXT,tags TEXT DEFAULT '[]');
  CREATE TABLE host_metrics(id INTEGER PRIMARY KEY, host_id TEXT, sampled_at TEXT, cpu_percent REAL, mem_total_kb INTEGER, mem_used_percent REAL, disk_max_percent REAL, net_rx_bps REAL, net_tx_bps REAL, container_running INTEGER, payload_json TEXT);
@@ -54,6 +63,8 @@ async fn upgrades_v8_and_rolls_back_entire_migration_on_sql_failure() {
     for _ in 0..2 {
         let db = Database::open(&path).unwrap();
         db.with_conn(|c|{
+ assert_eq!(c.query_row("SELECT details_json FROM audit_logs WHERE id=1",[],|r|r.get::<_,String>(0))?,"legacy");
+ assert!(c.prepare("SELECT id FROM github_plans").is_ok());
  assert_eq!(c.query_row("SELECT owner FROM ai_sessions",[],|r|r.get::<_,String>(0))?,"owner");
  assert_eq!(c.query_row("SELECT group_concat(status) FROM (SELECT status FROM ai_action_proposals ORDER BY id)",[],|r|r.get::<_,String>(0))?,"expired,unknown");
  assert_eq!(c.query_row("SELECT MAX(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0))?,31);
