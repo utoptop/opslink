@@ -210,6 +210,49 @@ pub(in crate::api::client_api) fn names(read: bool, write: bool) -> Vec<&'static
         .map(|o| o.name)
         .collect()
 }
+fn creates_repo(name: &str) -> bool {
+    matches!(name, "repos.create" | "orgs.create_repo")
+}
+
+// The user endpoint has no owner path parameter. Bind its implicit recipient
+// to the verified numeric subject as well as the App and installation.
+fn installation_owner(c: &Connection, id: &str) -> AppResult<Option<Value>> {
+    let identity = AppReference::from_account(id)?;
+    Ok(c.query_row(
+        "SELECT github_id,github_login,account_type FROM github_account_meta
+         WHERE account_id=? AND auth_kind='github_app' AND app_id=? AND installation_id=?
+           AND github_id>0 AND github_login<>'' AND account_type IN ('User','Organization')
+           AND disabled_at IS NULL",
+        params![id,identity.app_id,identity.installation],
+        |r|Ok(json!({"app_id":identity.app_id,"installation_id":identity.installation,
+            "github_id":r.get::<_,i64>(0)?,"github_login":r.get::<_,String>(1)?,
+            "account_type":r.get::<_,String>(2)?})),
+    ).optional()?)
+}
+
+fn creation_target(c: &Connection, input: &Input) -> AppResult<Option<Value>> {
+    if !creates_repo(&input.operation) || !input.account_id.starts_with("app-") {
+        return Ok(None);
+    }
+    let mut target = installation_owner(c, &input.account_id)?.ok_or_else(denied)?;
+    let login = val(&target,"github_login");
+    let matches_owner = login.eq_ignore_ascii_case(&input.owner);
+    let valid = match input.operation.as_str() {
+        "repos.create" => target["account_type"] == "User" && (input.owner.is_empty() || matches_owner),
+        "orgs.create_repo" => target["account_type"] == "Organization" && matches_owner,
+        _ => false,
+    };
+    if !valid { return Err(deny_policy("Repository owner must match the verified GitHub App installation")); }
+    let body = input.body.as_ref().unwrap_or(&Value::Null);
+    let name = val(body,"name");
+    if !input.repo.is_empty() || !valid_github_segment(&name)
+        || ["owner", "org", "organization", "owner_id"].iter().any(|key|body.get(*key).is_some()) {
+        return Err(bad("Provide a repository name in body.name and no alternative owner"));
+    }
+    target["full_name"] = json!(format!("{login}/{name}"));
+    Ok(Some(target))
+}
+
 pub(in crate::api::client_api) async fn capabilities(
     st: &AppState,
     ctx: &GithubKeyContext,
@@ -220,7 +263,19 @@ pub(in crate::api::client_api) async fn capabilities(
         return Err(bad("account_id is required"));
     }
     let grant = resolve_grant(st, ctx, &id).await?;
-    let p = st.db.with_conn(move |c| policy(c, &id)).await?;
+    let is_app = grant.auth_kind == "github_app";
+    let (p, permissions, owner) = st.db.with_conn(move |c| {
+        let permissions = if is_app {
+            let raw: String = c.query_row(
+                "SELECT permissions_json FROM github_account_meta WHERE account_id=? AND auth_kind='github_app'",
+                [&id], |r|r.get(0),
+            )?;
+            let value: Value = serde_json::from_str(&raw)?;
+            Some(safe_permissions(&value))
+        } else { None };
+        let owner = if is_app { installation_owner(c, &id)? } else { None };
+        Ok((policy(c, &id)?, permissions, owner))
+    }).await?;
     let ops: Vec<_> = SPECS
         .iter()
         .filter(|o| {
@@ -230,9 +285,23 @@ pub(in crate::api::client_api) async fn capabilities(
             {
                 return false;
             }
+            if creates_repo(o.name) {
+                if !p.branches.is_empty() { return false; }
+                if is_app {
+                    let kind = if o.name == "repos.create" { "User" } else { "Organization" };
+                    if !owner.as_ref().is_some_and(|v| v["account_type"] == kind)
+                        || !permissions.as_ref().is_some_and(|v| installation::allows(v,o.name,true)) {
+                        return false;
+                    }
+                }
+            }
+            if permissions.as_ref().is_some_and(|p| p.as_object().is_some_and(|m| !m.is_empty())
+                && !installation::allows(p, o.name, o.risk != "read")) {
+                return false;
+            }
             if grant.auth_kind == "github_app"
                 && o.path.starts_with("/user/")
-                && !matches!(o.name, "repos.list" | "packages.list" | "packages.versions")
+                && !matches!(o.name, "repos.list" | "repos.create" | "packages.list" | "packages.versions")
             {
                 return false;
             }
@@ -300,10 +369,15 @@ async fn token(
     version: i64,
     grant: Option<&GithubGrantRow>,
 ) -> AppResult<Zeroizing<String>> {
+    let spec = get_spec(&input.operation)?;
+    let operation = (spec.name, spec.risk != "read");
     if let Some(ctx) = &origin.key {
-        return Ok(resolve_bearer_token(st, ctx, grant.ok_or_else(denied)?)
+        return Ok(resolve_bearer_token(st, ctx, grant.ok_or_else(denied)?, Some(operation))
             .await?
             .0);
+    }
+    if infer_auth_kind(&input.account_id) == "github_app" {
+        return installation::panel_token(st, &input.account_id, version, operation).await;
     }
     let cred = crate::api::projects::credential(st, &input.account_id, Some("github")).await?;
     if cred.version != version {
@@ -362,7 +436,7 @@ async fn run(st: &AppState, origin: Origin, input: Input) -> AppResult<Value> {
         }
         return result;
     }
-    let snapshot = preflight(&spec, &input, &path, &token).await?;
+    let snapshot = preflight(st, &spec, &input, &path, &token).await?;
     enqueue(
         st, origin, input, spec, path, version, revision, snapshot, &trace,
     )
@@ -523,6 +597,11 @@ pub(in crate::api::client_api) fn preview_target(
             return Err(denied());
         }
         permitted(&input.owner, &input.repo)?;
+    }
+    if creation_target(c, &input)?.is_some() {
+        let raw:String = c.query_row("SELECT permissions_json FROM github_account_meta WHERE account_id=?",
+            [account],|r| r.get(0))?;
+        if !installation::allows(&serde_json::from_str(&raw)?,spec.name,true) { return Err(denied()); }
     }
     policy(c, account)?.authorize(&spec, &input)
 }

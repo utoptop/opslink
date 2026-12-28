@@ -367,7 +367,7 @@ async fn green_ci(base: &str, head: &str, token: &str) -> AppResult<Value> {
     Ok(json!(rows.iter().map(|v| &v["id"]).collect::<Vec<_>>()))
 }
 
-pub(super) async fn preflight(spec: &Spec, i: &Input, path: &str, token: &str) -> AppResult<Value> {
+pub(super) async fn preflight(st: &AppState, spec: &Spec, i: &Input, path: &str, token: &str) -> AppResult<Value> {
     let b = i.body.as_ref().unwrap_or(&Value::Null);
     ensure_no_secret(b)?;
     let allowed: &[&str] = match spec.name {
@@ -412,6 +412,11 @@ pub(super) async fn preflight(spec: &Spec, i: &Input, path: &str, token: &str) -
     }
     if spec.name == "assets.upload" {
         asset(b)?;
+    }
+    if creates_repo(spec.name) && i.account_id.starts_with("app-") {
+        let input=i.clone();
+        let target=st.db.with_conn(move|c| creation_target(c,&input)).await?.ok_or_else(denied)?;
+        return Ok(json!({"target":path,"installation_owner":target}));
     }
     if !spec.path.starts_with("/repos/") {
         return Ok(json!({"target":path}));

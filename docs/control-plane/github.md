@@ -1,6 +1,33 @@
 # GitHub 资源管理与变更审批
 
-适用版本为 OpsLink 3.7 系列。控制台入口为「集成 → GitHub」。界面示例使用本地夹具，见[账户](../screenshots/github/github-accounts-fixture.png)、[仓库](../screenshots/github/github-repository-fixture.png)、[审批](../screenshots/github/github-review-fixture.png)和[手机](../screenshots/github/github-mobile-fixture.png)。
+适用版本为 OpsLink 3.9 系列。控制台入口为「集成 → GitHub」。界面示例使用本地夹具，见[账户](../screenshots/github/github-accounts-fixture.png)、[仓库](../screenshots/github/github-repository-fixture.png)、[审批](../screenshots/github/github-review-fixture.png)和[手机](../screenshots/github/github-mobile-fixture.png)。
+
+## 连接第二个 GitHub 账号
+
+[应用选择与授权](../screenshots/github/github-multi-app-fixture.png) · [移动端导入](../screenshots/github/github-app-import-mobile-fixture.png)（隔离测试数据）
+
+1. 在「集成 → GitHub → 连接账号 → GitHub App」保留已有应用。独立管理时，在第二个 GitHub 账号下创建新的 Private 应用。若由同一个应用服务多个个人或组织，在创建新应用时主动选择 Public。公开安装不会公开仓库。
+2. 在 GitHub 确认实际可见性并只选择所需仓库。若看到 “is a private GitHub App”，请由所属账号打开 [Developer settings](https://github.com/settings/apps)，选择 Edit → Install App。组织应用在对应组织设置中安装。
+3. 返回 OpsLink，选中目标 App，授权并选择安装实例。浏览器用户令牌仅用于发现安装，个人安装校验当前用户 ID。应用私钥签发短期安装令牌。工作空间引用安装所对应的账户，再在授权中心指定仓库和操作。绑定本身不发放访问权。
+4. 需要写入时，在 GitHub 修改应用权限并由对应安装接受，回到 OpsLink 重新检测权限、验证账户，再重新授权受影响的客户端。建仓、提交、Issue、PR、Actions 和 Release 分别受 GitHub 实际权限、账号类型、仓库范围、分支策略和本地审批约束。GitHub 只允许用户令牌的接口需要单独的 OAuth 或 PAT 账户。服务不会自动借用其他账号的令牌。
+
+### 多 App 接口
+
+所有路径以 `/api/v1` 为前缀。管理操作需已解锁的管理员会话。新应用仅由创建它的 OpsLink 管理员管理。旧配置继续使用原有管理边界。App ID 采用十进制字符串，安装 ID 使用正整数。
+
+| 路径 | 用法 |
+| --- | --- |
+| GET /github/accounts | 新增 github_apps，保留 github_app 单应用兼容视图。没有唯一选择时显式指定 App ID。 |
+| POST /projects/github/manifest | 可选 organization 和 public，默认 false。使用一次性会话状态，应用注册后选择新应用。 |
+| POST /projects/github/apps | 导入 app_id、client_id、client_secret、private_key、visibility 和可选 webhook_secret。通过 GitHub GET /app 校验私钥与身份。轮换还需当前 version 和完整凭据，客户端密钥在用户授权时由 GitHub 验证。 |
+| POST /projects/github/apps/verify | 按 app_id 查询上游权限，检测到新注册表中已知权限变化会暂停相关安装。 |
+| POST /projects/github/connect | 传 app_id，使用 PKCE 进行安装发现。 |
+| POST /projects/github/install | 提交 app_id 和 installation_id。只接受当前授权会话列出的实例。 |
+| POST /projects/github/apps/uninstall | 传 app_id、installation_id、account_id、账户 version 及确认字符串 confirm，格式为 App ID/安装 ID。先停用本地访问，再请求 GitHub 删除安装。若网络中断或未收到 204，请人工核查，避免重试。 |
+
+在 GitHub 新增私钥后，在 OpsLink 替换凭据，验证新密钥工作，再在 GitHub 删除旧密钥并重新签发所需的后台授权。轮换不改变可见性。配置文件和旧单例凭据保持原有来源。可见性是创建时请求或导入时登记的值，GitHub 上的后续更改需在 GitHub 核对。应用密钥、Webhook Secret 和用户令牌请勿粘贴到聊天或日志中。
+
+应用级 Webhook 在导入时配置独立的 32–128 位随机可见 ASCII 密钥，回调使用 `/api/v1/projects/github/apps/{app_id}/webhook`。Manifest 注册时尚无 ID，统一使用 `/api/v1/projects/github/webhook`，通过 GitHub 目标 ID 选取候选密钥，然后验证原始请求体 HMAC、安装身份与重复投递。应用级接收只处理安装生命周期及安全失效，锁库时返回 503，解锁后请从 GitHub 手动重投。业务事件收件箱仍使用下文的账号级独立密钥。接入新账号需要用户授权，Webhook 不会自动创建访问权限。
 
 ## 授权边界
 

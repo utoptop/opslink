@@ -18,6 +18,7 @@ pub(super) fn check_live(
     let Some(k) = &origin.key else {
         let owner = origin.actor.strip_prefix("admin:").ok_or_else(denied)?;
         require_github_owner(c, id, owner)?;
+        creation_target(c,input)?;
         return Ok((version, 0, None));
     };
     let write = op.risk != "read";
@@ -66,6 +67,7 @@ pub(super) fn check_live(
             "Operation outside the authorized repository set",
         ));
     }
+    creation_target(c,input)?;
     Ok((version, p.revision, Some(g)))
 }
 
@@ -90,6 +92,10 @@ impl Binding {
             &get_spec(&self.input.operation)?,
             &self.input,
         )?;
+        if let Some(target) = creation_target(c,&self.input)?
+            && self.snapshot["installation_owner"] != target {
+            return Err(stale());
+        }
         if (self.version, self.revision) != (version, revision) {
             return Err(stale());
         }
@@ -388,7 +394,7 @@ pub(super) async fn decide(
             grant.as_ref(),
         )
         .await?;
-        if preflight(&spec, &binding.input, &path, &token).await? != binding.snapshot {
+        if preflight(&st, &spec, &binding.input, &path, &token).await? != binding.snapshot {
             return Err(stale());
         }
         Some(token)

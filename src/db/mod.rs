@@ -23,7 +23,7 @@ pub struct Database {
 }
 
 impl Database {
-    pub const VERSION: i64 = 32;
+    pub const VERSION: i64 = 33;
     pub fn open(path: &Path) -> AppResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -630,6 +630,15 @@ impl Database {
                 return Err(AppError::Internal("v32 migration foreign key violation".into()));
             }
             tx.execute("INSERT INTO schema_migrations VALUES(32,?1)", [Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+        }
+        if current_version < 33 && target >= 33 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("v33.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(AppError::Internal("v33 migration foreign key violation".into()));
+            }
+            tx.execute("INSERT INTO schema_migrations VALUES(33,?1)", [Utc::now().to_rfc3339()])?;
             tx.commit()?;
         }
         Ok(())

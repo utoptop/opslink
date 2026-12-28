@@ -214,6 +214,11 @@ export function Operation({
   const idem = useRef({ request: '', id: '' });
   const op = scope.catalog.find((c) => c.name === selected);
   const read = op?.risk === 'read';
+  const installationOwner =
+    scope.account.auth_kind === 'github_app' &&
+    (selected === 'repos.create' || selected === 'orgs.create_repo')
+      ? scope.account.github_login
+      : undefined;
   const params = selected === preset.operation ? preset.params || {} : {};
   const body = selected === preset.operation ? preset.body || {} : {};
   const fields = bodyFields[selected];
@@ -248,7 +253,11 @@ export function Operation({
       const payload = {
         account_id: scope.account.id,
         operation: op.name,
-        owner: value('owner') || undefined,
+        owner: installationOwner
+          ? ownerRequired
+            ? installationOwner
+            : undefined
+          : value('owner') || undefined,
         repo: value('repo') || undefined,
         params: args,
         body: data && Object.keys(data).length ? data : undefined,
@@ -344,6 +353,12 @@ export function Operation({
                 </code>
               </div>
               <p>{op.description}</p>
+              {installationOwner && (
+                <p>
+                  {t('创建到当前安装账号，需人工审批', 'Create for this installation with manual approval')} ·
+                  @{installationOwner}
+                </p>
+              )}
               {allowOwner && (
                 <div className="gh-fields">
                   <label>
@@ -351,7 +366,10 @@ export function Operation({
                     <Input
                       name="owner"
                       required={ownerRequired}
-                      defaultValue={preset.owner || (repoRequired ? scope.repository?.owner : '')}
+                      readOnly={!!installationOwner}
+                      defaultValue={
+                        installationOwner || preset.owner || (repoRequired ? scope.repository?.owner : '')
+                      }
                     />
                   </label>
                   {repoRequired && (

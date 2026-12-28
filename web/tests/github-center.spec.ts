@@ -3,6 +3,8 @@ import { test, expect, type Page } from '@playwright/test';
 const target = '/repos/{owner}/{repo}';
 const specs = [
   ['repos.list', '/user/repos'],
+  ['repos.create', '/user/repos', 'POST'],
+  ['orgs.create_repo', '/orgs/{owner}/repos', 'POST'],
   ['repos.get', target],
   ['branches.list', target + '/branches'],
   ['contents.get', target + '/contents/{path}'],
@@ -269,6 +271,44 @@ async function setup(page: Page, zh = false, role = 'admin') {
   return { actions, entry };
 }
 
+test('GitHub · private app installation help and empty authorization on mobile', async ({ page }, info) => {
+  await setup(page, true);
+  await page.route('**/api/v1/github/accounts', (route) =>
+    route.fulfill({
+      json: {
+        accounts: [],
+        github_app: {
+          enabled: true,
+          slug: 'opslink-example',
+          install_url: 'https://github.com/apps/opslink-example/installations/new',
+          installations: [],
+        },
+      },
+    }),
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#github=select');
+  await page.reload();
+  const setupView = page.locator('.gh-setup');
+  await expect(setupView).toContainText('opslink-example');
+  await expect(setupView.getByText(/未找到可用的安装实例/)).toBeVisible();
+  await expect(page.getByText(/已完成授权，请选择安装实例/)).toHaveCount(0);
+  await expect(setupView.locator('.proj-install-item')).toHaveCount(0);
+  await expect(setupView.getByRole('button', { name: '重新授权或换账号' })).toBeEnabled();
+  const settings = setupView.getByRole('link', { name: '个人开发者设置' });
+  await expect(settings).toBeVisible();
+  await expect(settings).toHaveAttribute('href', 'https://github.com/settings/apps');
+  await expect(settings).toHaveAttribute('target', '_blank');
+  await expect(setupView.getByRole('link', { name: '查看已安装的应用' })).toHaveAttribute(
+    'href',
+    'https://github.com/settings/installations',
+  );
+  expect(await setupView.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('private-app-help.png') });
+  await setupView.locator('summary').click();
+  await expect(settings).toBeHidden();
+});
+
 test('GitHub · browse and approve a bound change with no premature write', async ({ page }, info) => {
   const { actions } = await setup(page);
   const view = page.locator('.gh-shell');
@@ -480,4 +520,383 @@ test('GitHub · no accidental retries after an unknown approval outcome', async 
   await expect(modal).toContainText('Check the history');
   await expect(modal.getByRole('button', { name: 'Approve & execute' })).toHaveCount(0);
   expect(attempts).toBe(1);
+});
+
+async function multiApp(page: Page, callback = 'select') {
+  const { actions } = await setup(page);
+  const app = (app_id: string, slug: string, source: string, visibility: string) => ({
+    app_id,
+    slug,
+    source,
+    visibility,
+    install_url: 'https://github.com/apps/' + slug + '/installations/new',
+    client_id: 'client.' + app_id,
+    version: source === 'vault' ? 5 : 0,
+    webhook_configured: source === 'vault',
+    permissions: { contents: 'read' },
+  });
+  const apps = [
+    app('10', 'file-app', 'file', 'unknown'),
+    app('20', 'operations', 'vault', 'private'),
+    app('30', 'shared-app', 'vault', 'public'),
+    app('40', 'historical', 'legacy', 'unknown'),
+  ];
+  const account = {
+    ...accounts[1],
+    app_id: '20',
+    installation_id: 712,
+    account_type: 'Organization',
+    github_id: 82,
+    permissions: { administration: 'write' },
+  };
+  const calls: { name: string; data: Record<string, unknown> }[] = [];
+  const registration = 'https://github.com/settings/apps/new?state=fixture';
+  await page.route('https://github.com/**', (route) => route.fulfill({ status: 204 }));
+  await page.route('**/api/v1/projects/catalog', (route) =>
+    route.fulfill({
+      json: { github: { can_create: true, source: 'file', origin: 'https://ops.example.org' } },
+    }),
+  );
+  await page.route('**/api/v1/github/accounts', (route) =>
+    route.fulfill({
+      json: {
+        accounts: [
+          accounts[0],
+          account,
+          {
+            ...account,
+            id: 'gh-c',
+            label: 'Personal',
+            github_id: 83,
+            github_login: 'operator',
+            account_type: 'User',
+            installation_id: 713,
+            permissions: { repository_creation: 'write' },
+          },
+          {
+            ...account,
+            id: 'gh-d',
+            label: 'Read only',
+            github_id: 84,
+            github_login: 'reader',
+            installation_id: 714,
+            permissions: { administration: 'read' },
+          },
+        ],
+        github_app: {
+          ...apps[1],
+          enabled: true,
+          installations: [{ id: 712, login: 'builder', selection: 'selected' }],
+        },
+        github_apps: apps,
+      },
+    }),
+  );
+  await page.route('**/api/v1/projects/github/**', (route) => {
+    const req = route.request();
+    const name = new URL(req.url()).pathname.slice('/api/v1/projects/github/'.length);
+    const data = req.postDataJSON();
+    calls.push({ name, data });
+    if (name === 'manifest')
+      return route.fulfill({ json: { url: registration, manifest: { public: !!data.public } } });
+    if (name === 'connect')
+      return route.fulfill({
+        json: { url: 'https://github.com/login/oauth/authorize?state=test&client_id=client.20' },
+      });
+    if (name === 'install') return route.fulfill({ json: { id: account.id } });
+    if (name === 'apps/verify') {
+      apps[1].permissions.contents = 'write';
+      apps[1].version++;
+      return route.fulfill({ json: { slug: 'operations', permissions: apps[1].permissions, changed: true } });
+    }
+    if (name === 'apps') {
+      if (data.client_secret === 'invalid-secret-fixture')
+        return route.fulfill({ status: 400, json: { error: 'invalid-secret-fixture ' + data.private_key } });
+      const target = apps.find((a) => a.app_id === data.app_id);
+      if (target) target.version++;
+      else apps.push(app(data.app_id, 'imported-app', 'vault', data.visibility));
+      return route.fulfill({ json: { app_id: data.app_id, version: (data.version || 0) + 1 } });
+    }
+    if (name === 'apps/uninstall') {
+      account.status = 'disabled';
+      return route.fulfill({ status: 502, json: { error: 'GitHub did not confirm uninstall' } });
+    }
+    return route.fulfill({ status: 400, json: { error: 'Unexpected operation' } });
+  });
+  await page.goto('/#github=' + callback);
+  await page.reload();
+  const modal = page.getByRole('dialog');
+  const picker = modal.getByLabel('Select GitHub App');
+  await expect(picker).toBeVisible();
+  return { actions, calls, picker, modal, registration, apps };
+}
+
+test('GitHub · multi-app callback, scoped installations and live permission changes', async ({
+  page,
+}, info) => {
+  const { calls, picker, modal, apps } = await multiApp(page);
+  await expect(picker).toHaveValue('20');
+  const installation = modal.locator('.proj-install-item');
+  await expect(installation).toContainText('builder');
+  await expect(installation).toContainText('#712');
+  await page.setViewportSize({ width: 1440, height: 1024 });
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('github-multi-app.png') });
+  for (const id of ['10', '40']) {
+    await picker.selectOption(id);
+    await expect(installation).toHaveCount(0);
+    await expect(modal.getByRole('button', { name: 'Rotate app credentials' })).toHaveCount(0);
+    await expect(modal).toContainText('Visibility unknown');
+  }
+  await picker.selectOption('30');
+  await expect(modal.getByRole('link', { name: 'Install GitHub App' })).toHaveAttribute(
+    'href',
+    apps[2].install_url,
+  );
+  await expect(modal.locator('.gh-install-help')).toHaveCount(0);
+  await expect(installation).toHaveCount(0);
+  await modal.getByRole('button', { name: 'Authorize and list installations' }).click();
+  await expect(modal).toContainText('Invalid GitHub destination');
+  expect(calls).toEqual([{ name: 'connect', data: { app_id: '30' } }]);
+  await picker.selectOption('20');
+  await expect(modal).not.toContainText('Invalid GitHub destination');
+  await expect(installation).toHaveCount(1);
+  await installation.click();
+  await expect(modal).toHaveCount(0);
+  expect(calls.at(-1)).toEqual({ name: 'install', data: { app_id: '20', installation_id: 712 } });
+  await page.locator('.gh-shell').getByRole('searchbox').fill('712');
+  const card = page.locator('.gh-account');
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText('20 / 712');
+  await card.getByRole('button', { name: 'Permissions & settings' }).click();
+  await modal.getByRole('button', { name: 'Manage app' }).click();
+  await expect(picker).toHaveValue('20');
+  await modal.getByText('App permissions and callback URLs').click();
+  await expect(modal.getByText('contents · read')).toBeVisible();
+  await modal.getByRole('button', { name: 'Check permissions' }).click();
+  await expect(modal.getByText('contents · write')).toBeVisible();
+  await expect(modal).toContainText('App permissions changed');
+  expect(calls.at(-1)).toEqual({ name: 'apps/verify', data: { app_id: '20' } });
+});
+
+test('GitHub · new app callback, explicit public manifest and private default', async ({ page }) => {
+  const { calls, picker, modal, registration } = await multiApp(page, 'created&app_id=30');
+  await expect(picker).toHaveValue('30');
+  await expect(modal.locator('.proj-install-item')).toHaveCount(0);
+  await modal.getByRole('button', { name: 'New app' }).click();
+  const optIn = modal.getByRole('checkbox', { name: 'Create a public app' });
+  await expect(optIn).not.toBeChecked();
+  await optIn.check();
+  await expect(modal).toContainText('Other GitHub accounts can install this app');
+  const submission = page.waitForRequest(registration);
+  await modal.getByRole('button', { name: 'Create GitHub App', exact: true }).click();
+  const request = await submission;
+  expect(request.method()).toBe('POST');
+  expect(JSON.parse(new URLSearchParams(request.postData() || '').get('manifest') || '{}')).toEqual({
+    public: true,
+  });
+  expect(calls).toEqual([{ name: 'manifest', data: { public: true } }]);
+  await modal.getByRole('button', { name: 'Back', exact: true }).click();
+  await modal.getByRole('button', { name: 'New app' }).click();
+  await expect(optIn).not.toBeChecked();
+  await page.route('**/api/v1/projects/github/manifest', (route) =>
+    route.fulfill({ json: { url: registration, manifest: { public: true } } }),
+  );
+  await modal.getByRole('button', { name: 'Create GitHub App', exact: true }).click();
+  await expect(modal).toContainText('Invalid GitHub App destination');
+});
+
+test('GitHub · import, failed save redaction and complete versioned app rotation on mobile', async ({
+  page,
+}, info) => {
+  const { calls, modal, picker } = await multiApp(page);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await modal.getByRole('button', { name: 'Import existing app' }).click();
+  const appId = modal.getByLabel('App ID', { exact: true });
+  const clientId = modal.getByLabel('Client ID', { exact: true });
+  const secret = modal.getByLabel('Client secret', { exact: true });
+  const webhook = modal.getByLabel(/Webhook secret/);
+  const visibility = modal.getByRole('checkbox', { name: /Public app/ });
+  await expect(visibility).not.toBeChecked();
+  await appId.fill('50');
+  await clientId.fill('client.50');
+  await expect(modal).toContainText('https://ops.example.org/api/v1/projects/github/apps/50/webhook');
+  await expect(modal).toContainText('https://ops.example.org/api/v1/projects/github/callback');
+  expect(
+    await modal.locator('.gh-setup').evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(1);
+  await page.screenshot({ animations: 'disabled', path: info.outputPath('github-app-import-mobile.png') });
+  await secret.fill('invalid-secret-fixture');
+  await modal.getByRole('button', { name: 'Paste instead' }).click();
+  const pem = modal.getByLabel('PEM private key');
+  await pem.fill('fixture-private-key');
+  const submit = modal.getByRole('button', { name: 'Verify & import' });
+  await submit.click();
+  await expect(modal).toContainText('Could not save');
+  await expect(modal).not.toContainText(/invalid-secret-fixture|fixture-private-key/);
+  await expect(secret).toHaveValue('');
+  await expect(pem).toHaveValue('');
+  await secret.fill('fixture-new-secret');
+  await pem.fill('fixture-new-key');
+  await webhook.fill('x'.repeat(32));
+  await submit.click();
+  await expect(picker).toHaveValue('50');
+  expect(calls.at(-1)).toEqual({
+    name: 'apps',
+    data: {
+      app_id: '50',
+      client_id: 'client.50',
+      client_secret: 'fixture-new-secret',
+      private_key: 'fixture-new-key',
+      webhook_secret: 'x'.repeat(32),
+      visibility: 'private',
+    },
+  });
+  await modal.getByRole('button', { name: 'Rotate app credentials' }).click();
+  await expect(appId).not.toBeEditable();
+  await expect(clientId).not.toBeEditable();
+  await expect(visibility).toBeDisabled();
+  await expect(secret).toHaveValue('');
+  await expect(webhook).toHaveValue('');
+  await secret.fill('replacement-secret');
+  await modal
+    .getByLabel('PEM file')
+    .setInputFiles({ name: 'test.pem', mimeType: 'text/plain', buffer: Buffer.from('replacement-key') });
+  await modal.getByRole('checkbox', { name: /I confirm replacing/ }).check();
+  const rotate = modal.getByRole('button', { name: 'Confirm rotation' });
+  await rotate.click();
+  await expect(webhook).toBeFocused();
+  expect(calls).toHaveLength(2);
+  await webhook.fill('y'.repeat(32));
+  await rotate.click();
+  await expect(modal).toContainText('App ID 50 · v6');
+  expect(calls.at(-1)).toEqual({
+    name: 'apps',
+    data: {
+      app_id: '50',
+      client_id: 'client.50',
+      client_secret: 'replacement-secret',
+      private_key: 'replacement-key',
+      webhook_secret: 'y'.repeat(32),
+      visibility: 'private',
+      version: 5,
+    },
+  });
+  expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toMatch(
+    /replacement-secret|replacement-key|fixture-new-secret/,
+  );
+});
+
+test('GitHub · uninstall confirms the exact binding and refreshes disabled status after an uncertain result', async ({
+  page,
+}) => {
+  const { calls, modal } = await multiApp(page);
+  await page.keyboard.press('Escape');
+  const account = page.locator('.gh-account').filter({ hasText: 'Build team' });
+  await account.getByRole('button', { name: 'Permissions & settings' }).click();
+  const management = modal.getByRole('link', { name: 'Manage installation on GitHub' });
+  await expect(management).toHaveAttribute(
+    'href',
+    'https://github.com/organizations/builder/settings/installations/712',
+  );
+  await modal.getByRole('button', { name: 'Uninstall app' }).click();
+  await expect(modal).toContainText('workspaces');
+  const field = modal.getByRole('textbox');
+  const confirm = modal.getByRole('button', { name: 'Confirm uninstall' });
+  await expect(confirm).toBeDisabled();
+  await field.fill('30/712');
+  await expect(confirm).toBeDisabled();
+  expect(calls).toHaveLength(0);
+  await field.fill('20/712');
+  await confirm.click();
+  await expect(page.getByText(/Uninstall not confirmed/)).toBeVisible();
+  await expect(account).toContainText('Disabled');
+  await account.getByRole('button', { name: 'Permissions & settings' }).click();
+  await expect(management).toBeVisible();
+  await expect(modal.getByRole('button', { name: 'Uninstall app' })).toHaveCount(0);
+  expect(calls).toEqual([
+    {
+      name: 'apps/uninstall',
+      data: {
+        app_id: '20',
+        installation_id: 712,
+        account_id: 'gh-b',
+        version: 2,
+        confirm: '20/712',
+      },
+    },
+  ]);
+});
+
+test('GitHub · no accidental fallback on a missing app callback', async ({ page }) => {
+  const { calls, modal, picker } = await multiApp(page, 'select&app_id=99');
+  await expect(picker).toHaveValue('');
+  await expect(modal).toContainText('This app is unavailable');
+  await expect(modal.locator('.proj-install-item')).toHaveCount(0);
+  await expect(modal.getByRole('button', { name: 'Authorize and list installations' })).toHaveCount(0);
+  await expect(page.getByText('Authorized. Choose an installation.')).toHaveCount(0);
+  expect(calls).toEqual([]);
+});
+
+test('GitHub · repo creation follows installation owner, permissions and approval', async ({ page }) => {
+  const { actions, modal } = await multiApp(page);
+  await page.keyboard.press('Escape');
+  const shell = page.locator('.gh-shell');
+  await shell
+    .locator('.gh-account')
+    .filter({ hasText: 'Build team' })
+    .getByRole('button', { name: 'Repositories' })
+    .click();
+  const picker = shell.getByLabel('Switch GitHub account');
+  for (const [id, operation] of [
+    ['gh-b', 'orgs.create_repo'],
+    ['gh-c', 'repos.create'],
+  ]) {
+    await picker.selectOption(id);
+    await shell.getByRole('button', { name: 'New repo', exact: true }).click();
+    await expect(modal).toContainText(operation);
+    const owner = modal.getByLabel('owner', { exact: true });
+    if (id === 'gh-b') {
+      await expect(owner).toHaveValue('builder');
+      await expect(owner).not.toBeEditable();
+    } else await expect(owner).toHaveCount(0);
+    await modal.getByLabel('name', { exact: true }).fill('service');
+    await modal.getByRole('button', { name: 'Preview changes' }).click();
+    await expect(modal.getByRole('button', { name: 'Approve & execute' })).toBeDisabled();
+    const payload = actions.find((entry) => entry.data.operation === operation)?.data;
+    expect(payload).toMatchObject({ account_id: id, body: { name: 'service', private: true } });
+    expect(payload?.owner).toBe(id === 'gh-b' ? 'builder' : undefined);
+    await page.keyboard.press('Escape');
+  }
+  await picker.selectOption('gh-d');
+  await expect(shell.getByRole('button', { name: 'New repo', exact: true })).toHaveCount(0);
+  await shell.getByRole('button', { name: 'All operations' }).click();
+  await expect(modal.locator('option[value="orgs.create_repo"],option[value="repos.create"]')).toHaveCount(0);
+  expect(actions.some((entry) => entry.url.endsWith('/decision'))).toBeFalsy();
+});
+
+test('GitHub · successful uninstall is distinct from local account removal', async ({ page }) => {
+  const { modal, actions } = await multiApp(page);
+  await page.keyboard.press('Escape');
+  let count = 0;
+  await page.route('**/api/v1/projects/github/apps/uninstall', (route) => {
+    count++;
+    expect(route.request().postDataJSON()).toEqual({
+      account_id: 'gh-b',
+      app_id: '20',
+      installation_id: 712,
+      version: 2,
+      confirm: '20/712',
+    });
+    return route.fulfill({ json: { uninstalled: true } });
+  });
+  const account = page.locator('.gh-account').filter({ hasText: 'Build team' });
+  await account.getByRole('button', { name: 'Permissions & settings' }).click();
+  await modal.getByRole('button', { name: 'Uninstall app' }).click();
+  await modal.getByRole('textbox').fill('20/712');
+  await modal.getByRole('button', { name: 'Confirm uninstall' }).click();
+  await expect(page.getByText('GitHub App uninstalled')).toBeVisible();
+  await expect(modal).toHaveCount(0);
+  await expect(account).toHaveCount(1);
+  expect(count).toBe(1);
+  expect(actions.some((entry) => entry.method === 'DELETE')).toBe(false);
 });

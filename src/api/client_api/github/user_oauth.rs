@@ -95,12 +95,16 @@ async fn config(st: &AppState) -> Option<Config> {
             env("OPSLINK_GITHUB_APP_CLIENT_ID").as_deref(),
             env("OPSLINK_GITHUB_APP_CLIENT_SECRET").as_deref(),
         )
-        || github_settings(st)
-            .await
-            .ok()?
-            .is_some_and(|app| cfg.overlaps(Some(&app.client_id), Some(&app.client_secret)))
     {
         return None;
+    }
+    // Resource OAuth must be independent of every registration, including
+    // Apps owned by other administrators and the legacy singleton.
+    let apps = crate::api::catalog::app_list(st).await.ok()?;
+    for registration in apps {
+        if cfg.overlaps(registration["client_id"].as_str(), None) { return None; }
+        let app = crate::api::catalog::github_app(st, registration["app_id"].as_str()?).await.ok()?;
+        if cfg.overlaps(Some(&app.client_id), Some(&app.client_secret)) { return None; }
     }
     Some(cfg)
 }

@@ -99,6 +99,11 @@ export function Repositories({
   const [order, sort] = useState('updated');
   const [page, move] = useState(1);
   const app = scope.account.auth_kind === 'github_app';
+  const createOrg = app
+    ? scope.account.account_type === 'Organization'
+      ? scope.account.github_login
+      : undefined
+    : org;
   const [cached, setCached] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [problem, fail] = useState('');
@@ -299,7 +304,10 @@ export function Repositories({
         </Button>
         <Action
           scope={scope}
-          query={{ operation: org ? 'orgs.create_repo' : 'repos.create', owner: org || undefined }}
+          query={{
+            operation: createOrg ? 'orgs.create_repo' : 'repos.create',
+            owner: createOrg || undefined,
+          }}
         >
           <Plus size={14} />
           {t('新建仓库', 'New repo')}

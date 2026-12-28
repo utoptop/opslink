@@ -216,6 +216,7 @@ async fn open(path: PathBuf, url: String, import: bool) -> Result<Database> {
             (32, "oauth_tokens"),
             (32, "oauth_auth_codes"),
             (32, "client_requests"),
+            (33, "github_registration_flows"),
         ] {
             if source_version < version {
                 conn.execute(

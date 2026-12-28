@@ -51,6 +51,8 @@ pub fn routes() -> Router<AppState> {
         .route("/github/accounts/{id}/events", get(events))
         .route("/github/accounts/{id}/events/{event}/retry", post(retry))
         .route("/github/webhooks/{id}", post(receive))
+        .route("/projects/github/webhook", post(manifest_delivery))
+        .route("/projects/github/apps/{app_id}/webhook", post(app_delivery))
 }
 
 #[derive(Deserialize)]
@@ -248,7 +250,7 @@ async fn configure(
             if current.version != h.version || current.account_version != h.account_version || current.disabled != h.disabled {
                 return Err(changed());
             }
-            if tx.prepare("SELECT 1 FROM github_webhooks WHERE secret_fingerprint=? AND account_id<>?")?.exists(params![fingerprint, account])? {
+            if tx.prepare("SELECT 1 FROM github_webhooks WHERE secret_fingerprint=?1 AND account_id<>?2 UNION ALL SELECT 1 FROM github_apps WHERE webhook_fingerprint=?1")?.exists(params![fingerprint, account])? {
                 return Err(AppError::Conflict("Use a separate secret for each GitHub account".into()));
             }
             tx.execute(
@@ -525,17 +527,18 @@ fn summarize(h: &Hook, event: &str, p: Payload) -> AppResult<(Summary, bool)> {
     Ok((s, false))
 }
 
-async fn receive(
-    State(st): State<AppState>,
-    Path(id): Path<String>,
-    request: Request,
-) -> AppResult<Json<Value>> {
-    let _permit = INGRESS.try_acquire().map_err(|_| unavailable())?;
+struct Incoming {
+    sig: [u8;32],
+    event: String,
+    delivery: String,
+    raw: axum::body::Bytes,
+}
+
+async fn incoming(request: Request) -> AppResult<Incoming> {
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
     let sig = signature(headers)?;
-    if id.len() > 160
-        || !header(headers, "content-type").is_some_and(|s| {
+    if !header(headers, "content-type").is_some_and(|s| {
             s.split(';')
                 .next()
                 .unwrap_or("")
@@ -564,6 +567,75 @@ async fn receive(
             message: "Webhook exceeds 1 MiB limit".into(),
             details: Value::Null,
         })?;
+    Ok(Incoming{sig,event,delivery,raw})
+}
+
+// GitHub assigns an App ID after manifest creation. The unsigned target
+// header can select a candidate secret only. Both routes require HMAC and
+// signed installation identity before touching an account.
+async fn manifest_delivery(
+    st: State<AppState>, request: Request,
+) -> AppResult<Json<Value>> {
+    let id=header(request.headers(),"x-github-hook-installation-target-id").ok_or_else(unauthorized)?.to_owned();
+    app_delivery(st,Path(id),request).await
+}
+
+async fn app_delivery(State(st): State<AppState>,Path(app): Path<String>,request: Request)->AppResult<Json<Value>> {
+    let _permit=INGRESS.try_acquire().map_err(|_|unavailable())?;
+    if !app.parse::<i64>().is_ok_and(|n|n>0 && n.to_string()==app) ||
+        header(request.headers(),"x-github-hook-installation-target-id").is_some_and(|id|id!=app) {
+        return Err(unauthorized());
+    }
+    let Incoming{sig,event,delivery,raw}=incoming(request).await?;
+    let id=app.clone();
+    let (cipher,version)=st.db.with_conn(move|c|{
+        c.query_row("SELECT webhook_cipher,version FROM github_apps WHERE app_id=? AND webhook_configured=1",
+            [id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?.ok_or_else(unauthorized)
+    }).await?;
+    let secret=st.vault.decrypt(crate::api::catalog::hook_aad(&app).as_bytes(),&cipher).await.map_err(|_|unavailable())?;
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256,secret.as_bytes()),&raw,&sig).map_err(|_|unauthorized())?;
+    drop(secret);
+    let payload:Payload=serde_json::from_slice(&raw).map_err(|_|invalid())?;
+    let installation=payload.installation.as_ref().map(|v|v.id);
+    if event!="ping" && installation.is_none() {return Err(unauthorized())}
+    let (_,revoke)=summarize(&Hook{installation,app_id:Some(app.clone()),..Default::default()},&event,payload)?;
+    let digest=blake3::hash(&raw).to_hex().to_string();
+    let (duplicate,affected)=st.db.with_conn(move|c|{
+        let tx=c.unchecked_transaction()?;
+        if !tx.prepare("SELECT 1 FROM github_apps WHERE app_id=? AND version=? AND webhook_cipher=?")?
+            .exists(params![app,version,cipher])? { return Err(unauthorized()) }
+        if let Some(exact)=tx.query_row("SELECT delivery_id=?2 AND body_hash=?3 AND event=?4 FROM github_app_deliveries
+            WHERE app_id=?1 AND (delivery_id=?2 OR body_hash=?3) LIMIT 1",
+            params![app,delivery,digest,event], |r|r.get::<_,bool>(0)).optional()?{
+            if exact {return Ok((true,vec![]))}
+            return Err(AppError::Conflict("Conflicting GitHub App delivery".into()))
+        }
+        tx.execute("INSERT INTO github_app_deliveries(app_id,delivery_id,body_hash,event,installation_id)
+            VALUES(?,?,?,?,?)",params![app,delivery,digest,event,installation])?;
+        let mut affected=Vec::new();
+        if revoke {
+            affected=tx.prepare("SELECT account_id FROM github_account_meta WHERE auth_kind='github_app'
+                AND app_id=? AND installation_id=?")?.query_map(params![app,installation], |r|r.get::<_,String>(0))?.collect::<Result<_,_>>()?;
+            for account in &affected {
+                suspend_account(&tx,account,"github-app-webhook")?;
+                tx.execute("DELETE FROM access_key_github_grants WHERE account_id=?", [account])?;
+            }
+        }
+        tx.commit()?;
+        Ok((false,affected))
+    }).await?;
+    for account in affected {github_forget_tokens(&st,&account).await;}
+    Ok(Json(json!({"ok":true,"duplicate":duplicate})))
+}
+
+async fn receive(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> AppResult<Json<Value>> {
+    let _permit = INGRESS.try_acquire().map_err(|_| unavailable())?;
+    if id.len()>160 {return Err(invalid())}
+    let Incoming{sig,event,delivery,raw}=incoming(request).await?;
     let account = id.clone();
     let h = st
         .db
@@ -878,6 +950,37 @@ mod tests {
         ))
     }
 
+    #[tokio::test]
+    async fn github_app_delivery_authentication_and_replay() -> AppResult<()> {
+        let (_dir,st,_auth)=fixture().await?;
+        let key="example-independent-hook-secret-0001";
+        let cipher=st.vault.encrypt(crate::api::catalog::hook_aad("33").as_bytes(),key).await?;
+        st.db.with_conn(move|c| {
+            c.execute("INSERT INTO github_apps(app_id,client_id,slug,creator,visibility,permissions,secret,
+                webhook_cipher,webhook_fingerprint,webhook_configured)
+                VALUES('33','client-1','fixture','owner321','private','{}','unused',?,'fp',1)",[cipher])?;
+            Ok(())
+        }).await?;
+        let delivery=Uuid::new_v4().to_string();
+        let call=|secret:&str,app_id:i64| {
+            let raw=json!({"action":"deleted","installation":{"id":42,"app_id":app_id}}).to_string();
+            let mut r=request("ignored",secret,"installation",&delivery,&raw);
+            *r.uri_mut()="/projects/github/apps/33/webhook".parse().unwrap();
+            r
+        };
+        assert_eq!(send(&st,call("wrong",33)).await,StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&st,call(key,44)).await,StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&st,call(key,33)).await,StatusCode::OK);
+        let mut retry=call(key,33);
+        *retry.uri_mut()="/projects/github/webhook".parse().unwrap();
+        retry.headers_mut().insert("x-github-hook-installation-target-id","33".parse().unwrap());
+        assert_eq!(send(&st,retry).await,StatusCode::OK);
+        st.db.with_conn(|c|{
+            assert_eq!(c.query_row("SELECT count(*) FROM github_app_deliveries",[],|r|r.get::<_,i64>(0))?,1);
+            assert_eq!(c.query_row("SELECT account_id FROM github_account_meta WHERE disabled_at IS NOT NULL",[],|r|r.get::<_,String>(0))?,"app-1");
+            Ok(())
+        }).await
+    }
     async fn setup(
         st: &AppState,
         auth: &UnlockedAuth,

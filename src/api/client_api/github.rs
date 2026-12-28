@@ -10,16 +10,17 @@ use super::*;
 use crate::api::workspaces::integrations::{require_github_owner,require_key_github_binding};
 use crate::{
     ai::redactor::redact_sensitive,
-    api::catalog::github_settings,
     security::unattended,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64_STD};
 use reqwest::{Client, Method as HttpMethod, redirect::Policy};
 use serde::Serialize;
 use std::time::Duration;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 mod accounts;
+mod installation;
+pub(crate) use installation::check_app_reference;
 mod user_oauth;
 pub(crate) use accounts::{Subject, permission_scopes, require_active_account, safe_permissions, save_pat, suspend_account};
 
@@ -127,28 +128,10 @@ pub(super) async fn github_app_fingerprint(st: &AppState, account_id: &str) -> A
     if !account_id.starts_with("app-") {
         return Ok(String::new());
     }
-    if let Some(app_id) = env("OPSLINK_GITHUB_APP_ID") {
-        let client_id = env("OPSLINK_GITHUB_APP_CLIENT_ID").unwrap_or_default();
-        let slug = env("OPSLINK_GITHUB_APP_SLUG").unwrap_or_default();
-        let pk = env("OPSLINK_GITHUB_APP_PRIVATE_KEY").unwrap_or_default();
-        let raw = json!(["env", app_id, slug, client_id, blake3::hash(pk.as_bytes()).to_hex().to_string()]);
-        return Ok(blake3::hash(raw.to_string().as_bytes()).to_hex().to_string());
-    }
-    let stored: Option<String> = st
-        .db
-        .with_conn(|c| {
-            Ok(c.query_row(
-                "SELECT secret FROM github_registration WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?)
-        })
-        .await?;
-    let Some(cipher) = stored else {
-        return Ok(String::new());
-    };
-    Ok(blake3::hash(cipher.as_bytes()).to_hex().to_string())
+    let reference = AppReference::from_account(account_id)?;
+    let fingerprint = crate::api::catalog::app_fingerprint(st, &reference.app_id).await?;
+    if fingerprint.is_empty() { return Err(denied()); }
+    Ok(fingerprint)
 }
 
 pub(super) struct GithubSealMaterial {
@@ -160,6 +143,7 @@ pub(super) struct GithubSealMaterial {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AppReference {
     app_id: String,
     installation: u64,
@@ -180,6 +164,13 @@ struct SealedGithubPayload {
     private_key: Option<String>,
 }
 
+impl Drop for SealedGithubPayload {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.private_key.zeroize();
+    }
+}
+
 /// Decrypts an existing `project_keys (kind='github')` entry while the vault is unlocked
 /// and builds canonical JSON material suitable for sealing into an unattended grant.
 pub(super) async fn load_github_account_for_sealing(
@@ -187,7 +178,7 @@ pub(super) async fn load_github_account_for_sealing(
     account_id: &str,
 ) -> AppResult<GithubSealMaterial> {
     let id_q = account_id.to_owned();
-    let (ciphertext, _version): (String, i64) = st
+    let (ciphertext, version): (String, i64) = st
         .db
         .with_conn(move |c| {
             require_active_account(c, &id_q)?;
@@ -206,15 +197,9 @@ pub(super) async fn load_github_account_for_sealing(
     let auth_kind = infer_auth_kind(account_id);
 
     let (app_fp, payload) = if auth_kind == "github_app" {
-        let reference: AppReference = serde_json::from_str(&decrypted)
-            .map_err(|_| bad("Invalid GitHub App installation reference"))?;
-        let app = github_settings(st)
-            .await?
-            .ok_or_else(|| bad("GitHub App settings are not configured"))?;
-        if reference.app_id != app.app_id || reference.installation == 0 {
-            return Err(bad("GitHub App installation does not match configured App ID"));
-        }
-        let fp = github_app_fingerprint(st, account_id).await?;
+        let (reference, app, fp) = installation::open(
+            st, account_id, &decrypted, &ciphertext, version, true,
+        ).await?;
         let p = SealedGithubPayload {
             auth_kind: "github_app".into(),
             token: None,
@@ -309,51 +294,42 @@ async fn mint_app_installation_token(
 ) -> AppResult<MintResult> {
     let now = chrono::Utc::now().timestamp();
     let jwt = crate::api::projects::github_sign_jwt(client_id, private_key, now)?;
-    let url = format!(
-        "{}/app/installations/{installation}/access_tokens",
-        api_base()
-    );
-    let resp = http_client()?
-        .post(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .bearer_auth(jwt.as_str())
-        .json(&json!({}))
-        .send()
-        .await
-        .map_err(|_| AppError::Upstream("Unable to reach GitHub API to mint installation token".into()))?;
-    let status = resp.status();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|_| AppError::Upstream("Failed reading GitHub installation token response".into()))?;
-    if !status.is_success() {
+    let response = raw_github_request(
+        HttpMethod::POST, &format!("/app/installations/{installation}/access_tokens"),
+        &[], Some(&json!({})), &jwt,
+    ).await?;
+    let bytes = Zeroizing::new(response.body_raw);
+    if !response.ok {
         return Err(AppError::Structured {
             status: StatusCode::BAD_GATEWAY,
             code: "GITHUB_UPSTREAM_ERROR".into(),
-            message: format!("GitHub App installation token mint failed (HTTP {})", status.as_u16()),
-            details: json!({"upstream_status": status.as_u16()}),
+            message: format!("GitHub App installation token mint failed (HTTP {})", response.status),
+            details: json!({"upstream_status": response.status}),
         });
+    }
+    if response.truncated_read {
+        return Err(AppError::Upstream("Oversized GitHub installation token response".into()));
     }
     let mut val: Value = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::Upstream("Invalid GitHub installation token JSON".into()))?;
-    let raw_tok = val["token"]
-        .take()
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| AppError::Upstream("Missing token in GitHub installation response".into()))?;
-    let token = Zeroizing::new(raw_tok);
+    let Some(Value::String(raw)) = val.get_mut("token").map(Value::take) else {
+        return Err(AppError::Upstream("Missing token in GitHub installation response".into()));
+    };
+    let token = Zeroizing::new(raw);
     if !(8..=8192).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(AppError::Upstream("Invalid GitHub installation token format".into()));
     }
-    let permissions = val.get("permissions").cloned().unwrap_or_else(|| json!({}));
-    let repository_selection = val
-        .get("repository_selection")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+    let permissions = safe_permissions(&val["permissions"]);
+    if permissions.as_object().is_none_or(|p| p.is_empty()) {
+        return Err(AppError::Upstream("Missing GitHub installation token permissions".into()));
+    }
+    let repository_selection = val["repository_selection"].as_str()
+        .filter(|s| matches!(*s, "all" | "selected")).unwrap_or_default().to_owned();
+    let expires_at = val["expires_at"].as_str().and_then(accounts::parse_expiry)
+        .filter(|t| *t > chrono::Utc::now().timestamp() + 30)
+        .ok_or_else(|| AppError::Upstream("Invalid or expired GitHub installation token".into()))?;
     Ok(MintResult {
-        expires_at: val["expires_at"].as_str().and_then(accounts::parse_expiry),
+        expires_at: Some(expires_at),
         token,
         permissions,
         repository_selection,
@@ -619,17 +595,30 @@ pub(crate) fn query_affected_unattended_github_keys(
     Ok(rows)
 }
 
+// Only an exact match may carry over a pending installation selection.
+// Older consumers still get the one-App view, never a cross-App fallback.
+fn legacy_app_view(apps: &[Value], selection: &Value) -> Value {
+    let selected = selection["app_id"].as_str();
+    let app = match selected {
+        Some(id) => apps.iter().find(|app| app["app_id"] == id),
+        None if apps.len() == 1 => apps.first(),
+        None => None,
+    };
+    let matched = app.is_some() && selected.is_some();
+    json!({
+        "enabled": matched && selection["enabled"] == true,
+        "installations": if matched {selection["installations"].clone()} else {json!([])},
+        "configured": app.is_some(),
+        "slug": app.map(|a| &a["slug"]),
+        "app_id": app.map(|a| &a["app_id"]),
+        "install_url": app.map(|a| &a["install_url"]),
+    })
+}
+
 async fn list_accounts(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
-    let app_cfg = github_settings(&st).await.ok().flatten();
+    let apps = crate::api::catalog::apps_for(&st, &auth.session.identity.username).await?;
     let selection = crate::api::projects::github_overview(&st, &auth).await?;
-    let app_info = json!({
-        "enabled": selection["enabled"],
-        "installations": selection["installations"],
-        "configured": app_cfg.is_some(),
-        "slug": app_cfg.as_ref().map(|a| a.slug.clone()),
-        "app_id": app_cfg.as_ref().map(|a| a.app_id.clone()),
-        "install_url": app_cfg.as_ref().map(|a| format!("https://github.com/apps/{}/installations/new", a.slug)),
-    });
+    let app_info = legacy_app_view(&apps, &selection);
     let owner = auth.session.identity.username.clone();
     let (sso, accounts) = st
         .db
@@ -642,6 +631,7 @@ async fn list_accounts(State(st): State<AppState>, auth: UnlockedAuth) -> AppRes
     Ok(Json(json!({
         "sso": sso,
         "github_app": app_info,
+        "github_apps": apps,
         "accounts": accounts,
     })))
 }
@@ -758,9 +748,11 @@ pub(super) struct GithubKeyContext {
     pub allow_write_scope: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(super) struct GithubGrantRow {
+    version: i64,
+    verify_generation: i64,
     pub account_id: String,
     pub label: String,
     pub auth_kind: String,
@@ -781,6 +773,26 @@ pub(super) struct GithubGrantRow {
     pub verified_at: Option<i64>,
 }
 
+// Compare authorization state, not descriptive upstream observations that
+// are refreshed by this very token exchange (e.g. the latest scopes).
+impl PartialEq for GithubGrantRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.verify_generation == other.verify_generation
+            && self.account_id == other.account_id
+            && self.auth_kind == other.auth_kind
+            && self.ciphertext == other.ciphertext
+            && self.permission_preset == other.permission_preset
+            && self.allow_read == other.allow_read
+            && self.allow_write == other.allow_write
+            && self.allow_delete == other.allow_delete
+            && self.repo_allowlist == other.repo_allowlist
+            && self.generation == other.generation
+            && self.binding == other.binding
+            && self.sealed == other.sealed
+    }
+}
+
 impl GithubGrantRow {
     pub(super) fn unattended_ready(&self) -> bool {
         self.generation.is_some() && self.binding.is_some() && self.sealed.is_some()
@@ -799,7 +811,7 @@ pub(super) fn load_key_github_grants(
                 g.generation, g.binding, g.sealed, \
                 COALESCE(m.github_login, ''), COALESCE(m.account_type, ''), \
                 COALESCE(m.scopes_json, '[]'), COALESCE(m.private_repos_access, 0), \
-                COALESCE(m.orgs_json, '[]'), COALESCE(m.verified_at, pk.verified) \
+                COALESCE(m.orgs_json, '[]'), COALESCE(m.verified_at, pk.verified), pk.version, COALESCE(m.verify_generation,0) \
          FROM access_key_github_grants g \
          JOIN project_keys pk ON pk.id = g.account_id AND pk.kind = 'github' \
          LEFT JOIN github_account_meta m ON m.account_id = pk.id \
@@ -831,6 +843,8 @@ pub(super) fn load_key_github_grants(
                 private_repos_access: r.get::<_, i64>(15)? != 0,
                 orgs: serde_json::from_str(&orgs_raw).unwrap_or_default(),
                 verified_at: r.get(17)?,
+                version: r.get(18)?,
+                verify_generation: r.get(19)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -922,7 +936,11 @@ async fn resolve_bearer_token(
     st: &AppState,
     ctx: &GithubKeyContext,
     grant: &GithubGrantRow,
+    operation: Option<(&str, bool)>,
 ) -> AppResult<(Zeroizing<String>, String)> {
+    if grant.auth_kind != infer_auth_kind(&grant.account_id) {
+        return Err(accounts::mismatch());
+    }
     let aad = key_aad(&grant.account_id);
     let is_unattended = ctx.run_mode == "unattended";
 
@@ -952,26 +970,29 @@ async fn resolve_bearer_token(
                 message: "Unattended GitHub grant could not be opened (key_file missing or credential rotated). Re-seal in Access Center.".into(),
                 details: json!({"run_mode": "unattended", "account_id": grant.account_id}),
             })?;
-            let payload: SealedGithubPayload = serde_json::from_str(&plain).map_err(|_| {
+            let mut payload: SealedGithubPayload = serde_json::from_str(&plain).map_err(|_| {
                 AppError::Internal("Corrupted sealed GitHub payload".into())
             })?;
+            if payload.auth_kind != grant.auth_kind { return Err(accounts::mismatch()); }
             if payload.auth_kind == "github_app" {
-                let client_id = payload.client_id.as_deref().ok_or_else(|| {
-                    AppError::Internal("Missing client_id in sealed GitHub App payload".into())
-                })?;
-                let private_key = payload.private_key.as_deref().ok_or_else(|| {
-                    AppError::Internal("Missing private_key in sealed GitHub App payload".into())
-                })?;
-                let installation = payload.installation.filter(|i| *i > 0).ok_or_else(|| {
-                    AppError::Internal("Missing installation in sealed GitHub App payload".into())
-                })?;
-                let minted = mint_app_installation_token(client_id, private_key, installation).await?;
-                return Ok((minted.token, "github_app".into()));
+                if payload.token.is_some() { return Err(accounts::mismatch()); }
+                let reference = AppReference {
+                    app_id: payload.app_id.take().ok_or_else(accounts::mismatch)?,
+                    installation: payload.installation.ok_or_else(accounts::mismatch)?,
+                };
+                let token = installation::issue(
+                    st, &grant.account_id, &grant.ciphertext, grant.version, &reference, &app_fp,
+                    payload.client_id.as_deref().ok_or_else(accounts::mismatch)?,
+                    payload.private_key.as_deref().ok_or_else(accounts::mismatch)?, operation,
+                ).await?;
+                return Ok((token, "github_app".into()));
             }
-            let tok = payload.token.ok_or_else(|| {
-                AppError::Internal("Missing token in sealed GitHub payload".into())
-            })?;
-            return Ok((Zeroizing::new(tok), payload.auth_kind));
+            if payload.app_id.is_some() || payload.client_id.is_some()
+                || payload.installation.is_some() || payload.private_key.is_some() {
+                return Err(accounts::mismatch());
+            }
+            let tok = payload.token.take().ok_or_else(accounts::mismatch)?;
+            return Ok((Zeroizing::new(tok), grant.auth_kind.clone()));
         }
         // Unattended key whose grant was invalidated (e.g. rotated credential not yet re-sealed)
         if !st.vault.is_unlocked().await {
@@ -995,16 +1016,10 @@ async fn resolve_bearer_token(
     let decrypted = st.vault.decrypt(aad.as_bytes(), &grant.ciphertext).await?;
     let auth_kind = infer_auth_kind(&grant.account_id);
     if auth_kind == "github_app" {
-        let reference: AppReference = serde_json::from_str(&decrypted)
-            .map_err(|_| bad("Invalid GitHub App installation reference"))?;
-        let app = github_settings(st)
-            .await?
-            .ok_or_else(|| bad("GitHub App settings are not configured"))?;
-        if reference.app_id != app.app_id || reference.installation == 0 {
-            return Err(bad("GitHub App installation mismatch"));
-        }
-        let minted = mint_app_installation_token(&app.client_id, &app.private_key, reference.installation).await?;
-        Ok((minted.token, "github_app".into()))
+        let token = installation::unlocked_token(
+            st, &grant.account_id, &decrypted, &grant.ciphertext, grant.version, operation,
+        ).await?;
+        Ok((token, "github_app".into()))
     } else {
         Ok((decrypted, auth_kind.into()))
     }
@@ -1187,7 +1202,7 @@ pub(super) async fn tool_github_repos_list(
         return Err(bad("Invalid owner name"));
     }
 
-    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
+    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant, None).await?;
 
     let mut raw_repos: Vec<Value> = Vec::new();
     let mut next_page = false;
@@ -1451,7 +1466,7 @@ pub(super) async fn tool_github_repo_get(
         .unwrap_or(10)
         .clamp(1, 30);
 
-    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
+    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant, None).await?;
 
     let mut out = json!({
         "account_id": grant.account_id,
@@ -1931,7 +1946,7 @@ pub(super) async fn tool_github_api_call(
     if is_write {
         return operations::legacy_write(st, ctx, &grant, &method_str, &path, args).await;
     }
-    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
+    let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant, None).await?;
     read_boundary(st, ctx, &grant, "github_api_call").await?;
     let resp = raw_github_request(method, &path, &query_pairs, body_opt, &token).await?;
 
@@ -2024,6 +2039,7 @@ mod tests {
     };
     use tower::ServiceExt;
     include!("github/operation_tests.rs");
+    include!("github/installation_tests.rs");
 
     async fn http_json(
         app: &Router,

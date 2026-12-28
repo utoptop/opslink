@@ -74,7 +74,9 @@ async fn services_are_bound_to_one_source_and_reject_stale_changes() -> AppResul
     let (environment,id)=db.with_conn(|c| {
         c.execute_batch("INSERT INTO hosts(id,name,hostname,username,auth_type,created_at,updated_at)
             VALUES ('h','test','localhost','ops','password','0','0');
-            INSERT INTO project_keys(id,label,kind,ciphertext) VALUES ('gh','deploy','github','cipher-fixture'),('cf','dns','cloudflare','unused')")?;
+            INSERT INTO users(username,role,password) VALUES('fixture','admin',''),('other','admin','');
+            INSERT INTO project_keys(id,label,kind,ciphertext) VALUES ('gh','deploy','github','cipher-fixture'),('cf','dns','cloudflare','unused');
+            INSERT INTO jobs(kind,target,actor,status) VALUES('github.account.create','gh','fixture','success')")?;
         let p=edit(c,"projects",json!({"name":"Deployment"}))?;
         let env=edit(c,"environments",json!({"name":"stage","project_id":p}))?;
         let mut record=json!({"environment_id":env,"name":"web","host_id":"h","repo":"owner/demo",
@@ -85,7 +87,9 @@ async fn services_are_bound_to_one_source_and_reject_stale_changes() -> AppResul
             invalid[field]=json!(bad);
             assert!(edit(c,"services",invalid).is_err(),"{field}");
         }
+        assert!(write(c,"services",serde_json::from_value(record.clone())?,"other").is_err());
         let id=edit(c,"services",record.clone())?;
+        assert!(require_service_owner(c,&id,"other").is_err());
         assert!(edit(c,"services",record.clone()).is_err());
         check_service(c,Some(&id),"h","owner/demo",Some("gh"),"compose","compose.yaml")?;
         for (host,repo,key,action,path) in [
@@ -149,15 +153,15 @@ async fn services_are_bound_to_one_source_and_reject_stale_changes() -> AppResul
 fn manifest_uses_only_project_callbacks_and_read_permissions() -> AppResult<()> {
     let origin = "https://ops.example.org";
     for name in ["foo/bar", "-a", "a-", "a?b", "test#frag", " user"] {
-        assert!(registration(origin, name, "state").is_err());
+        assert!(registration(origin, name, "state", false).is_err());
     }
-    assert!(registration("http://ops.example.org", "", "state").is_err());
-    let personal = registration(origin, "", "challenge")?;
+    assert!(registration("http://ops.example.org", "", "state", false).is_err());
+    let personal = registration(origin, "", "challenge", false)?;
     assert_eq!(
         personal["url"],
         "https://github.com/settings/apps/new?state=challenge"
     );
-    let org = registration(origin, "team", "challenge")?;
+    let org = registration(origin, "team", "challenge", false)?;
     assert_eq!(
         org["url"],
         "https://github.com/organizations/team/settings/apps/new?state=challenge"
@@ -183,7 +187,9 @@ fn manifest_uses_only_project_callbacks_and_read_permissions() -> AppResult<()> 
         assert!(!registration_permissions(&unexpected));
     }
     assert_eq!(app["public"], false);
-    assert_eq!(app["hook_attributes"]["active"], false);
+    assert_eq!(registration(origin, "", "nonce",true)?["manifest"]["public"],true);
+    assert!(!serde_json::from_value::<NewApp>(json!({}))?.public);
+    assert_eq!(app["hook_attributes"]["active"], true);
     assert_eq!(
         app["hook_attributes"]["url"],
         format!("{origin}/api/v1/projects/github/webhook")
@@ -201,50 +207,26 @@ async fn manifest_state_is_session_bound_one_time_and_expires() -> AppResult<()>
                 "INSERT INTO sessions(token_hash,created_at,last_seen_at,expires_at)
             VALUES ('first','0','0','3000-01-01'),('second','0','0','3000-01-01')",
             )?;
-            begin_registration(c, "first", "original")?;
-            begin_registration(c, "first", "replacement")?;
+            begin_registration(c, "first", "original", false)?;
+            begin_registration(c, "first", "replacement", true)?;
             let digest = c.query_row("SELECT digest FROM github_registration_flows", [], |r| {
                 r.get::<_, String>(0)
             })?;
             assert_ne!(digest, "replacement");
             assert!(consume_registration(c, "first", "original").is_err());
             assert!(consume_registration(c, "second", "replacement").is_err());
-            consume_registration(c, "first", "replacement")?;
+            assert!(consume_registration(c, "first", "replacement")?);
             assert!(consume_registration(c, "first", "replacement").is_err());
-            begin_registration(c, "first", "expired")?;
+            begin_registration(c, "first", "expired", false)?;
             c.execute(
                 "UPDATE github_registration_flows SET expires=unixepoch()-1",
                 [],
             )?;
             assert!(consume_registration(c, "first", "expired").is_err());
-            begin_registration(c, "second", "logout")?;
+            begin_registration(c, "second", "logout", false)?;
             c.execute("DELETE FROM sessions WHERE token_hash='second'", [])?;
             assert!(consume_registration(c, "second", "logout").is_err());
             Ok(())
         })
         .await
-}
-
-#[tokio::test]
-async fn registration_rechecks_admin_and_unlock_epoch_before_storing_ciphertext() -> AppResult<()> {
-    Database::open_in_memory()?.with_conn(|c| {
-        c.execute_batch("INSERT INTO users(username,role,password) VALUES('owner','admin','');
-            INSERT INTO sessions(token_hash,created_at,last_seen_at,expires_at)
-                VALUES('session','0','0','3000-01-01');
-            INSERT INTO identities(token,username,grant_epoch) VALUES('session','owner','epoch')")?;
-        let auth = UnlockedAuth { session: AuthSession {
-            token_hash: "session".into(),
-            identity: Identity { username: "owner".into(), role: "admin".into(), grant: Some("epoch".into()) },
-        }};
-        let store = || record_registration(c, &auth, "encrypted-fixture", "fixture");
-        c.execute("UPDATE users SET role='viewer'", [])?;
-        assert!(store().is_err());
-        c.execute("UPDATE users SET role='admin'", [])?;
-        c.execute("UPDATE identities SET grant_epoch='changed'", [])?;
-        assert!(store().is_err());
-        c.execute("UPDATE identities SET grant_epoch='epoch'", [])?;
-        store()?;
-        assert!(store().is_err());
-        Ok(())
-    }).await
 }

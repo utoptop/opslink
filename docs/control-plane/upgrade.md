@@ -1,4 +1,4 @@
-# 从 schema 29、30 或 31 升级到 32
+# 从 schema 29、30、31 或 32 升级到 33
 
 本次变更仍用单个 Rust 服务和可选的 Compose 部署。先在隔离环境演练，再为生产安排维护窗口。未发布新版本时，不能用旧镜像标签替代新构建。
 
@@ -6,13 +6,13 @@
 
 1. 固定旧二进制或镜像 digest。停止接收任务并等待进行中的写操作结束。对远端结果未知的任务先人工核对。停止旧实例，确保数据目录只有一个写者。
 2. 在停机状态备份整个数据卷（包括 WAL）、opslink.toml、外部挂载的无人值守密钥、服务凭据及恢复材料。配置和密钥应单独加密、离线保管，禁止把它们提交到 Git。SQLite 快照只包含数据库，不能替代卷与配置备份。
-3. 检查 `PRAGMA integrity_check` 仅返回 ok、`PRAGMA foreign_key_check` 无记录，`SELECT max(version) FROM schema_migrations` 为 29、30 或 31。预留至少三个数据库副本的额外空间，备份目录需位于受保护的加密卷上。限制主机目录所有者和权限。
+3. 检查 `PRAGMA integrity_check` 仅返回 ok、`PRAGMA foreign_key_check` 无记录，`SELECT max(version) FROM schema_migrations` 为 29、30、31 或 32。预留至少三个数据库副本的额外空间，备份目录需位于受保护的加密卷上。限制主机目录所有者和权限。
 4. 在配置的 backup 节设置 key（32 个随机字节的 64 位十六进制编码），离线保存。没有配置时，为兼容旧部署，启动会警告并跳过自动加密快照，务必先完成外部备份。已配置但密钥无效或备份验证失败会阻止升级。
 5. 用以下命令在空目录夹具中验证升级路径。前端须已构建，旧版程序使用旧源码构建。脚本生成临时测试账号和密钥，不读取生产库。
 
 ```sh
 cargo build --locked
-python3 scripts/control_upgrade_smoke.py /path/to/schema31/aegis-ssh
+python3 scripts/control_upgrade_smoke.py /path/to/schema32/aegis-ssh
 ```
 
 ## 切换与检查
@@ -25,23 +25,25 @@ python3 scripts/control_upgrade_smoke.py /path/to/schema31/aegis-ssh
 
 从 31 升到 32 时，迁移在一个事务中添加稳定身份、组织和工作空间映射、设备、集成授权与密钥快照。旧工作空间按空间 ID 一对一分配兼容组织，显示名相同也不会合并。历史团队 GitHub 授权需要补充明确的账户绑定。先核对授权来源，再由所有者逐一接管。接管会清除未兑换的空间邀请，使旧审批和范围相关的 OAuth 同意失效。详见 [IAM 升级检查表](iam.md)。
 
-- 用 `--config /path/to/opslink.toml --check-config` 检查配置。启动后确认 `/api/v1/health` 和 `/api/v1/ready` 都为 200，新库版本为 32。
+从 32 升到 33 时，新增独立的 GitHub App 凭据表和签名投递记录，原有配置文件和注册密文原位保留。检查旧账户的安装 ID、工作空间绑定及仓库范围。旧应用仍在 GitHub 管理可见性。新增应用的注册、权限和 Webhook 配置不会随数据库回滚而从 GitHub 消失。回退前应记录外部变化，回退后停用新应用的回调并检查后台授权。
+
+- 用 `--config /path/to/opslink.toml --check-config` 检查配置。启动后确认 `/api/v1/health` 和 `/api/v1/ready` 都为 200，新库版本为 33。
 - 复核管理员登录、成员隔离、资源授权、MCP 发现、历史任务、存储同步和审批队列。重新签发所需 OAuth 授权。生产流量恢复前完成一次只读验证。
-- PostgreSQL 19 使用带 advisory lock 的单写工作库和记录同步，不能将多个实例当作并行写入者。升级前另做一致的 PostgreSQL 原生备份，演练恢复到独立实例。SQLite 自动快照不覆盖 PostgreSQL。已用一次性 PG 19.0 实例验证正常迁移、重启和恢复。生产环境仍须用实际 TLS、数据规模和密钥托管方式演练。
+- PostgreSQL 19 使用带 advisory lock 的单写工作库和记录同步，不能将多个实例当作并行写入者。升级前另做一致的 PostgreSQL 原生备份，演练恢复到独立实例。SQLite 自动快照不覆盖 PostgreSQL。生产环境仍须用实际 TLS、数据规模和密钥托管方式演练。
 
 ## 回滚
 
 先停止新实例，冻结出站执行并保存故障现场和新增审计。使用新程序和原备份密钥恢复到一个**不存在**的文件，严禁覆盖活动数据库。
 
 ```sh
-target/debug/aegis-ssh --config /path/to/opslink.toml --restore /backup/pre-v31-example.ops /restore/aegis.db
+target/debug/aegis-ssh --config /path/to/opslink.toml --restore /backup/pre-v32-example.ops /restore/aegis.db
 ```
 
-检查恢复库的版本、完整性和外键。将旧版配置的 data_dir 指向新的恢复目录，配套恢复密钥，以旧版程序在隔离网络启动。旧程序不能直接打开 31 版库。恢复到旧时间点会丢失之后的数据库变更，也会恢复当时的令牌、会话和待办任务。开放入口前撤销旧令牌、复核授权与暂停策略、逐个核查远端操作，禁止自动重放。PG 回滚使用旧版程序和已验证的 PG 原生恢复副本。
+检查恢复库的版本、完整性和外键。将旧版配置的 data_dir 指向新的恢复目录，配套恢复密钥，以旧版程序在隔离网络启动。旧程序不能直接打开 33 版库。恢复到旧时间点会丢失之后的数据库变更，也会恢复当时的令牌、会话和待办任务。开放入口前撤销旧令牌、复核授权与暂停策略、逐个核查远端操作，禁止自动重放。PG 回滚使用旧版程序和已验证的 PG 原生恢复副本。
 
 ## PostgreSQL 19 独立演练
 
-本地需有 Docker、`postgres:19-alpine` 镜像、当前程序和独立的 v29 程序。脚本只向本机随机端口映射临时数据库，结束时移除容器。镜像不自动拉取。脚本使用 `pg_dump` 和 `pg_restore` 创建隔离的恢复库，分别验证 v31 重启后读取和原生 v29 副本回滚。测试停机切换时必须先释放写锁。
+本地需有 Docker、`postgres:19-alpine` 镜像、当前程序和独立的 v29 程序。脚本只向本机随机端口映射临时数据库，结束时移除容器。镜像不自动拉取。脚本使用 `pg_dump` 和 `pg_restore` 创建隔离的恢复库，分别验证 v33 重启后读取和原生 v29 副本回滚。测试停机切换时必须先释放写锁。
 
 ```sh
 python3 scripts/postgres_upgrade_smoke.py /path/to/schema29/aegis-ssh

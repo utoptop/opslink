@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -10,19 +10,43 @@ import {
   Plus,
   ShieldCheck,
 } from 'lucide-react';
-import { useText, type Catalog } from '../components/projectModel';
+import { post, useText, type Catalog } from '../components/projectModel';
 import { request } from '../lib/api';
 import { Button, EmptyState, ErrorBanner, Input, Modal, Select, Skeleton, useToast } from '../ui';
-import { accountPath, errorText, time, useRead, type Account, type Accounts } from './model';
+import { accountPath, errorText, time, useRead, type Account, type Accounts, type AppCheck } from './model';
 import { AccountState, NoRows, Pages, SearchField } from './Shared';
 import { GitAppSetup } from './GitAppSetup';
 
 export type Change =
-  | { mode: 'new' | 'app' | 'oauth' }
-  | { mode: 'detail' | 'rotate' | 'remove' | 'status' | 'reauthorize'; account: Account };
+  | { mode: 'new' | 'oauth' }
+  | { mode: 'app'; selecting?: boolean; appId?: string; check?: AppCheck }
+  | { mode: 'detail' | 'rotate' | 'remove' | 'status' | 'reauthorize' | 'uninstall'; account: Account };
 type Saved = { id: string; affected_unattended_keys?: { name: string }[] };
 const method = (a: Account) =>
   a.auth_kind === 'github_app' ? 'GitHub App' : a.auth_kind === 'pat' ? 'PAT' : 'OAuth';
+function installationURL(account: Account) {
+  const personal = 'https://github.com/settings/installations';
+  const org = account.account_type === 'Organization' && account.github_login;
+  const base =
+    org && /^[a-z0-9-]+$/i.test(org)
+      ? 'https://github.com/organizations/' + org + '/settings/installations'
+      : personal;
+  return base + (account.installation_id ? '/' + account.installation_id : '');
+}
+
+function InstallationInfo({ account }: { account: Account }) {
+  const t = useText();
+  if (account.auth_kind !== 'github_app') return null;
+  return (
+    <div>
+      <dt>App ID · {t('安装 ID', 'Installation ID')}</dt>
+      <dd>
+        {account.app_id || '—'} / {account.installation_id || '—'}
+      </dd>
+    </div>
+  );
+}
+
 export function AccountsList({
   data,
   selected,
@@ -45,7 +69,7 @@ export function AccountsList({
     (a) =>
       (!kind || kind === a.auth_kind) &&
       (!status || status === a.status) &&
-      [a.label, a.github_login, a.github_id, a.orgs?.join(' '), method(a)]
+      [a.label, a.github_login, a.github_id, a.app_id, a.installation_id, a.orgs?.join(' '), method(a)]
         .join(' ')
         .toLowerCase()
         .includes(search.trim().toLowerCase()),
@@ -100,7 +124,7 @@ export function AccountsList({
             'Choose repositories with a GitHub App or use a fine-grained personal access token.',
           )}
           actions={
-            <Button variant="primary" icon={<Plus size={14} />} onClick={() => manage({ mode: 'new' })}>
+            <Button variant="primary" icon={<Plus size={14} />} onClick={() => manage({ mode: 'app' })}>
               {t('连接第一个账号', 'Connect your first account')}
             </Button>
           }
@@ -127,6 +151,7 @@ export function AccountsList({
                 <AccountState account={a} />
               </header>
               <dl className="gh-data">
+                <InstallationInfo account={a} />
                 <div>
                   <dt>{t('仓库权限', 'Repository access')}</dt>
                   <dd>
@@ -196,12 +221,14 @@ export function AccountDialog({
   data,
   close,
   change,
+  appSaved,
   saved,
 }: {
   action: Change;
   data: Accounts;
   close: () => void;
   change: (c: Change) => void;
+  appSaved: (appId: string, check?: AppCheck) => void;
   saved: (result: Saved) => void;
 }) {
   const t = useText();
@@ -210,10 +237,18 @@ export function AccountDialog({
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [error, setError] = useState('');
+  const errorBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (error) errorBox.current?.scrollIntoView({ block: 'nearest' });
+  }, [error]);
   const [confirm, typed] = useState('');
   const { mode } = action;
   const config = useRead<Catalog>(mode === 'app' ? '/projects/catalog' : null);
   const disabled = a?.status === 'disabled';
+  const installation =
+    a?.auth_kind === 'github_app' && a.app_id && a.installation_id
+      ? a.app_id + '/' + a.installation_id
+      : null;
   const [privateRepos, setPrivateRepos] = useState(false);
   const oauth = useRead<{ enabled: boolean; redirect_uri?: string }>(
     mode === 'oauth' || mode === 'reauthorize' ? '/github/oauth' : null,
@@ -225,6 +260,7 @@ export function AccountDialog({
     detail: t('权限与设置', 'Permissions & settings'),
     status: toggle,
     remove: t('断开 GitHub 账号', 'Disconnect GitHub account'),
+    uninstall: t('卸载 GitHub App', 'Uninstall GitHub App'),
     rotate: t('轮换个人访问令牌', 'Rotate personal access token'),
     oauth: t('连接 GitHub 账号', 'Connect GitHub account'),
     reauthorize: t('重新授权', 'Reauthorize') + ' · ' + a?.label,
@@ -282,7 +318,11 @@ export function AccountDialog({
             </button>
           </div>
         )}
-        {error && <ErrorBanner message={error} />}
+        {error && (
+          <div ref={errorBox}>
+            <ErrorBanner message={error} />
+          </div>
+        )}
         {(mode === 'oauth' || mode === 'reauthorize') && (
           <>
             <p>
@@ -363,15 +403,18 @@ export function AccountDialog({
               <GitAppSetup
                 config={config.value?.github}
                 app={data.github_app}
+                apps={data.github_apps}
+                requestedId={action.appId}
+                check={action.check}
+                selecting={action.selecting}
+                appSaved={appSaved}
+                clearError={() => setError('')}
                 busy={busy}
                 act={act}
                 tell={tell}
                 linked={(id) => saved({ id })}
               />
             )}
-            <a target="_blank" rel="noreferrer" href="https://github.com/settings/installations">
-              {t('在 GitHub 管理安装权限', 'Manage installations on GitHub')} <ArrowUpRight size={14} />
-            </a>
           </div>
         )}
         {(mode === 'new' || mode === 'rotate') && (
@@ -444,9 +487,9 @@ export function AccountDialog({
                 <dt>{t('授权方式', 'Method')}</dt>
                 <dd>
                   {method(a)} · v{a.version}
-                  {a.installation_id ? ' · #' + a.installation_id : ''}
                 </dd>
               </div>
+              <InstallationInfo account={a} />
               <div>
                 <dt>{t('组织', 'Organizations')}</dt>
                 <dd>{a.orgs?.join(', ') || '—'}</dd>
@@ -474,6 +517,28 @@ export function AccountDialog({
                 <dd>{a.unattended_keys_count || 0}</dd>
               </div>
             </dl>
+            {a.auth_kind === 'github_app' && (
+              <div className="gh-wrap gh-installation-tools">
+                <a className="gh-link" href={installationURL(a)} target="_blank" rel="noopener noreferrer">
+                  {t('在 GitHub 管理安装', 'Manage installation on GitHub')} <ArrowUpRight size={14} />
+                </a>
+                {a.app_id && (
+                  <Button size="sm" disabled={busy} onClick={() => change({ mode: 'app', appId: a.app_id! })}>
+                    {t('管理应用', 'Manage app')}
+                  </Button>
+                )}
+                {installation && !disabled && (
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={busy}
+                    onClick={() => change({ mode: 'uninstall', account: a })}
+                  >
+                    {t('卸载应用', 'Uninstall app')}
+                  </Button>
+                )}
+              </div>
+            )}
             <div className="gh-wrap">
               <Button
                 loading={busy}
@@ -506,6 +571,70 @@ export function AccountDialog({
               </Button>
               <Button disabled={busy} variant="danger" onClick={() => change({ mode: 'remove', account: a })}>
                 {t('断开连接', 'Disconnect')}
+              </Button>
+            </div>
+          </>
+        )}
+        {a && mode === 'uninstall' && installation && (
+          <>
+            <strong>
+              {a.label} · @{a.github_login || '—'} · v{a.version}
+            </strong>
+            <ErrorBanner
+              tone="warning"
+              message={t(
+                '将从 GitHub 卸载整个安装实例，所有关联仓库、项目、工作空间和客户端都会失去访问权限。即使 GitHub 卸载失败，本地账号也会先停用。若只需停止本地访问，请取消后选择停用账号。',
+                'This removes the entire installation on GitHub. All associated repositories, projects, workspaces and clients will lose access. The local account is disabled first, even if GitHub fails. To stop local access only, cancel and choose Disable account.',
+              )}
+            />
+            <label className="gh-field">
+              {t('输入以下 App ID/安装 ID 以确认', 'Type the App ID/installation ID to confirm')}
+              <code>{installation}</code>
+              <Input
+                autoComplete="off"
+                disabled={busy}
+                value={confirm}
+                onChange={(e) => typed(e.target.value)}
+              />
+            </label>
+            <div className="gh-row">
+              <Button disabled={busy} onClick={close}>
+                {t('取消', 'Cancel')}
+              </Button>
+              <Button
+                loading={busy}
+                disabled={confirm !== installation}
+                variant="danger-solid"
+                onClick={() =>
+                  void act(async () => {
+                    try {
+                      const response = await post<{ uninstalled: boolean }>('/github/apps/uninstall', {
+                        account_id: a.id,
+                        app_id: a.app_id,
+                        installation_id: a.installation_id,
+                        version: a.version,
+                        confirm,
+                      });
+                      if (response?.uninstalled !== true)
+                        throw new Error(t('服务未确认执行结果。', 'Missing confirmation from the server.'));
+                      tell(t('GitHub App 已卸载', 'GitHub App uninstalled'));
+                    } catch (err) {
+                      toast.push(
+                        t(
+                          '未确认卸载成功。请检查本地账号状态及 GitHub 安装。',
+                          'Uninstall not confirmed. Check local account status and GitHub installation.',
+                        ) +
+                          ' ' +
+                          errorText(err),
+                        'danger',
+                      );
+                    } finally {
+                      saved({ id: a.id });
+                    }
+                  })
+                }
+              >
+                {t('确认卸载', 'Confirm uninstall')}
               </Button>
             </div>
           </>

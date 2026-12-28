@@ -72,7 +72,7 @@ async fn upgrades_v8_and_rolls_back_entire_migration_on_sql_failure() {
  assert!(c.prepare("SELECT id FROM github_plans").is_ok());
  assert_eq!(c.query_row("SELECT owner FROM ai_sessions",[],|r|r.get::<_,String>(0))?,"owner");
  assert_eq!(c.query_row("SELECT group_concat(status) FROM (SELECT status FROM ai_action_proposals ORDER BY id)",[],|r|r.get::<_,String>(0))?,"expired,unknown");
- assert_eq!(c.query_row("SELECT MAX(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0))?,32);
+ assert_eq!(c.query_row("SELECT MAX(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0))?,Database::VERSION);
  Ok(())
  }).await.unwrap();
     }

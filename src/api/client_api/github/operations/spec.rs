@@ -217,7 +217,7 @@ pub(super) fn render(
     if op.name.starts_with("packages.") && !req.owner.is_empty() {
         path = path.replacen("/user/", &format!("/orgs/{}/", req.owner), 1);
     }
-    if app && path.starts_with("/user/") {
+    if app && path.starts_with("/user/") && op.name != "repos.create" {
         return Err(bad(
             "This endpoint requires GitHub user authorization, not an installation token",
         ));

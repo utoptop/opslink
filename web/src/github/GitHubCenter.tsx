@@ -21,6 +21,7 @@ import { Operation, Review } from './Operations';
 import { Records, Repositories, Repository } from './Repository';
 import { AccountState, Refresh, Tabs } from './Shared';
 import {
+  accountCatalog,
   accountPath,
   errorText,
   useRead,
@@ -145,10 +146,19 @@ export default function GitHubCenter({ username, onAccess, onDeploy }: Props) {
   const accounts = useRead<Accounts>('/github/accounts', seq);
   const catalog = useRead<{ operations: Capability[] }>('/github/operations', seq);
   const data = accounts.value;
-  const [callback] = useState(() => new URLSearchParams(location.hash.slice(1)).get('github'));
+  const [callbackParams] = useState(() => new URLSearchParams(location.hash.slice(1)));
+  const callback = callbackParams.get('github');
+  const callbackApp = callbackParams.get('app_id') ?? undefined;
+  const callbackMissing =
+    callbackApp !== undefined &&
+    data &&
+    (!data.github_apps?.some((item) => item.app_id === callbackApp) ||
+      (callback === 'select' && data.github_app?.app_id !== callbackApp));
   const [showCallback, setShowCallback] = useState(Boolean(callback));
   const [dialog, manage] = useState<Change | null>(
-    callback && !callback.startsWith('oauth_') ? { mode: 'app' } : null,
+    callback && !callback.startsWith('oauth_')
+      ? { mode: 'app', selecting: callback === 'select', appId: callbackApp }
+      : null,
   );
   const [active, switchTo] = useState('');
   const [org, setOrg] = useState('');
@@ -176,7 +186,7 @@ export default function GitHubCenter({ username, onAccess, onDeploy }: Props) {
     ? {
         account,
         revision,
-        catalog: catalog.value?.operations || [],
+        catalog: accountCatalog(account, catalog.value?.operations || []),
         repository: repo,
         open,
         refresh: () => bump((i) => i + 1),
@@ -256,24 +266,38 @@ export default function GitHubCenter({ username, onAccess, onDeploy }: Props) {
           />
         ) : null}
         {error && <ErrorBanner message={error} onRetry={refresh} />}
-        {showCallback && callback && (
+        {showCallback && callback && data && (
           <ErrorBanner
-            tone={['select', 'created', 'oauth_connected'].includes(callback) ? 'info' : 'danger'}
+            tone={
+              !callbackMissing && ['select', 'created', 'oauth_connected'].includes(callback)
+                ? 'info'
+                : 'danger'
+            }
             onDismiss={() => setShowCallback(false)}
             message={
-              callback === 'oauth_connected'
-                ? t('GitHub 仓库账号已连接。', 'GitHub repository account connected.')
-                : callback === 'created'
-                  ? t(
-                      '已创建应用，请安装并选择仓库。',
-                      'GitHub App created. Install and choose repositories.',
-                    )
-                  : callback === 'select'
-                    ? t('已完成授权，请选择安装实例。', 'Authorized. Choose an installation.')
-                    : t(
-                        'GitHub 授权未完成，请检查回调地址和权限。',
-                        'Authorization incomplete. Check the GitHub permissions and callback URL.',
+              callbackMissing
+                ? t(
+                    '回调与可用应用不匹配，请重新授权。',
+                    'Callback does not match an available app. Authorize again.',
+                  )
+                : callback === 'oauth_connected'
+                  ? t('GitHub 仓库账号已连接。', 'GitHub repository account connected.')
+                  : callback === 'created'
+                    ? t(
+                        '已创建应用，请安装并选择仓库。',
+                        'GitHub App created. Install and choose repositories.',
                       )
+                    : callback === 'select'
+                      ? data?.github_app?.installations.length
+                        ? t('已完成授权，请选择安装实例。', 'Authorized. Choose an installation.')
+                        : t(
+                            '没有可用的安装实例，请检查安装状态和 GitHub 账号。',
+                            'No installations available. Check your installation and GitHub account.',
+                          )
+                      : t(
+                          'GitHub 授权未完成，请检查回调地址和权限。',
+                          'Authorization incomplete. Check the GitHub permissions and callback URL.',
+                        )
             }
           />
         )}
@@ -454,6 +478,11 @@ export default function GitHubCenter({ username, onAccess, onDeploy }: Props) {
             data={data}
             change={manage}
             close={() => manage(null)}
+            appSaved={(appId, check) => {
+              manage({ mode: 'app', appId, check });
+              setShowCallback(false);
+              refresh();
+            }}
             saved={(result) => {
               manage(null);
               setShowCallback(false);

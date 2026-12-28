@@ -222,13 +222,92 @@
 .gh-page .gh-setup {
   overflow: visible;
   max-width: 100%;
+  background: transparent;
+  overflow-wrap: anywhere;
 }
 .gh-setup .proj-git-app {
   border: none;
   background: transparent;
+  box-shadow: none;
+  padding: 0;
+  gap: 14px;
 }
-.gh-setup > a {
-  padding: 10px 0;
+.gh-setup .gh-app-switch select {
+  flex: 1 1 180px;
+}
+.gh-setup .gh-app-switch button[aria-pressed='true'] {
+  color: var(--text-primary);
+  background: var(--gh-active);
+}
+.gh-setup .proj-step {
+  grid-template-columns: 28px minmax(0, 1fr);
+}
+.gh-setup .proj-step :is(button, a, label) {
+  white-space: normal;
+}
+.gh-setup .gh-check {
+  flex-wrap: nowrap;
+}
+.gh-setup .gh-app-details {
+  width: 100%;
+}
+.gh-app-details > * + * {
+  margin-top: 8px;
+}
+.gh-app-permissions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.gh-app-permissions code {
+  padding: 2px 6px;
+  background: var(--gh-hover);
+  border-radius: 4px;
+}
+.gh-app-urls {
+  display: grid;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 10px;
+  border: var(--gh-line);
+  border-radius: 7px;
+  background: var(--bg-canvas);
+}
+.gh-app-urls code {
+  color: var(--text-secondary);
+  user-select: all;
+}
+.gh-installation-tools {
+  border-block: var(--gh-line);
+  padding-block: 12px;
+}
+.gh-installation-tools a {
+  margin-right: auto;
+}
+@container projects (max-width: 380px) {
+  .gh-setup .gh-app-switch select {
+    flex-basis: 100%;
+  }
+  .gh-setup .gh-app-switch button {
+    padding: 8px;
+    font-size: 12px;
+  }
+}
+.gh-install-help {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.gh-install-help summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+.gh-install-help p {
+  margin-top: 6px;
+}
+.gh-install-help a {
+  display: inline;
+  text-decoration: underline;
 }
 .gh-heading .ui-btn {
   height: 36px;

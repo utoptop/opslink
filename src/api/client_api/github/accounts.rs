@@ -44,7 +44,7 @@ fn audit(c: &Connection, id: &str, actor: &str, action: &str, status: &str) -> A
     operations::audit(c, id, actor, action, id, status, &Uuid::new_v4().to_string(), json!({}))
 }
 
-fn mismatch() -> AppError {
+pub(super) fn mismatch() -> AppError {
     AppError::Structured {
         status: StatusCode::CONFLICT,
         code: "GITHUB_IDENTITY_MISMATCH".into(),
@@ -266,19 +266,11 @@ async fn token_profile(token: &str, auth_kind: &'static str) -> AppResult<Profil
     })
 }
 
-async fn app_profile(st: &AppState, plain: &str) -> AppResult<Profile> {
-    let reference: AppReference = serde_json::from_str(plain)
-        .map_err(|_| bad("Invalid GitHub App installation reference"))?;
-    let app = github_settings(st)
-        .await?
-        .ok_or_else(|| bad("GitHub App settings are not configured"))?;
-    let installation = i64::try_from(reference.installation)
-        .ok()
-        .filter(|id| *id > 0)
-        .ok_or_else(mismatch)?;
-    if reference.app_id != app.app_id {
-        return Err(mismatch());
-    }
+async fn app_profile(st: &AppState, snapshot: &Snapshot, plain: &str) -> AppResult<Profile> {
+    let (reference, app, fingerprint) = installation::open(
+        st, &snapshot.id, plain, &snapshot.ciphertext, snapshot.version, false,
+    ).await?;
+    let installation = reference.installation as i64;
     // An installation can have zero repositories. Its owner comes from the
     // authenticated installation resource, never the first repository owner.
     let jwt = crate::api::projects::github_sign_jwt(
@@ -301,6 +293,10 @@ async fn app_profile(st: &AppState, plain: &str) -> AppResult<Profile> {
     {
         return Err(mismatch());
     }
+    // An absent type is not evidence that /user/repos targets a personal installation.
+    if !matches!(details["account"]["type"].as_str(), Some("User" | "Organization" | "Enterprise")) {
+        return Err(bad("GitHub did not return an installation owner type"));
+    }
     let subject = Subject::parse(&details["account"])?;
     let minted =
         mint_app_installation_token(&app.client_id, &app.private_key, reference.installation)
@@ -313,15 +309,20 @@ async fn app_profile(st: &AppState, plain: &str) -> AppResult<Profile> {
         &minted.token,
     )
     .await?;
+    if github_app_fingerprint(st, &snapshot.id).await? != fingerprint {
+        return Err(stale());
+    }
     let body = checked_json(&repos)?;
     let items = body["repositories"]
         .as_array()
         .ok_or_else(|| bad("Invalid GitHub installation repository list"))?;
     let permissions = safe_permissions(&minted.permissions);
-    let selection = if minted.repository_selection == "all" {
-        "all"
-    } else {
-        "selected"
+    let selection = match minted.repository_selection.as_str() {
+        "all" => "all",
+        "selected" => "selected",
+        _ => details["repository_selection"].as_str()
+            .filter(|value| matches!(*value, "all" | "selected"))
+            .ok_or_else(|| bad("GitHub did not return the installation repository selection"))?,
     };
     let orgs = if subject.account_type == "Organization" {
         vec![subject.github_login.clone()]
@@ -604,7 +605,7 @@ pub(super) async fn change_status(
     if !req.disabled {
         let verified = verify(&st, &id, auth, Some(req.version)).await?;
         return Ok(Json(
-            json!({"ok":true,"id":id,"version":req.version+1,"disabled":false,
+            json!({"ok":true,"id":id,"version":verified["version"],"disabled":false,
             "affected_unattended_keys":verified["affected_unattended_keys"]}),
         ));
     }
@@ -706,7 +707,7 @@ async fn verify(
         .decrypt(key_aad(id).as_bytes(), &snapshot.ciphertext)
         .await?;
     let result = match infer_auth_kind(id) {
-        "github_app" => app_profile(st, &plain).await,
+        "github_app" => app_profile(st, &snapshot, &plain).await,
         kind => token_profile(&plain, kind).await,
     };
     drop(plain);
@@ -759,7 +760,11 @@ async fn verify(
             if updated != 1 {
                 return Err(stale());
             }
-            tx.execute("UPDATE project_keys SET version=version+1, updated=unixepoch() WHERE id=?", [id])?;
+            // A permission refresh may already have advanced the key version.
+            value["version"] = json!(tx.query_row(
+                "UPDATE project_keys SET version=version+1, updated=unixepoch() WHERE id=? RETURNING version",
+                [id], |r| r.get::<_,i64>(0),
+            )?);
             value["affected_unattended_keys"] = json!(query_affected_unattended_github_keys(&tx, id)?);
             audit(&tx, id, actor, "github.account.enable", "success")?;
         }

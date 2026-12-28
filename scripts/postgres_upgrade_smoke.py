@@ -1,4 +1,4 @@
-"""Exercise the real OpsLink v29 -> v32 PostgreSQL 19 primary upgrade.
+"""Exercise the real OpsLink v29 -> v33 PostgreSQL 19 primary upgrade.
 
 Usage: python3 scripts/postgres_upgrade_smoke.py /path/to/v29/aegis-ssh
 Requires a local postgres:19-alpine image and both server binaries. Only the
@@ -115,7 +115,7 @@ def server(binary, root, db_url, name):
 
 def run(previous, binary, socket_path):
     if previous.samefile(binary):
-        raise ValueError("Provide separate v29 and v32 binaries")
+        raise ValueError("Provide separate v29 and v33 binaries")
     with tempfile.TemporaryDirectory(prefix="opslink-pg-") as tmp, database(socket_path) as (base, sql, restore):
         root = Path(tmp)
         owner = {"username": "fixture", "password": secrets.token_hex(24)}
@@ -126,6 +126,17 @@ def run(previous, binary, socket_path):
         def verify_version(expected, db="postgres"):
             assert sql("SELECT version FROM opslink.meta WHERE singleton", db) == str(expected)
             assert sql("SELECT max((body->>'version')::int) FROM opslink.records WHERE relation='schema_migrations'", db) == str(expected)
+
+        def verify_registration(db, *, upgraded):
+            # PostgreSQL restore requires the exact set of columns. v33 must
+            # republish pre-existing rows with the new private-by-default flag.
+            visibility = "f.body->'public' = '0'::jsonb" if upgraded else "NOT (f.body ? 'public')"
+            assert sql(f"""
+                SELECT count(*) FROM opslink.records f JOIN opslink.records s
+                  ON s.relation='sessions' AND s.body->>'token_hash'=f.body->>'session'
+                WHERE f.relation='github_registration_flows'
+                  AND f.body->>'digest'=repeat('a',64) AND {visibility}
+            """, db) == "1"
 
         with server(previous, root, base + "/postgres", "previous") as call:
             verify_version(29)
@@ -160,13 +171,25 @@ def run(previous, binary, socket_path):
         tokens = "SELECT count(*) FROM opslink.records WHERE relation='oauth_tokens' AND body->>'revoked_at' IS NULL"
         pending = "SELECT count(*) FROM opslink.records WHERE relation='oauth_auth_codes' AND body->>'used_at' IS NULL"
         assert sql(tokens) == sql(pending) == "1"
-        print("v29 encrypted settings, active OAuth session and pending authorization verified")
+        # Seed a pending v29 registration in the stopped, disposable primary.
+        # Reuse a real fixture session without exporting its token or requiring
+        # an HTTPS public URL, GitHub credentials or a browser redirect.
+        sql("""
+            INSERT INTO opslink.records(relation,row_id,body)
+            SELECT 'github_registration_flows',1,jsonb_build_object(
+                'digest',repeat('a',64),'session',body->>'token_hash',
+                'expires',extract(epoch FROM now())::bigint+600)
+            FROM opslink.records WHERE relation='sessions' ORDER BY row_id LIMIT 1
+        """)
+        verify_registration("postgres", upgraded=False)
+        print("v29 encrypted settings, OAuth state and pending GitHub registration verified")
         restore("rollback")
         for stage, db in [("upgrade", "postgres"), ("restart", "postgres"), ("restore", "restored")]:
             if stage == "restore":
                 restore("restored")
             with server(binary, root, base + "/" + db, stage) as call:
-                verify_version(32, db)
+                verify_version(33, db)
+                verify_registration(db, upgraded=True)
                 assert sql(tokens, db) == sql(pending, db) == "0"
                 assert call("/api/v1/ready")["status"] == "ready"
                 assert call("/api/v1/auth/login", owner)["authenticated"]
@@ -180,9 +203,10 @@ def run(previous, binary, socket_path):
                     call("/api/v1/control", {"paused": True, "revision": 0}, "PUT")
                 state = call("/api/v1/control")
                 assert state["paused"] and state["revision"] == 1 and state["active_keys"] == 2
-                print("v32", stage, "verified: login, decryption, OAuth invalidation and control state")
+                print("v33", stage, "verified: private GitHub registration, login, decryption, OAuth invalidation and control state")
         with server(previous, root, base + "/rollback", "rollback") as call:
             verify_version(29, "rollback")
+            verify_registration("rollback", upgraded=False)
             assert call("/api/v1/auth/login", owner)["authenticated"]
             assert call(settings)["global_proxy_masked"] == masked
             assert sql(tokens, "rollback") == sql(pending, "rollback") == "1"

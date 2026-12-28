@@ -49,7 +49,13 @@ export type Release = Source &
     service_id?: string | null;
   };
 export type Installation = { id: number; login: string; selection: 'all' | 'selected' };
-export type AppConfig = { enabled: boolean; install_url: string | null; installations: Installation[] };
+export type AppConfig = {
+  app_id?: string | null;
+  enabled: boolean;
+  slug?: string | null;
+  install_url: string | null;
+  installations: Installation[];
+};
 export type GithubSsoSummary = {
   configured: boolean;
   linked_users: { username: string; linked_at: number }[];

@@ -16,11 +16,17 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::workspaces::integrations::require_github_owner;
+mod app_registry;
+pub(crate) use app_registry::{app_fingerprint, app_generation, app_list, apps_for, github_app, hook_aad, require_app_owner, select_app};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/projects/catalog", get(list))
         .route("/projects/catalog/{kind}", post(save))
         .route("/projects/catalog/{kind}/{id}", delete(remove))
+        .route("/projects/github/apps", post(app_registry::import))
+        .route("/projects/github/apps/verify", post(app_registry::verify))
+        .route("/projects/github/apps/uninstall", post(app_registry::uninstall))
         .route("/projects/github/manifest", post(manifest))
         .route("/projects/github/manifest/callback", get(convert))
         .layer(DefaultBodyLimit::max(16384))
@@ -82,11 +88,19 @@ fn data(c: &Connection) -> AppResult<Value> {
         "none"
     };
     let origin = origin();
-    obj["github"] = json!({"source":source,"origin":origin,"can_create":source=="none"&&origin.starts_with("https://")});
+    obj["github"] = json!({"source":source,"origin":origin,"can_create":origin.starts_with("https://")});
     Ok(obj)
 }
-async fn list(State(st): State<AppState>, _: UnlockedAuth) -> AppResult<Json<Value>> {
-    Ok(Json(st.db.with_conn(data).await?))
+async fn list(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
+    st.db.with_conn(move |c| {
+        crate::api::control::verify_session(c, &auth)?;
+        let mut catalog = data(c)?;
+        if let Some(services) = catalog["services"].as_array_mut() {
+            services.retain(|s| s["key_id"].as_str().is_none_or(|key|
+                require_github_owner(c, key, &auth.session.identity.username).is_ok()));
+        }
+        Ok(Json(catalog))
+    }).await
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -103,6 +117,13 @@ struct Entry {
     key_id: Option<String>,
     manifest: String,
     action: String,
+}
+fn require_service_owner(c: &Connection, id: &str, actor: &str) -> AppResult<()> {
+    if let Some(key)=c.query_row("SELECT key_id FROM project_services WHERE id=?", [id],
+        |r|r.get::<_,Option<String>>(0)).optional()?.flatten() {
+        require_github_owner(c,&key,actor)?;
+    }
+    Ok(())
 }
 fn mutable(c: &Connection, id: &str) -> AppResult<()> {
     if c.query_row("SELECT EXISTS(SELECT 1 FROM project_releases WHERE service_id=? AND status IN ('running','unknown'))",[id],|r|r.get::<_,bool>(0))?{return Err(AppError::Conflict("服务正在部署或上次部署待核实".into()))}
@@ -144,11 +165,15 @@ fn write(c: &Connection, kind: &str, mut item: Entry, actor: &str) -> AppResult<
   ("environments",false)=>tx.execute("UPDATE project_environments SET name=?,version=version+1 WHERE id=? AND project_id=?",params![item.name,id,item.project_id]),
   ("services",_)=>{
     mutable(&tx,&id)?;
+    if !insert { require_service_owner(&tx,&id,actor)?; }
     if item.action=="pull"{item.manifest.clear()}
     if item.key_id.as_deref()==Some(""){item.key_id=None;}
     let source=super::projects::Source{service_id:Some(id.clone()),host_id:item.host_id,key_id:item.key_id,action:item.action,repo:item.repo,git_ref:item.git_ref,manifest:item.manifest};
     source.validate()?;
-    if let Some(key)=&source.key_id && !tx.query_row("SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='github')",[key],|r|r.get::<_,bool>(0))?{return Err(bad("无效的 GitHub 连接"))}
+    if let Some(key)=&source.key_id {
+        require_github_owner(&tx,key,actor)?;
+        crate::api::client_api::github::require_active_account(&tx,key)?;
+    }
     let query=if insert{
       "INSERT INTO project_services(name,host_id,repo,git_ref,key_id,manifest,action,id,environment_id) VALUES(?,?,?,?,?,?,?,?,?)"
     }else{
@@ -194,6 +219,7 @@ async fn remove(
             let tx = c.unchecked_transaction()?;
             if kind == "services" {
                 mutable(&tx, &id)?;
+                require_service_owner(&tx,&id,&auth.session.identity.username)?;
                 tx.execute(
                     "DELETE FROM project_releases WHERE service_id=? AND status='planned'",
                     [&id],
@@ -291,8 +317,9 @@ pub(crate) async fn github_settings(st: &AppState) -> AppResult<Option<GitApp>> 
 #[serde(default, deny_unknown_fields)]
 struct NewApp {
     organization: String,
+    public: bool,
 }
-fn registration(origin: &str, org: &str, state: &str) -> AppResult<Value> {
+fn registration(origin: &str, org: &str, state: &str, public: bool) -> AppResult<Value> {
     if !origin.starts_with("https://") {
         return Err(bad("请先在 opslink.toml 中设置 HTTPS server.public_url"));
     }
@@ -310,44 +337,38 @@ fn registration(origin: &str, org: &str, state: &str) -> AppResult<Value> {
     };
     Ok(
         json!({"url":format!("https://github.com/{root}/apps/new?state={state}"),
- "manifest":{"name":format!("OpsLink-{}",&Uuid::new_v4().to_string()[..8]),"url":origin,"public":false,
+ "manifest":{"name":format!("OpsLink-{}",&Uuid::new_v4().to_string()[..8]),"url":origin,"public":public,
  "redirect_url":format!("{origin}/api/v1/projects/github/manifest/callback"),
  "callback_urls":[format!("{origin}/api/v1/projects/github/callback")],
- "hook_attributes":{"active":false,"url":format!("{origin}/api/v1/projects/github/webhook")},"default_permissions":{"contents":"read","metadata":"read","checks":"read"},"default_events":[]}}),
+ "hook_attributes":{"active":true,"url":format!("{origin}/api/v1/projects/github/webhook")},"default_permissions":{"contents":"read","metadata":"read","checks":"read"},"default_events":[]}}),
     )
 }
-fn begin_registration(c: &Connection, session: &str, state: &str) -> AppResult<()> {
+fn begin_registration(c: &Connection, session: &str, state: &str, public: bool) -> AppResult<()> {
     let digest = crate::security::auth::hash_session_token(state);
     c.execute(
         "DELETE FROM github_registration_flows WHERE expires<=unixepoch()",
         [],
     )?;
-    c.execute("INSERT OR REPLACE INTO github_registration_flows(digest,session,expires) VALUES(?,?,unixepoch()+600)",params![digest,session])?;
+    c.execute("INSERT OR REPLACE INTO github_registration_flows(digest,session,expires,public) VALUES(?,?,unixepoch()+600,?)",params![digest,session,public])?;
     Ok(())
 }
-fn consume_registration(c: &Connection, session: &str, state: &str) -> AppResult<()> {
+fn consume_registration(c: &Connection, session: &str, state: &str) -> AppResult<bool> {
     let digest = crate::security::auth::hash_session_token(state);
-    let removed=c.execute("DELETE FROM github_registration_flows WHERE digest=? AND session=? AND expires>unixepoch()",params![digest,session])?;
-    if removed != 1 {
-        return Err(stale());
-    }
-    Ok(())
+    c.query_row("DELETE FROM github_registration_flows WHERE digest=? AND session=? AND expires>unixepoch() RETURNING public",
+        params![digest,session], |r| r.get(0)).optional()?.ok_or_else(stale)
 }
 async fn manifest(
     State(st): State<AppState>,
     auth: UnlockedAuth,
     Json(req): Json<NewApp>,
 ) -> AppResult<Json<Value>> {
-    if github_settings(&st).await?.is_some() {
-        return Err(stale());
-    }
     let state = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
-    let body = registration(&origin(), req.organization.trim(), &state)?;
+    let body = registration(&origin(), req.organization.trim(), &state, req.public)?;
     st.db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             crate::api::control::verify_session(&tx, &auth)?;
-            begin_registration(&tx, &auth.session.token_hash, &state)?;
+            begin_registration(&tx, &auth.session.token_hash, &state, req.public)?;
             tx.commit()?;
             Ok(())
         })
@@ -369,17 +390,7 @@ fn registration_permissions(granted: &std::collections::HashMap<String, String>)
         })
 }
 
-fn record_registration(c: &Connection, auth: &UnlockedAuth, secret: &str, slug: &str) -> AppResult<()> {
-    let tx = c.unchecked_transaction()?;
-    crate::api::control::verify_session(&tx, auth)?;
-    tx.execute("INSERT INTO github_registration(id,secret) VALUES(1,?)", [secret])
-        .map_err(|_| stale())?;
-    action(&tx, "github.register", slug, &auth.session.identity.username)?;
-    tx.commit()?;
-    Ok(())
-}
-
-async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppResult<()> {
+async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppResult<String> {
     if !(16..=128).contains(&query.code.len())
         || !query
             .code
@@ -390,18 +401,15 @@ async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppRe
         return Err(stale());
     }
     let current = auth.clone();
-    st.db
+    let public = st.db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             crate::api::control::verify_session(&tx, &current)?;
-            consume_registration(&tx, &current.session.token_hash, &query.state)?;
+            let public=consume_registration(&tx, &current.session.token_hash, &query.state)?;
             tx.commit()?;
-            Ok(())
+            Ok(public)
         })
         .await?;
-    if github_settings(st).await?.is_some() {
-        return Err(stale());
-    }
     let fail = || bad("GitHub App 注册失败，请重新发起");
     let resp = crate::security::proxy::apply_to_builder_async(
         &st,
@@ -433,10 +441,13 @@ async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppRe
         client_id: String,
         client_secret: String,
         pem: String,
+        webhook_secret: Option<String>,
+        public: Option<bool>,
         permissions: std::collections::HashMap<String, String>,
     }
     let data = resp.json::<Registered>().await.map_err(|_| fail())?;
-    if !registration_permissions(&data.permissions)
+    if data.public.is_some_and(|value| value != public)
+        || !registration_permissions(&data.permissions)
         || data.pem.is_empty()
         || data.client_secret.is_empty()
         || data.client_id.is_empty()
@@ -450,34 +461,26 @@ async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppRe
         client_secret: data.client_secret,
         private_key: data.pem,
     };
-    if !auth.session.identity.unlocked(st).await {
-        return Err(stale());
-    }
-    let secret = st
-        .vault
-        .encrypt(AAD, Zeroizing::new(serde_json::to_string(&app)?).as_str())
-        .await?;
-    st.db.with_conn(move |c| record_registration(c, &auth, &secret, &app.slug)).await
+    let id=app.app_id.clone();
+    app_registry::save(st,auth,app,data.permissions.into_iter().collect(),
+        if public {"public".into()} else {"private".into()},data.webhook_secret.map(Zeroizing::new),None).await?;
+    Ok(id)
 }
 async fn convert(
     State(st): State<AppState>,
     auth: Result<UnlockedAuth, AppError>,
     Query(query): Query<Conversion>,
 ) -> Response {
-    let ok = match auth {
-        Ok(auth) => register(&st, auth, query).await.is_ok(),
-        Err(_) => false,
+    let redirect = match auth {
+        Ok(auth) => register(&st, auth, query).await.ok().map(|id|format!("/#github=created&app_id={id}")),
+        Err(_) => None,
     };
     (
         [
             ("Cache-Control", "no-store"),
             ("Referrer-Policy", "no-referrer"),
         ],
-        Redirect::to(if ok {
-            "/#github=created"
-        } else {
-            "/#github=create_failed"
-        }),
+        Redirect::to(redirect.as_deref().unwrap_or("/#github=create_failed")),
     )
         .into_response()
 }

@@ -8,7 +8,8 @@ export type Account = KeyInfo & {
   status: 'verified' | 'unverified' | 'disabled' | 'expired' | 'error';
   github_id?: number;
   avatar_url?: string;
-  installation_id?: number;
+  app_id?: string | null;
+  installation_id?: number | null;
   repository_selection?: string;
   permissions?: Record<string, string>;
   rate_limit_remaining?: number;
@@ -16,7 +17,24 @@ export type Account = KeyInfo & {
   rate_limit_reset?: number;
   expires_at?: number;
 };
-export type Accounts = { accounts: Account[]; github_app?: AppConfig; sso?: GithubSsoSummary };
+export type GitHubApp = {
+  app_id: string;
+  slug: string;
+  client_id: string;
+  visibility: 'private' | 'public' | 'unknown';
+  source: 'file' | 'legacy' | 'vault';
+  install_url: string | null;
+  permissions: Record<string, string>;
+  webhook_configured: boolean;
+  version: number;
+};
+export type AppCheck = Pick<GitHubApp, 'slug' | 'permissions'> & { changed: boolean };
+export type Accounts = {
+  accounts: Account[];
+  github_app?: AppConfig;
+  github_apps?: GitHubApp[];
+  sso?: GithubSsoSummary;
+};
 export type Capability = {
   name: string;
   description: string;
@@ -24,6 +42,19 @@ export type Capability = {
   path: string;
   risk: 'read' | 'write' | 'admin' | 'danger';
 };
+// Route app writes by the installation identity and its actual token permissions,
+// never by the repository list filter or the registering app's manifest.
+export function accountCatalog(account: Account, operations: Capability[]) {
+  if (account.auth_kind !== 'github_app') return operations;
+  const granted = ['administration', 'repository_creation'].some((key) =>
+    ['admin', 'write'].includes(account.permissions?.[key] || ''),
+  );
+  return operations.filter(({ name }) => {
+    if (name !== 'repos.create' && name !== 'orgs.create_repo') return true;
+    if (!granted || !account.github_id || !account.github_login) return false;
+    return account.account_type === (name === 'repos.create' ? 'User' : 'Organization');
+  });
+}
 export type Obj = Record<string, unknown>;
 export type Query = {
   operation: string;

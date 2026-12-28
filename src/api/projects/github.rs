@@ -2,9 +2,11 @@
 //! Browser authorizations discover permitted installations. A one-time selection
 //! stores a sealed installation reference, never a GitHub user access token.
 use super::*;
-use crate::api::client_api::github::{Subject, permission_scopes, safe_permissions};
+use crate::api::client_api::github::{
+    Subject, check_app_reference, permission_scopes, safe_permissions,
+};
 use crate::{
-    api::catalog::{GitApp, github_settings},
+    api::catalog::{GitApp, app_generation, github_app, require_app_owner, select_app},
     security::{
         auth::{SESSION_COOKIE_NAME, hash_session_token, validate_session_token},
         identity::{denied, env, lookup},
@@ -46,10 +48,46 @@ enum Step {
     Exchanging { digest: String },
     Select { installations: Vec<Installation> },
 }
+// Keep only a non-secret snapshot in the session. The digest also covers
+// environment and legacy registrations, which have no database generation.
+#[derive(Clone, PartialEq, Eq)]
+struct Registration {
+    id: String,
+    generation: i64,
+    digest: [u8; 32],
+}
+impl Registration {
+    fn new(app: &GitApp, generation: i64) -> Self {
+        let mut hash = Sha256::new();
+        for field in [
+            &app.app_id,
+            &app.slug,
+            &app.client_id,
+            &app.client_secret,
+            &app.private_key,
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        Self {
+            id: app.app_id.clone(),
+            generation,
+            digest: hash.finalize().into(),
+        }
+    }
+    fn cache_key(&self, account: &str, version: i64, installation: u64) -> String {
+        format!(
+            "git-installation:{account}:{version}:{}:{installation}:{}:{}",
+            self.id,
+            self.generation,
+            B64.encode(self.digest)
+        )
+    }
+}
 struct Flow {
     deadline: Instant,
     epoch: String,
-    app_id: String,
+    registration: Registration,
     step: Step,
 }
 struct Cached {
@@ -64,7 +102,13 @@ pub(crate) struct GithubState {
     tokens: Mutex<HashMap<String, Cached>>,
 }
 impl GithubState {
-    async fn put(&self, session: &str, epoch: &str, app_id: &str, step: Step) -> AppResult<()> {
+    async fn put(
+        &self,
+        session: &str,
+        epoch: &str,
+        registration: &Registration,
+        step: Step,
+    ) -> AppResult<()> {
         let mut flows = self.flows.lock().await;
         let now = Instant::now();
         flows.retain(|_, f| f.deadline > now);
@@ -76,7 +120,7 @@ impl GithubState {
             Flow {
                 deadline: now + Duration::from_secs(TTL),
                 epoch: epoch.into(),
-                app_id: app_id.into(),
+                registration: registration.clone(),
                 step,
             },
         );
@@ -84,31 +128,25 @@ impl GithubState {
     }
     // An older tab can return after the user has switched account. Match
     // the request before consuming it and check it again after the network call.
-    async fn exchange(
-        &self,
-        session: &str,
-        epoch: &str,
-        app_id: &str,
-        digest: &str,
-    ) -> AppResult<()> {
+    async fn exchange(&self, session: &str, epoch: &str, digest: &str) -> AppResult<Registration> {
         let mut flows = self.flows.lock().await;
         let flow = flows
             .get_mut(session)
             .filter(|f| {
-                f.active(epoch, app_id)
-                    && matches!(&f.step, Step::Authorize{digest:expected} if expected==digest)
+                f.active(epoch)
+                    && matches!(&f.step,Step::Authorize{digest:expected} if expected==digest)
             })
             .ok_or_else(denied)?;
         flow.step = Step::Exchanging {
             digest: digest.to_owned(),
         };
-        Ok(())
+        Ok(flow.registration.clone())
     }
     async fn complete(
         &self,
         session: &str,
         epoch: &str,
-        app_id: &str,
+        registration: &Registration,
         digest: &str,
         installations: Vec<Installation>,
     ) -> AppResult<()> {
@@ -116,7 +154,8 @@ impl GithubState {
         let flow = flows
             .get_mut(session)
             .filter(|f| {
-                f.active(epoch, app_id)
+                f.active(epoch)
+                    && &f.registration == registration
                     && matches!(&f.step, Step::Exchanging{digest:expected} if expected==digest)
             })
             .ok_or_else(denied)?;
@@ -128,36 +167,73 @@ impl GithubState {
         &self,
         session: &str,
         epoch: &str,
-        app_id: &str,
+        requested: Option<&str>,
         id: u64,
-    ) -> AppResult<Installation> {
+    ) -> AppResult<(Registration, Installation)> {
         let mut flows = self.flows.lock().await;
-        let selection = flows
+        let flow = flows
             .get(session)
-            .filter(|f| f.active(epoch, app_id))
-            .and_then(|f| match &f.step {
-                Step::Select { installations } => installations.iter().find(|i| i.id == id),
-                _ => None,
-            })
-            .cloned()
-            .ok_or_else(|| bad("未找到该安装或授权已过期，请重新连接 GitHub App"))?;
+            .filter(|f| f.active(epoch) && requested.is_none_or(|v| v == f.registration.id))
+            .ok_or_else(denied)?;
+        let selection = match &flow.step {
+            Step::Select { installations } => installations.iter().find(|i| i.id == id),
+            _ => None,
+        }
+        .cloned()
+        .ok_or_else(|| bad("未找到该安装或授权已过期，请重新连接 GitHub App"))?;
+        let registration = flow.registration.clone();
         flows.remove(session);
-        Ok(selection)
+        Ok((registration, selection))
     }
 }
 impl Flow {
-    fn active(&self, epoch: &str, app_id: &str) -> bool {
-        self.deadline > Instant::now() && self.epoch == epoch && self.app_id == app_id
+    fn active(&self, epoch: &str) -> bool {
+        self.deadline > Instant::now() && self.epoch == epoch
     }
 }
 
 fn app_error() -> AppError {
-    bad("请在项目的 GitHub App 设置中配置独立应用。账号登录的 OAuth App 不授予项目权限")
+    bad("请选择可用的独立 GitHub App。账号登录的 OAuth App 不授予项目权限")
 }
-async fn app(st: &AppState) -> AppResult<GitApp> {
-    let app = github_settings(st).await?.ok_or_else(app_error)?;
-    if !component(&app.slug)
-        || !app.app_id.parse::<u64>().is_ok_and(|id| id > 0)
+
+fn valid_id(id: &str) -> bool {
+    id.parse::<i64>()
+        .is_ok_and(|n| n > 0 && n.to_string() == id)
+}
+
+async fn generation(st: &AppState, id: &str) -> AppResult<i64> {
+    let id = id.to_owned();
+    st.db.with_conn(move |c| app_generation(c, &id)).await
+}
+
+// Only interactive requests can select a default. Background callers always
+// resolve an exact app from the encrypted installation reference.
+async fn load_app(
+    st: &AppState,
+    user: Option<&str>,
+    requested: Option<&str>,
+) -> AppResult<(GitApp, Registration)> {
+    let id = match requested {
+        Some(v) => v.to_owned(),
+        None => select_app(st, user.ok_or_else(denied)?, None)
+            .await?
+            .ok_or_else(app_error)?
+            .app_id
+            .clone(),
+    };
+    if !valid_id(&id) {
+        return Err(app_error());
+    }
+    let before = generation(st, &id).await?;
+    let app = if let Some(user) = user {
+        select_app(st, user, Some(&id))
+            .await?
+            .ok_or_else(app_error)?
+    } else {
+        github_app(st, &id).await?
+    };
+    if app.app_id != id
+        || !component(&app.slug)
         || app.client_id.is_empty()
         || app.client_secret.is_empty()
         || app.private_key.is_empty()
@@ -165,7 +241,27 @@ async fn app(st: &AppState) -> AppResult<GitApp> {
     {
         return Err(app_error());
     }
+    if generation(st, &id).await? != before {
+        return Err(stale());
+    }
+    let registration = Registration::new(&app, before);
+    Ok((app, registration))
+}
+
+async fn require_registration(
+    st: &AppState,
+    user: Option<&str>,
+    registration: &Registration,
+) -> AppResult<GitApp> {
+    let (app, current) = load_app(st, user, Some(&registration.id)).await?;
+    if &current != registration {
+        return Err(stale());
+    }
     Ok(app)
+}
+
+fn install_url(app: &GitApp) -> String {
+    format!("https://github.com/apps/{}/installations/new", app.slug)
 }
 fn callback_url() -> AppResult<String> {
     let addr = env("OPSLINK_PUBLIC_URL").ok_or_else(app_error)?;
@@ -186,22 +282,36 @@ fn callback_url() -> AppResult<String> {
     Ok(origin.into())
 }
 pub(crate) async fn overview(st: &AppState, auth: &UnlockedAuth) -> AppResult<Value> {
-    let Ok(app) = app(st).await else {
-        return Ok(json!({"enabled":false,"install_url":null,"installations":[]}));
-    };
     let session = &auth.session;
-    let mut flows = st.github.flows.lock().await;
-    flows.retain(|_, v| v.deadline > Instant::now());
+    let epoch = session.identity.grant.as_deref().ok_or_else(denied)?;
+    let pending = {
+        let mut flows = st.github.flows.lock().await;
+        flows.retain(|_, f| f.deadline > Instant::now());
+        flows
+            .get(&session.token_hash)
+            .filter(|f| f.active(epoch))
+            .map(|f| f.registration.clone())
+    };
+    let requested = pending.as_ref().map(|r| r.id.as_str());
+    let Ok((app, current)) = load_app(st, Some(&session.identity.username), requested).await else {
+        return Ok(
+            json!({"enabled":false,"app_id":null,"slug":null,"install_url":null,"installations":[]}),
+        );
+    };
+    let flows = st.github.flows.lock().await;
     let installs = flows
         .get(&session.token_hash)
-        .filter(|f| Some(&f.epoch) == session.identity.grant.as_ref() && f.app_id == app.app_id)
+        .filter(|f| {
+            f.active(epoch) && f.registration == current && pending.as_ref() == Some(&current)
+        })
         .and_then(|f| match &f.step {
             Step::Select { installations } => Some(installations.as_slice()),
             _ => None,
         })
         .unwrap_or_default();
     Ok(
-        json!({"enabled":callback_url().is_ok(),"install_url":format!("https://github.com/apps/{}/installations/new",app.slug),"installations":installs}),
+        json!({"enabled":callback_url().is_ok(),"app_id":app.app_id,"slug":app.slug,
+        "install_url":install_url(&app),"installations":installs}),
     )
 }
 
@@ -246,14 +356,28 @@ fn authorize(client_id: &str, redirect: &str, state: &str, verifier: &str) -> St
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Connect {}
+pub(super) struct Connect {
+    app_id: Option<String>,
+}
 pub(super) async fn connect(
     State(st): State<AppState>,
     auth: UnlockedAuth,
     jar: CookieJar,
-    Json(_): Json<Connect>,
+    body: axum::body::Bytes,
 ) -> AppResult<(CookieJar, Json<Value>)> {
-    let app = app(&st).await?;
+    // The legacy request had no body. Reject malformed or ambiguous input
+    // rather than selecting an unrelated registration after a decode error.
+    let req: Connect = if body.is_empty() {
+        Connect { app_id: None }
+    } else {
+        serde_json::from_slice(&body).map_err(|_| bad("无效的 GitHub App 选择"))?
+    };
+    let (app, registration) = load_app(
+        &st,
+        Some(&auth.session.identity.username),
+        req.app_id.as_deref(),
+    )
+    .await?;
     let state = nonce();
     let verifier = nonce();
     let url = authorize(&app.client_id, &callback_url()?, &state, &verifier);
@@ -261,7 +385,7 @@ pub(super) async fn connect(
         .put(
             &auth.session.token_hash,
             auth.session.identity.grant.as_deref().ok_or_else(denied)?,
-            &app.app_id,
+            &registration,
             Step::Authorize {
                 digest: flow_digest(&state, &verifier),
             },
@@ -269,7 +393,9 @@ pub(super) async fn connect(
         .await?;
     Ok((
         jar.add(flow_cookie(&st, &state, verifier, TTL)),
-        Json(json!({"url":url})),
+        Json(
+            json!({"url":url,"app_id":app.app_id,"slug":app.slug,"install_url":install_url(&app)}),
+        ),
     ))
 }
 
@@ -285,13 +411,22 @@ fn parse_installations(payload: &Value, app_id: u64) -> AppResult<Vec<Installati
     let mut list = Vec::new();
     for row in rows {
         // Never trust an installation_id supplied in a browser redirect.
-        if row["app_id"].as_u64() != Some(app_id) || !row["suspended_at"].is_null() {
+        if row["app_id"].as_u64() != Some(app_id)
+            || !row["suspended_at"].is_null()
+            || !matches!(
+                row["account"]["type"].as_str(),
+                Some("User" | "Organization")
+            )
+        {
             continue;
         }
         let Ok(subject) = Subject::parse(&row["account"]) else {
             continue;
         };
-        let Some(id) = row["id"].as_u64().filter(|id| *id > 0 && i64::try_from(*id).is_ok()) else {
+        let Some(id) = row["id"]
+            .as_u64()
+            .filter(|id| *id > 0 && i64::try_from(*id).is_ok())
+        else {
             continue;
         };
         let selection = if row["repository_selection"] == "all" {
@@ -324,14 +459,12 @@ async fn finish(st: &AppState, jar: &CookieJar, params: Callback) -> AppResult<(
         return Err(denied());
     }
     let epoch = user.grant.as_deref().ok_or_else(denied)?;
-    let app = app(st).await?;
     let digest = flow_digest(&params.state, verifier);
-    st.github
-        .exchange(&session, epoch, &app.app_id, &digest)
-        .await?;
+    let registration = st.github.exchange(&session, epoch, &digest).await?;
     if params.code.is_empty() || params.code.len() > 4096 {
         return Err(denied());
     }
+    let app = require_registration(st, Some(&user.username), &registration).await?;
     let reply = client()?
         .post("https://github.com/login/oauth/access_token")
         .header("Accept", "application/json")
@@ -348,6 +481,13 @@ async fn finish(st: &AppState, jar: &CookieJar, params: Callback) -> AppResult<(
     // selected GitHub user. Never store it or a refresh token.
     drop(reply);
     let app_id = app.app_id.parse::<u64>().map_err(|_| app_error())?;
+    let viewer = get_json(
+        client()?
+            .get("https://api.github.com/user")
+            .bearer_auth(token.as_str()),
+    )
+    .await?;
+    let viewer = Subject::parse(&viewer)?;
     let mut installations = Vec::new();
     for page in 1..=10 {
         let (result, more) = page_json(
@@ -358,16 +498,31 @@ async fn finish(st: &AppState, jar: &CookieJar, params: Callback) -> AppResult<(
             100,
         )
         .await?;
-        installations.extend(parse_installations(&result, app_id)?);
+        // A collaborator may see another user's repositories. Only the
+        // signed-in owner can attach a personal installation.
+        installations.extend(
+            parse_installations(&result, app_id)?
+                .into_iter()
+                .filter(|i| {
+                    i.subject.account_type == "Organization"
+                        || (i.subject.account_type == "User"
+                            && i.subject.github_id == viewer.github_id)
+                }),
+        );
         if !more {
             break;
         }
     }
-    if !user.unlocked(st).await || lookup(st, session.clone()).await?.grant != user.grant {
+    let current = lookup(st, session.clone()).await?;
+    if !current.unlocked(st).await
+        || current.username != user.username
+        || current.grant != user.grant
+    {
         return Err(denied());
     }
+    require_registration(st, Some(&user.username), &registration).await?;
     st.github
-        .complete(&session, epoch, &app.app_id, &digest, installations)
+        .complete(&session, epoch, &registration, &digest, installations)
         .await
 }
 pub(super) async fn callback(
@@ -528,19 +683,28 @@ pub(super) async fn installation_token(
     data: &str,
 ) -> AppResult<Zeroizing<String>> {
     let reference = serde_json::from_str::<Reference>(data).map_err(|_| app_error())?;
-    let app = app(st).await?;
-    if reference.app_id != app.app_id || reference.installation == 0 {
-        return Err(bad("该安装属于其他 GitHub App，请重新关联来源"));
-    }
-    let key = format!("git-installation:{id}:{version}");
-    let cache = st.github.tokens.lock().await;
-    if let Some(entry) = cache.get(&key).filter(|e| e.deadline > Instant::now()) {
-        let cipher = entry.cipher.clone();
-        drop(cache);
+    let account = id.to_owned();
+    let app_id = reference.app_id.clone();
+    let installation = reference.installation;
+    st.db
+        .with_conn(move |c| check_app_reference(c, &account, &app_id, installation))
+        .await?;
+    let (app, registration) = load_app(st, None, Some(&reference.app_id)).await?;
+    let key = registration.cache_key(id, version, installation);
+    let cached = st
+        .github
+        .tokens
+        .lock()
+        .await
+        .get(&key)
+        .filter(|entry| entry.deadline > Instant::now())
+        .map(|entry| entry.cipher.clone());
+    if let Some(cipher) = cached {
         return st.vault.decrypt(key.as_bytes(), &cipher).await;
     }
-    drop(cache);
-    let (token, deadline) = mint(&app, reference.installation).await?;
+    let (token, deadline) = mint(&app, installation).await?;
+    // Do not repopulate the cache if the App changed during the exchange.
+    require_registration(st, None, &registration).await?;
     cache_token(st, &key, &token, deadline).await?;
     Ok(token)
 }
@@ -548,6 +712,7 @@ pub(super) async fn installation_token(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Select {
+    app_id: Option<String>,
     installation_id: u64,
 }
 
@@ -556,55 +721,163 @@ pub(super) async fn install(
     auth: UnlockedAuth,
     Json(req): Json<Select>,
 ) -> AppResult<Json<Value>> {
-    let app = app(&st).await?;
-    let session = auth.session.token_hash;
-    let epoch = auth.session.identity.grant.ok_or_else(denied)?;
-    let installation = st
+    let session = &auth.session;
+    let epoch = session.identity.grant.as_deref().ok_or_else(denied)?;
+    // Older clients omit app_id. Only the authorized session can supply it.
+    let (registration, installation) = st
         .github
-        .choose(&session, &epoch, &app.app_id, req.installation_id)
+        .choose(
+            &session.token_hash,
+            epoch,
+            req.app_id.as_deref(),
+            req.installation_id,
+        )
         .await?;
-    let (token, deadline) = mint(&app, installation.id).await?;
-    let (id, version) = store(&st, session, &app.app_id, installation).await?;
-    forget_tokens(&st, &id).await;
-    cache_token(
-        &st,
-        &format!("git-installation:{id}:{version}"),
-        &token,
-        deadline,
+    let app = require_registration(&st, Some(&session.identity.username), &registration).await?;
+    let target = target_account(&st, &auth, &registration, installation.id).await?;
+    let installation_id = installation.id;
+    // The user grant is for discovery only. Check that this App still owns
+    // the same active installation before persisting an execution reference.
+    let jwt = sign_jwt(
+        &app.client_id,
+        &app.private_key,
+        chrono::Utc::now().timestamp(),
+    )?;
+    let details = get_json(
+        client()?
+            .get(format!(
+                "https://api.github.com/app/installations/{installation_id}"
+            ))
+            .bearer_auth(jwt.as_str()),
     )
     .await?;
-    Ok(Json(json!({"id":id})))
-}
-
-fn find(c: &Connection, pattern: &str) -> AppResult<Option<(String, i64)>> {
-    Ok(c.query_row(
-        "SELECT id,version FROM project_keys WHERE kind='github' AND id GLOB ?",
-        [pattern],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .optional()?)
-}
-
-async fn store(
-    st: &AppState,
-    session: String,
-    app_id: &str,
-    installation: Installation,
-) -> AppResult<(String, i64)> {
-    let actor = lookup(st, session.clone()).await?;
-    if !actor.unlocked(st).await {
-        return Err(AppError::VaultLocked);
+    let current = parse_installations(
+        &json!({"installations":[details]}),
+        app.app_id.parse().map_err(|_| app_error())?,
+    )?
+    .pop()
+    .ok_or_else(denied)?;
+    if current.id != installation_id
+        || current.subject.github_id != installation.subject.github_id
+        || current.selection != installation.selection
+        || current.permissions != installation.permissions
+    {
+        return Err(stale());
     }
-    let app_id = app_id.parse::<u64>().map_err(|_| app_error())?;
+    // An Issues-only App can be linked without giving it source-code access.
+    let preview = if matches!(
+        current.permissions["contents"].as_str(),
+        Some("read" | "write" | "admin")
+    ) {
+        Some(mint(&app, installation_id).await?)
+    } else {
+        None
+    };
+    require_registration(&st, Some(&session.identity.username), &registration).await?;
+    let (id, version) = save_installation(&st, &auth, &registration, current, target).await?;
+    forget_tokens(&st, &id).await;
+    if let Some((token, deadline)) = preview {
+        cache_token(
+            &st,
+            &registration.cache_key(&id, version, installation_id),
+            &token,
+            deadline,
+        )
+        .await?;
+    }
+    Ok(Json(
+        json!({"id":id,"app_id":registration.id,"installation_id":installation_id}),
+    ))
+}
+
+type Target = Option<(String, i64)>;
+
+fn find(
+    c: &Connection,
+    auth: &UnlockedAuth,
+    registration: &Registration,
+    installation: u64,
+) -> AppResult<Target> {
+    crate::api::control::verify_session(c, auth)?;
+    let actor = &auth.session.identity.username;
+    let app_id = &registration.id;
+    require_app_owner(c, app_id, actor)?;
+    if app_generation(c, app_id)? != registration.generation {
+        return Err(stale());
+    }
+    if !valid_id(app_id) || installation == 0 || installation > i64::MAX as u64 {
+        return Err(denied());
+    }
+    // v26 sealed references predate the metadata table. Reuse only an
+    // unambiguous composite identity, never a label or an installation alone.
+    let prefix = format!("app-{app_id}-{installation}-");
+    let mut query = c.prepare(
+        "SELECT k.id,k.version,m.auth_kind,m.app_id,m.installation_id
+        FROM project_keys k LEFT JOIN github_account_meta m ON m.account_id=k.id
+        WHERE k.kind='github' AND (k.id GLOB ? OR (m.app_id=? AND m.installation_id=?))
+        LIMIT 2",
+    )?;
+    let mut rows = query.query(params![format!("{prefix}*"), app_id, installation as i64])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let id: String = row.get(0)?;
+    let version: i64 = row.get(1)?;
+    let app: Option<String> = row.get(3)?;
+    let install: Option<i64> = row.get(4)?;
+    if !id.strip_prefix(&prefix).is_some_and(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) || row
+        .get::<_, Option<String>>(2)?
+        .is_some_and(|k| k != "github_app")
+        || app.is_some() != install.is_some()
+        || app.as_deref().is_some_and(|a| a != app_id)
+        || install.is_some_and(|i| i != installation as i64)
+        || rows.next()?.is_some()
+    {
+        return Err(AppError::Conflict(
+            "GitHub App 安装关联不唯一或不一致，请检查账户".into(),
+        ));
+    }
+    require_github_owner(c, &id, actor)?;
+    editable(c, &id)?;
+    Ok(Some((id, version)))
+}
+
+async fn target_account(
+    st: &AppState,
+    auth: &UnlockedAuth,
+    registration: &Registration,
+    installation: u64,
+) -> AppResult<Target> {
+    let auth = auth.clone();
+    let registration = registration.clone();
+    st.db
+        .with_conn(move |c| find(c, &auth, &registration, installation))
+        .await
+}
+
+async fn save_installation(
+    st: &AppState,
+    auth: &UnlockedAuth,
+    registration: &Registration,
+    installation: Installation,
+    old: Target,
+) -> AppResult<(String, i64)> {
+    let auth = auth.clone();
+    let registration = registration.clone();
+    let app_id = registration.id.clone();
     let prefix = format!("app-{app_id}-{}-", installation.id);
-    let pattern = format!("{prefix}*");
-    let glob = pattern.clone();
-    let old = st.db.with_conn(move |c| find(c, &glob)).await?;
     let id = old
         .as_ref()
         .map(|(id, _)| id.clone())
         .unwrap_or_else(|| format!("{prefix}{}", Uuid::new_v4()));
-    let label = format!("GitHub App · @{}", installation.login);
+    let label = format!(
+        "GitHub App · @{} · {app_id}/{}",
+        installation.login, installation.id
+    );
     let reference = Reference {
         app_id: app_id.to_string(),
         installation: installation.id,
@@ -616,22 +889,29 @@ async fn store(
             &serde_json::to_string(&reference)?,
         )
         .await?;
-    if !actor.unlocked(st).await {
+    if !auth.session.identity.unlocked(st).await {
         return Err(AppError::VaultLocked);
     }
     st.db.with_conn(move|c|{
         let tx=c.unchecked_transaction()?;
-        let active:bool=tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM identities JOIN sessions ON token=token_hash JOIN users USING(username)
-             WHERE token=? AND username=? AND role='admin' AND disabled=0 AND grant_epoch=? AND unixepoch(expires_at)>unixepoch())",
-            params![session,actor.username,actor.grant],|r|r.get(0))?;
-        if !active{return Err(denied())}
-        if find(&tx,&pattern)?!=old{return Err(stale())}
-        if old.is_some(){require_github_owner(&tx,&id,&actor.username)?;}
-        editable(&tx,&id)?;
+        if find(&tx,&auth,&registration,installation.id)?!=old{return Err(stale())}
+        let actor=&auth.session.identity;
+        // A reconnect can change the repositories or rights an existing key
+        // would inherit. Require fresh grants only on the changed installation.
+        if old.is_some() {
+            let prior=tx.query_row("SELECT repository_selection,permissions_json FROM github_account_meta
+                WHERE account_id=?", [&id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional()?;
+            let same_scope=prior.is_some_and(|(selection,permissions)| {
+                selection==installation.selection &&
+                serde_json::from_str::<Value>(&permissions).is_ok_and(|p| p==installation.permissions)
+            });
+            if !same_scope && tx.execute("DELETE FROM access_key_github_grants WHERE account_id=?", [&id])? > 0 {
+                audit(&tx,"github.install.grants_revoked",&id,&actor.username)?;
+            }
+        }
         let collision:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM project_keys WHERE label=? AND id!=?)",
             params![label,id],|r|r.get(0))?;
-        let label=if collision{format!("{label} · {}", &id[id.len()-8..])}else{label};
+        let label=if collision{format!("{label} · {}", &id[id.len().saturating_sub(8)..])}else{label};
         let version=tx.query_row(
             "INSERT INTO project_keys(id,kind,label,ciphertext,verified) VALUES(?,'github',?,?,unixepoch())
              ON CONFLICT(id) DO UPDATE SET label=excluded.label,ciphertext=excluded.ciphertext,
@@ -746,13 +1026,15 @@ fn repo_request(app: bool) -> AppResult<reqwest::RequestBuilder> {
             .query(&[("sort", "pushed")])
     })
 }
-async fn require_source(st:&AppState,auth:&UnlockedAuth,id:&str)->AppResult<()> {
-    let auth=auth.clone();
-    let id=id.to_owned();
-    st.db.with_conn(move|c|{
-        crate::api::control::verify_session(c,&auth)?;
-        require_github_owner(c,&id,&auth.session.identity.username)
-    }).await
+async fn require_source(st: &AppState, auth: &UnlockedAuth, id: &str) -> AppResult<()> {
+    let auth = auth.clone();
+    let id = id.to_owned();
+    st.db
+        .with_conn(move |c| {
+            crate::api::control::verify_session(c, &auth)?;
+            require_github_owner(c, &id, &auth.session.identity.username)
+        })
+        .await
 }
 
 pub(super) async fn repositories(
@@ -760,12 +1042,14 @@ pub(super) async fn repositories(
     auth: UnlockedAuth,
     Query(list): Query<List>,
 ) -> AppResult<Json<Value>> {
-    require_source(&st,&auth,&list.key).await?;
+    require_source(&st, &auth, &list.key).await?;
     let key = credential(&st, &list.key, Some("github")).await?;
     let app = list.key.starts_with("app-");
     let req = repo_request(app)?.bearer_auth(key.token.as_str());
     let (value, more) = page_json(req, list.page, PAGE).await?;
-    if !list.key.is_empty() {require_source(&st,&auth,&list.key).await?;}
+    if !list.key.is_empty() {
+        require_source(&st, &auth, &list.key).await?;
+    }
     let entries = names(if app { &value["repositories"] } else { &value })?;
     if !auth.session.identity.unlocked(&st).await {
         return Err(AppError::VaultLocked);
@@ -806,12 +1090,14 @@ pub(super) async fn branches(
     let key = if list.key.is_empty() {
         None
     } else {
-        require_source(&st,&auth,&list.key).await?;
+        require_source(&st, &auth, &list.key).await?;
         Some(credential(&st, &list.key, Some("github")).await?)
     };
     let req = api_get(&client()?, &list.repo, "branches", key.as_ref());
     let (value, more) = page_json(req, list.page, PAGE).await?;
-    if !list.key.is_empty() {require_source(&st,&auth,&list.key).await?;}
+    if !list.key.is_empty() {
+        require_source(&st, &auth, &list.key).await?;
+    }
     let entries = branch_names(&value)?;
     if !auth.session.identity.unlocked(&st).await {
         return Err(AppError::VaultLocked);
@@ -823,13 +1109,41 @@ pub(super) async fn branches(
 mod tests {
     use super::*;
 
+    fn fixture_app(id: &str) -> GitApp {
+        GitApp {
+            app_id: id.to_owned(),
+            slug: format!("app-{id}"),
+            client_id: format!("test-client-{id}"),
+            client_secret: "test-client-secret".into(),
+            private_key: "test-pem".into(),
+        }
+    }
+
+    async fn store(
+        st: &AppState,
+        session: String,
+        app_id: &str,
+        installation: Installation,
+    ) -> AppResult<(String, i64)> {
+        let actor = lookup(st, session.clone()).await?;
+        let (_, registration) = load_app(st, Some(&actor.username), Some(app_id)).await?;
+        let auth = UnlockedAuth {
+            session: crate::security::auth::AuthSession {
+                token_hash: session,
+                identity: actor,
+            },
+        };
+        let old = target_account(st, &auth, &registration, installation.id).await?;
+        save_installation(st, &auth, &registration, installation, old).await
+    }
+
     fn installation(name: &str) -> Installation {
         Installation {
             id: 3008,
             login: name.into(),
             selection: "selected".into(),
             subject: Subject::parse(&json!({"id": 4321, "login":name})).unwrap(),
-            permissions:json!({"contents":"read"}),
+            permissions: json!({"contents":"read"}),
         }
     }
     #[test]
@@ -855,7 +1169,8 @@ mod tests {
             {"id":11,"app_id":1,"account":{"login":"org","id":21,"type":"Organization"},"repository_selection":"selected"},
             {"id":22,"app_id":2,"account":{"login":"org"}},
             {"id":33,"app_id":1,"account":{"login":"org"},"suspended_at":"date"},
-            {"id":44,"app_id":1,"account":{"login":"../bad"}}
+            {"id":44,"app_id":1,"account":{"login":"../bad"}},
+            {"id":55,"app_id":1,"account":{"login":"no-type","id":44}}
         ]});
         let selected = parse_installations(&payload, 1)?;
         assert_eq!(
@@ -890,58 +1205,96 @@ mod tests {
     #[tokio::test]
     async fn stale_callback_or_racing_exchange_cannot_replace_a_newer_account() -> AppResult<()> {
         let state = GithubState::default();
+        let first = Registration::new(&fixture_app("33"), 1);
+        let second = Registration::new(&fixture_app("44"), 1);
         let challenge = |name: &str| Step::Authorize {
             digest: name.into(),
         };
         assert_ne!(cookie_name("first"), cookie_name("second"));
-        state.put("s", "vault", "33", challenge("first")).await?;
-        state.exchange("s", "vault", "33", "first").await?;
-        state.put("s", "vault", "33", challenge("second")).await?;
-        assert!(state.exchange("s", "vault", "33", "first").await.is_err());
+        state.put("s", "vault", &first, challenge("first")).await?;
+        state.exchange("s", "vault", "first").await?;
+        state
+            .put("s", "vault", &second, challenge("second"))
+            .await?;
+        assert!(state.exchange("s", "vault", "first").await.is_err());
         assert!(
             state
-                .complete("s", "vault", "33", "first", vec![installation("old")])
+                .complete("s", "vault", &first, "first", vec![installation("old")])
                 .await
                 .is_err()
         );
-        state.exchange("s", "vault", "33", "second").await?;
-        assert!(state.exchange("s", "vault", "33", "second").await.is_err());
+        assert!(state.exchange("s", "vault", "second").await? == second);
+        assert!(
+            state
+                .complete("s", "vault", &first, "second", vec![installation("wrong")])
+                .await
+                .is_err()
+        );
+        assert!(state.exchange("s", "vault", "second").await.is_err());
         state
-            .complete("s", "vault", "33", "second", vec![installation("new")])
+            .complete("s", "vault", &second, "second", vec![installation("new")])
             .await?;
         assert!(
             state
-                .complete("s", "vault", "33", "first", vec![installation("old")])
+                .complete("s", "vault", &first, "first", vec![installation("old")])
                 .await
                 .is_err()
         );
-        assert!(state.exchange("s", "vault", "33", "second").await.is_err());
-        assert!(state.choose("s", "vault", "33", 12).await.is_err());
-        assert_eq!(state.choose("s", "vault", "33", 3008).await?.login, "new");
-        assert!(state.choose("s", "vault", "33", 3008).await.is_err());
+        assert!(state.exchange("s", "vault", "second").await.is_err());
+        assert!(state.choose("s", "vault", Some("44"), 12).await.is_err());
+        assert!(state.choose("s", "vault", Some("33"), 3008).await.is_err());
+        let (selected, account) = state.choose("s", "vault", None, 3008).await?;
+        assert!(selected == second);
+        assert_eq!(account.login, "new");
+        assert!(state.choose("s", "vault", Some("44"), 3008).await.is_err());
         Ok(())
     }
     #[tokio::test]
     async fn installation_selection_bound_to_epoch_session_and_application() -> AppResult<()> {
         let state = GithubState::default();
+        let registration = Registration::new(&fixture_app("123"), 1);
         let enter = || Step::Select {
             installations: vec![installation("demo")],
         };
-        state.put("mine", "one", "123", enter()).await?;
-        assert!(state.choose("other", "one", "123", 3008).await.is_err());
-        assert!(state.choose("mine", "two", "123", 3008).await.is_err());
-        state.put("mine", "one", "123", enter()).await?;
-        assert!(state.choose("mine", "one", "456", 3008).await.is_err());
-        state.put("mine", "one", "123", enter()).await?;
-        assert!(state.choose("mine", "one", "123", 3008).await.is_ok());
-        assert!(state.choose("mine", "one", "123", 3008).await.is_err());
-        state.put("mine", "one", "123", enter()).await?;
+        state.put("mine", "one", &registration, enter()).await?;
+        assert!(
+            state
+                .choose("other", "one", Some("123"), 3008)
+                .await
+                .is_err()
+        );
+        assert!(
+            state
+                .choose("mine", "two", Some("123"), 3008)
+                .await
+                .is_err()
+        );
+        state.put("mine", "one", &registration, enter()).await?;
+        assert!(
+            state
+                .choose("mine", "one", Some("456"), 3008)
+                .await
+                .is_err()
+        );
+        state.put("mine", "one", &registration, enter()).await?;
+        assert!(state.choose("mine", "one", Some("123"), 3008).await.is_ok());
+        assert!(
+            state
+                .choose("mine", "one", Some("123"), 3008)
+                .await
+                .is_err()
+        );
+        state.put("mine", "one", &registration, enter()).await?;
         state.flows.lock().await.get_mut("mine").unwrap().deadline = Instant::now();
-        assert!(state.choose("mine", "one", "123", 3008).await.is_err());
+        assert!(
+            state
+                .choose("mine", "one", Some("123"), 3008)
+                .await
+                .is_err()
+        );
         Ok(())
     }
-    #[tokio::test]
-    async fn project_install_and_short_lived_token_never_link_identities() -> AppResult<()> {
+    async fn fixture() -> AppResult<(tempfile::TempDir, AppState, UnlockedAuth, CookieJar)> {
         let _dir = tempfile::tempdir().unwrap();
         let mut cfg = crate::config::Config::from_env();
         cfg.data_dir = _dir.path().to_owned();
@@ -964,6 +1317,170 @@ mod tests {
                 identity: actor.clone(),
             },
         };
+        Ok((_dir, st, auth, jar))
+    }
+
+    #[test]
+    fn legacy_install_payloads_require_a_session_selection() -> AppResult<()> {
+        let legacy: Connect = serde_json::from_value(json!({}))?;
+        assert!(legacy.app_id.is_none());
+        let legacy: Select = serde_json::from_value(json!({"installation_id":3008}))?;
+        assert!(legacy.app_id.is_none());
+        let selected: Select =
+            serde_json::from_value(json!({"app_id":"33","installation_id":3008}))?;
+        assert_eq!(selected.app_id.as_deref(), Some("33"));
+        for invalid in [
+            "",
+            "0",
+            "0001",
+            "-99",
+            "+1",
+            " 33",
+            "33*",
+            "9223372036854775808",
+        ] {
+            assert!(!valid_id(invalid));
+        }
+        Ok(())
+    }
+
+    async fn register(st: &AppState, id: &str) -> AppResult<()> {
+        let app = fixture_app(id);
+        let secret = st
+            .vault
+            .encrypt(
+                format!("opslink:github-app:registration:v2:{id}").as_bytes(),
+                &serde_json::to_string(&app)?,
+            )
+            .await?;
+        st.db.with_conn(move|c|{
+            c.execute("INSERT INTO github_apps(app_id,client_id,slug,creator,visibility,permissions,secret)
+                VALUES(?,?,?,'owner321','private','{}',?)",params![app.app_id,app.client_id,app.slug,secret])?;
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn multiple_apps_scope_selection_accounts_and_cached_tokens_to_one_registration()
+    -> AppResult<()> {
+        let (_dir, st, auth, _jar) = fixture().await?;
+        let session = &auth.session.token_hash;
+        let user = auth.session.identity.username.as_str();
+        register(&st, "33").await?;
+        assert_eq!(overview(&st, &auth).await?["app_id"], "33");
+        register(&st, "44").await?;
+        assert!(overview(&st, &auth).await?["app_id"].is_null());
+        assert!(load_app(&st, Some(user), None).await.is_err());
+        assert!(load_app(&st, Some(user), Some("55")).await.is_err());
+        let (_, a) = load_app(&st, Some(user), Some("33")).await?;
+        let (_, b) = load_app(&st, Some(user), Some("44")).await?;
+        let select = || Step::Select {
+            installations: vec![installation("shared-login")],
+        };
+        st.github
+            .put(
+                session,
+                auth.session.identity.grant.as_deref().unwrap(),
+                &b,
+                select(),
+            )
+            .await?;
+        let pending = overview(&st, &auth).await?;
+        assert_eq!(pending["app_id"], "44");
+        assert_eq!(pending["installations"][0]["id"], 3008);
+        assert!(!pending.to_string().contains("test-client-secret"));
+        assert!(
+            install(
+                State(st.clone()),
+                auth.clone(),
+                Json(Select {
+                    app_id: Some("33".into()),
+                    installation_id: 3008
+                })
+            )
+            .await
+            .is_err()
+        );
+        let (ka, va) = store(&st, session.clone(), "33", installation("shared-login")).await?;
+        let (kb, vb) = store(&st, session.clone(), "44", installation("shared-login")).await?;
+        assert_ne!(ka, kb);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        cache_token(&st, &a.cache_key(&ka, va, 3008), "fixture-a", deadline).await?;
+        cache_token(&st, &b.cache_key(&kb, vb, 3008), "fixture-b", deadline).await?;
+        assert_eq!(
+            credential(&st, &ka, Some("github")).await?.token.as_str(),
+            "fixture-a"
+        );
+        assert_eq!(
+            credential(&st, &kb, Some("github")).await?.token.as_str(),
+            "fixture-b"
+        );
+        // Rebinding B cannot preserve its grants on a scope increase or revoke A's.
+        st.db
+            .with_conn(|c| {
+                c.execute(
+                    "INSERT INTO access_key_github_grants(key_kind,key_id,account_id)
+                SELECT 'workspace','fixture-key',account_id FROM github_account_meta",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let mut expanded = installation("shared-login");
+        expanded.selection = "all".into();
+        let (replaced, current) = store(&st, session.clone(), "44", expanded).await?;
+        assert_eq!(replaced, kb);
+        assert_eq!(current, vb + 1);
+        st.db.with_conn(|c|{
+            let ids=c.prepare("SELECT app_id FROM access_key_github_grants JOIN github_account_meta USING(account_id)")?
+                .query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(ids,["33"]);
+            Ok(())
+        }).await?;
+        cache_token(&st, &b.cache_key(&kb, current, 3008), "fixture-b", deadline).await?;
+        assert_eq!(
+            credential(&st, &kb, Some("github")).await?.token.as_str(),
+            "fixture-b"
+        );
+        // An authenticated App B reference cannot be used as App A, even on a cache hit.
+        let wrong = json!({"app_id":"44","installation":3008}).to_string();
+        assert!(installation_token(&st, &ka, va, &wrong).await.is_err());
+        let before = target_account(&st, &auth, &b, 3008).await?;
+        st.db
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE github_apps SET version=version+1 WHERE app_id='44'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+        assert!(
+            overview(&st, &auth).await?["installations"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            save_installation(&st, &auth, &b, installation("shared-login"), before)
+                .await
+                .is_err()
+        );
+        assert!(require_registration(&st, Some(user), &b).await.is_err());
+        // The test PEM cannot sign. A cache miss must fail locally without network I/O.
+        assert!(credential(&st, &kb, Some("github")).await.is_err());
+        assert_eq!(
+            credential(&st, &ka, Some("github")).await?.token.as_str(),
+            "fixture-a"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_install_and_short_lived_token_never_link_identities() -> AppResult<()> {
+        let (_dir, st, auth, jar) = fixture().await?;
+        let actor = &auth.session.identity;
+        let session = auth.session.token_hash.clone();
         let epoch = actor.grant.as_deref().unwrap();
         let app_secret=st.vault.encrypt(b"opslink:github-app:registration:v1",
             &json!({"app_id":"33","slug":"test-app","client_id":"fixture-client","client_secret":"secret-fixture","private_key":"test-pem"}).to_string()
@@ -977,12 +1494,13 @@ mod tests {
                 Ok(())
             })
             .await?;
+        let (_, registration) = load_app(&st, Some(&actor.username), Some("33")).await?;
         // Cancellation consumes the pending state but never consumes the OpsLink session.
         st.github
             .put(
                 &session,
                 epoch,
-                "33",
+                &registration,
                 Step::Authorize {
                     digest: flow_digest("expected", "verifier"),
                 },
@@ -1000,12 +1518,17 @@ mod tests {
         .await;
         assert_eq!(result.headers()["location"], "/#github=failed");
         assert!(lookup(&st, session.clone()).await?.unlocked(&st).await);
-        assert!(st.github.choose(&session, epoch, "33", 3008).await.is_err());
+        assert!(
+            st.github
+                .choose(&session, epoch, Some("33"), 3008)
+                .await
+                .is_err()
+        );
         st.github
             .put(
                 &session,
                 epoch,
-                "33",
+                &registration,
                 Step::Authorize {
                     digest: flow_digest("expected", "verifier"),
                 },
@@ -1027,13 +1550,19 @@ mod tests {
             .put(
                 &session,
                 epoch,
-                "33",
+                &registration,
                 Step::Select {
                     installations: vec![installation("demo")],
                 },
             )
             .await?;
         let info = overview(&st, &auth).await?;
+        assert_eq!(info["app_id"], "33");
+        assert_eq!(info["slug"], "test-app");
+        assert_eq!(
+            info["install_url"],
+            "https://github.com/apps/test-app/installations/new"
+        );
         assert_eq!(info["installations"][0]["id"], 3008);
         assert!(!info.to_string().contains("secret-fixture"));
         assert!(!info.to_string().contains("test-pem"));
@@ -1041,8 +1570,9 @@ mod tests {
         assert!(
             install(
                 State(st.clone()),
-                auth,
+                auth.clone(),
                 Json(Select {
+                    app_id: None,
                     installation_id: 100
                 })
             )
@@ -1070,7 +1600,7 @@ mod tests {
         let (next, version) = store(&st, session.clone(), "33", installation("newname")).await?;
         assert_eq!(id, next);
         assert_eq!(version, 2);
-        let cache_id = format!("git-installation:{id}:{version}");
+        let cache_id = registration.cache_key(&id, version, 3008);
         cache_token(
             &st,
             &cache_id,
