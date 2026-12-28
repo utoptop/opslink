@@ -58,6 +58,8 @@ jobs:
           mkdir -p web/dist
           cp web/index.html web/dist/index.html
 
+      - name: Check stable image promotion and retry safety
+        run: python3 .github/scripts/test_latest.py
       - name: Run Rust test suite
         run: cargo test --locked --quiet
 

@@ -168,7 +168,7 @@ And mount `./secrets/opslink-unattended:/run/secrets/opslink-unattended:ro` in `
 
 ### 3. Validate Configuration & Launch
 
-Compose pulls from GHCR by default. To pin the verified multi-platform digest from the [release workflow](https://github.com/utoptop/opslink/actions/workflows/docker-publish.yml), set `OPSLINK_IMAGE=ghcr.io/utoptop/opslink@sha256:<digest>` in your Compose `.env`. A Docker Hub mirror is usable after its publishing job succeeds.
+Compose pulls from GHCR by default. To pin the verified multi-platform digest from the [release workflow](https://github.com/utoptop/opslink/actions/workflows/docker-publish.yml), set `OPSLINK_IMAGE=ghcr.io/utoptop/opslink@sha256:<digest>` in your Compose `.env`. Stable releases update `ghcr.io/utoptop/opslink:latest` and `docker.io/utoptop/opslink:latest` after each registry verifies the signed multi-platform index. See [release and mirror recovery](docs/control-plane/release.md) for sync and retry instructions.
 
 ```sh
 docker compose run --rm --no-deps aegis-ssh --config /etc/opslink/opslink.toml --check-config

@@ -3,6 +3,12 @@ name: Build and publish signed release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Sync an existing signed stable release from GHCR (e.g. 3.8.0)'
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -18,7 +24,7 @@ env:
 
 jobs:
   prepare:
-    if: github.repository == 'utoptop/opslink' && github.event.created && !github.event.deleted && !github.event.forced
+    if: github.event_name == 'push' && github.repository == 'utoptop/opslink' && github.event.created && !github.event.deleted && !github.event.forced
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -182,9 +188,57 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: bash .github/scripts/publish-index.sh ghcr
 
+  # A repair uses only a tag-signed GHCR release. It cannot start a build,
+  # sign new GHCR content, or change an existing version or commit tag.
+  recover:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'utoptop/opslink' && github.ref == 'refs/heads/main'
+    name: Verify an existing signed release and refresh GHCR latest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      revision: ${{ steps.resolve.outputs.revision }}
+      digest: ${{ steps.recover.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve an existing stable tag on main
+        id: resolve
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          revision=$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}")
+          git merge-base --is-ancestor "$revision" "$GITHUB_SHA"
+          printf 'version=%s\nrevision=%s\n' "$VERSION" "$revision" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.1.7'
+      - name: Verify the original signature, source and platforms before updating latest
+        id: recover
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          RELEASE_SHA: ${{ steps.resolve.outputs.revision }}
+        run: bash .github/scripts/publish-index.sh recover
+
   mirror:
     name: Verify GHCR signature and publish identical index to Docker Hub
-    needs: [prepare, release]
+    needs: [prepare, release, recover]
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && needs.prepare.result == 'success' && needs.release.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && needs.recover.result == 'success'))
     permissions:
       contents: read
       packages: read
@@ -210,6 +264,7 @@ jobs:
           cosign-release: 'v3.1.7'
       - name: Copy by verified digest, sign and check Docker Hub tags
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          SOURCE_DIGEST: ${{ needs.release.outputs.digest }}
+          VERSION: ${{ needs.recover.outputs.version || needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.recover.outputs.revision || github.sha }}
+          SOURCE_DIGEST: ${{ needs.recover.outputs.digest || needs.release.outputs.digest }}
         run: bash .github/scripts/publish-index.sh hub
