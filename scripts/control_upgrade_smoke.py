@@ -1,4 +1,4 @@
-"""Rehearse v29 -> v30 -> v29 using only disposable databases and a local account."""
+"""Rehearse schema 29 or 30 -> 31 -> rollback using only disposable databases and a local account."""
 
 import argparse
 import contextlib
@@ -80,28 +80,29 @@ def run(old, new):
         with server(old, main, port) as call:
             call("auth/setup", owner)
             assert call("auth/status")["authenticated"]
-        assert version(db) == 29
+        source = version(db)
+        assert source in (29, 30)
         with server(new, main, port) as call:
             assert call("ready")["status"] == "ready"
             call("auth/login", owner)
             assert call("control")["revision"] == 0
-        assert version(db) == 30
-        backup, = (root / "main/backups").glob("pre-v29-*.ops")
+        assert version(db) == 31
+        backup, = (root / "main/backups").glob(f"pre-v{source}-*.ops")
         output = root / "recovery/aegis.db"
         output.parent.mkdir()
         restore = [new, "--config", main, "--restore", backup, output]
         subprocess.run(restore, check=True)
-        assert version(output) == 29
+        assert version(output) == source
         assert subprocess.run(restore, stderr=subprocess.DEVNULL).returncode != 0
         with server(old, recovery, port) as call:
             call("auth/login", owner)
             assert call("auth/status")["authenticated"]
-        print("Verified v29 -> v30 -> v29, snapshot restore, overwrite rejection and owner login.")
+        print(f"Verified v{source} -> v31 -> v{source}, snapshot restore, overwrite rejection and owner login.")
 
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("previous", type=Path, help="path to pre-upgrade v29 binary")
+    args.add_argument("previous", type=Path, help="path to pre-upgrade v29 or v30 binary")
     args.add_argument("--binary", type=Path, default=Path("target/debug/aegis-ssh"))
     opts = args.parse_args()
     run(opts.previous.resolve(strict=True), opts.binary.resolve(strict=True))

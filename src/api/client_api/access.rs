@@ -742,7 +742,7 @@ mod tests {
         })
         .await?;
 
-        // 1. Audit ALL 35 tools' readOnlyHint / destructiveHint / _meta.writes / _meta.destructive
+        // 1. Audit ALL 37 tools' readOnlyHint / destructiveHint / _meta.writes / _meta.destructive
         let full_key = Key {
             id: "k-full".into(),
             owner: "owner".into(),
@@ -752,7 +752,7 @@ mod tests {
             ..Key::default()
         };
         let all_tools = catalog::tools(&full_key);
-        assert_eq!(all_tools.len(), 35);
+        assert_eq!(all_tools.len(), 37);
         let mutating_names = [
             "terminal_send",
             "server_exec",
@@ -762,6 +762,7 @@ mod tests {
             "service_deploy",
             "cloud_api_call",
             "github_api_call",
+            "github_operation",
         ];
         for tool in &all_tools {
             let name = tool["name"].as_str().unwrap();
@@ -814,7 +815,7 @@ mod tests {
 
         // 2. OpenAPI dynamic filtering by Bearer key vs unauthenticated scope descriptions
         let pub_api = protocol::openapi_filtered("https://ops.example.org", &all_tools, false);
-        assert_eq!(pub_api["paths"].as_object().unwrap().len(), 35);
+        assert_eq!(pub_api["paths"].as_object().unwrap().len(), 37);
         for (path, item) in pub_api["paths"].as_object().unwrap() {
             let desc = item["post"]["description"].as_str().unwrap_or("");
             assert!(

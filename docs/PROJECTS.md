@@ -1,10 +1,10 @@
-# 项目与密钥
+# 项目与部署
 
 ## 项目、环境和服务
 
 「项目」管理应用及其环境。创建项目会建立默认环境，可增加测试或预发布环境。进入环境后，选择「添加服务」并配置来源、分支、主机和部署方式，或者在「数据库」中[创建 PostgreSQL 19](POSTGRES_SERVICE.md)。不同环境中的同一仓库使用独立的 Compose 项目名。若 Compose 自行指定容器名称、固定端口或外部卷，仍需排查跨环境冲突。
 
-「Git 来源」管理授权并提供快速发布。已有快速发布可以关联环境并保存为服务。「发布历史」展示已确认执行的记录。未确认的预览只在原会话短时有效，重启后需重新预览。旧记录不自动归属到新服务。「密钥库」保留手动凭据和既有授权。
+[集成 → GitHub](control-plane/github.md) 管理仓库授权。「Git 来源」提供快速发布。已有快速发布可以关联环境并保存为服务。「发布历史」展示已确认执行的记录。未确认的预览只在原会话短时有效，重启后需重新预览。旧记录不自动归属到新服务。「密钥库」保留手动凭据和既有授权。
 
 隔离演示界面可查看[项目环境](screenshots/2.4.0/project-services.png)、[移动端服务](screenshots/2.4.0/project-services-mobile.png)、[连接向导](screenshots/2.4.0/github-create.png)、[仓库选择](screenshots/2.4.0/github-repos.png)及[项目数据库](screenshots/2.4.0/project-db.png)。
 
@@ -15,7 +15,7 @@
 ### 创建并连接
 
 1. 在 `opslink.toml` 的 `[server]` 设置 `public_url = "https://ops.example.org"`。请改成浏览器实际使用的 HTTPS 站点地址，修改配置后重启服务。
-2. 进入「项目与密钥」的 GitHub App 设置，选择个人账号或组织，点击「创建 GitHub App」。**部署组织仓库时先选「组织」，输入拥有仓库的 GitHub 组织名**，由组织所有者或获授权的应用管理员完成操作。[私有 GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) 仅能安装在创建它的账号或组织上。个人私有应用无法安装到组织。浏览器将跳转到 GitHub 确认创建私有应用，默认只读 Contents 和 Metadata，不订阅 Webhook。完成后 OpsLink 通过 [GitHub App Manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) 换取应用凭据并加密保存在凭据库。注册回调路径为 `/api/v1/projects/github/manifest/callback`，有效期 10 分钟。
+2. 进入「集成 → GitHub」的 GitHub App 设置，选择个人账号或组织，点击「创建 GitHub App」。**部署组织仓库时先选「组织」，输入拥有仓库的 GitHub 组织名**，由组织所有者或获授权的应用管理员完成操作。[私有 GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/making-a-github-app-public-or-private) 仅能安装在创建它的账号或组织上。个人私有应用无法安装到组织。浏览器将跳转到 GitHub 确认创建私有应用，默认只读 Contents 和 Metadata，不订阅 Webhook。完成后 OpsLink 通过 [GitHub App Manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) 换取应用凭据并加密保存在凭据库。注册回调路径为 `/api/v1/projects/github/manifest/callback`，有效期 10 分钟。
 3. 点击「安装 GitHub App」，在 GitHub 选择安装账号及需要部署的仓库。如需组织批准，请等批准生效后再继续。安装完成后返回 OpsLink。
 4. 点击「授权并获取安装列表」，选择有权访问该安装的 GitHub 账号。浏览器回调路径为 `/api/v1/projects/github/callback`。完成后返回原站点，选中对应账号或组织的安装实例，点击「连接」。授权和选择步骤各有 5 分钟有效期，需在发起时的同一浏览器会话完成。同一会话再次发起授权会替代之前的请求，旧标签页的回调无法覆盖新请求。
 5. 在「仓库来源」点击「选择仓库」。可搜索已加载的仓库或加载更多，每页最多 50 条。选择仓库后可选分支，也可使用标签或指定提交。公开仓库允许直接填写仓库地址。无需连接 GitHub 登录身份。
@@ -39,7 +39,7 @@ private_key = """-----BEGIN RSA PRIVATE KEY-----
 -----END RSA PRIVATE KEY-----"""
 ```
 
-在 GitHub App 的 Callback URL 填写 `https://ops.example.org/api/v1/projects/github/callback`，替换为实际域名，授予仓库 Contents 和 Metadata 读取权限。无需配置安装后跳转或自动授权。重启 OpsLink 后执行安装及关联步骤。
+在 GitHub App 的 Callback URL 填写 `https://ops.example.org/api/v1/projects/github/callback`，替换为实际域名，授予仓库 Contents、Metadata 和 Checks 读取权限。无需配置安装后跳转或自动授权。重启 OpsLink 后执行安装及关联步骤。
 
 ### 仓库列表为空或认证失败
 
@@ -53,12 +53,14 @@ private_key = """-----BEGIN RSA PRIVATE KEY-----
 
 仅已解锁的管理员可以管理这套共享凭据和发布记录。服务令牌与登录账号、SSO 的 OAuth 应用凭据独立存储。
 
-- 在「项目与密钥 → 密钥库」添加 GitHub 个人令牌或 Cloudflare 用户 API Token。使用不会泄露令牌的名称。建议对目标仓库使用仅含 Contents 读取权限的细粒度 GitHub 令牌，见 [GitHub 仓库归档接口](https://docs.github.com/en/rest/repos/contents#download-a-repository-archive-tar)。
+- 在「集成 → GitHub」添加 GitHub 个人令牌。已有 Cloudflare 用户 API Token 由项目密钥库管理。使用不会泄露令牌的名称。建议对目标仓库使用仅含 Contents 和 Checks 读取权限的细粒度 GitHub 令牌，见 [GitHub 仓库归档接口](https://docs.github.com/en/rest/repos/contents#download-a-repository-archive-tar)。
 - 明文只在输入时可见。保存时使用 OpsLink 凭据库加密，密钥 ID 和服务商作为加密附加数据。页面不提供导出或回显。已解锁管理员可使用保存的 GitHub 密钥拉取其授权范围内的仓库。
 - 「验证」会向服务商发起一次只读请求。GitHub App 查询可访问仓库，手动令牌和旧 OAuth 来源使用[当前用户接口](https://docs.github.com/en/rest/users/users#get-the-authenticated-user)，仓库权限在预览阶段另行验证。Cloudflare 使用[用户令牌状态接口](https://developers.cloudflare.com/api/resources/user/subresources/tokens/methods/verify/)，不修改 DNS。这里支持用户 API Token，未接入 Global API Key 或账户级令牌。
 - 在上游生成新令牌后执行「轮换」，验证成功后去服务商撤销旧令牌。「移除」只删除本机数据库中的密文。历史备份可能仍含旧密文，撤销以服务商为准。
 
 ## 从 GitHub 发布
+
+3.7.0 的 Compose 部署需同一提交的 CI 与安全检查均成功，镜像使用不可变摘要，禁止现场构建。执行前复核旧配置和所需镜像，服务集未变化且旧版仍可验证时会在启动失败后尝试恢复。无健康检查只能判定容器是否运行。预先备份数据卷，配置恢复不会撤销数据写入。详见[部署条件](control-plane/github.md#事件和部署)。
 
 1. 先在终端确认目标服务器的 SSH 指纹。远端需要 Linux、GNU tar、gzip、awk、flock 等基础工具。Compose 模式还需要 Docker Compose v2 及启动服务的权限。OpsLink 需要通过 HTTPS 访问 `api.github.com` 和 `codeload.github.com`。
 2. 选定项目和环境，保存服务或直接发布。选择已连接的仓库，也可手动输入 `owner/repo` 或仓库地址，选择公开访问或已有密钥。指定分支、标签或完整提交 SHA，选择目标主机与操作。选择「仅拉取」只解压源码。选择「Compose 部署」时还需要填写仓库内的 YAML 相对路径。

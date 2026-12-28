@@ -206,6 +206,7 @@ async fn open(path: PathBuf, url: String, import: bool) -> Result<Database> {
             (22, "sqlite_sequence"),
             (30, "oauth_auth_codes"),
             (30, "oauth_tokens"),
+            (31, "github_account_meta"),
         ] {
             if source_version < version {
                 conn.execute(

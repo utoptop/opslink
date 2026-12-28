@@ -697,12 +697,13 @@ test.describe('OpsLink 3.2.0 Comprehensive Verification', () => {
     await expect(rail.locator('nav button', { hasText: '审批中心' })).toBeVisible();
     await expect(rail.locator('nav button', { hasText: '授权中心' })).toBeVisible();
 
-    // Verify Projects has merged 5 tabs including Compose
+    // GitHub account management is independent of project deployment.
     await rail.locator('nav button', { hasText: '项目与部署' }).click();
     const projNav = page.locator('.proj-tabs nav');
     await expect(projNav.getByRole('button', { name: '项目', exact: true })).toBeVisible();
     await expect(projNav.getByRole('button', { name: 'Compose', exact: true })).toBeVisible();
-    await expect(projNav.getByRole('button', { name: 'Git 来源', exact: true })).toBeVisible();
+    await expect(projNav.getByRole('button', { name: 'Git 来源', exact: true })).toHaveCount(0);
+    await expect(rail.getByRole('button', { name: 'GitHub', exact: true })).toBeVisible();
     await expect(projNav.getByRole('button', { name: '发布历史', exact: true })).toBeVisible();
     await expect(projNav.getByRole('button', { name: '部署凭据', exact: true })).toBeVisible();
 

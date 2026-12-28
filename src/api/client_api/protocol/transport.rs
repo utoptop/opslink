@@ -121,6 +121,7 @@ fn cancellable(name: &str) -> bool {
             | "jobs_list"
             | "job_logs"
             | "network_probe"
+            | "github_capabilities"
             | "github_repos_list"
             | "github_repo_get"
     )
@@ -188,7 +189,11 @@ pub(super) async fn invoke(
     {
         return invalid(id, "Invalid progress token");
     }
-    let (guard, cancel) = if cancellable(call.name) {
+    let github_read = call.name == "github_operation"
+        && call.args["operation"].as_str().is_some_and(|op| {
+            super::super::github::operations::preview_method(op).ok() == Some("GET")
+        });
+    let (guard, cancel) = if cancellable(call.name) || github_read {
         let scope = Scope::new(key, headers, id);
         let Some((guard, rx)) = Inflight::register(&st.client_traffic, scope) else {
             return super::error(

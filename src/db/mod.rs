@@ -23,7 +23,7 @@ pub struct Database {
 }
 
 impl Database {
-    pub const VERSION: i64 = 30;
+    pub const VERSION: i64 = 31;
     pub fn open(path: &Path) -> AppResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -607,6 +607,18 @@ impl Database {
                 return Err(AppError::Internal("v30 migration foreign key violation".into()));
             }
             tx.execute("INSERT INTO schema_migrations VALUES(30,?1)", [Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+        }
+        if current_version < 31 && target >= 31 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("github_accounts_v31.sql"))?;
+            tx.execute_batch(include_str!("github_events_v31.sql"))?;
+            tx.execute_batch(include_str!("github_sync_v31.sql"))?;
+            tx.execute_batch(include_str!("v31.sql"))?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(AppError::Internal("v31 migration foreign key violation".into()));
+            }
+            tx.execute("INSERT INTO schema_migrations VALUES(31,?1)", [Utc::now().to_rfc3339()])?;
             tx.commit()?;
         }
         Ok(())
@@ -1745,7 +1757,7 @@ fn map_proposal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionProposalR
     })
 }
 
-fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogRecord> {
+pub(crate) fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogRecord> {
     Ok(AuditLogRecord {
         id: row.get(0)?,
         timestamp: row.get(1)?,

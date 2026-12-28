@@ -3092,8 +3092,8 @@ key_file = "/etc/opslink/unattended.key"`}
                           icon={<GitBranch size={18} />}
                           title={t('暂无已绑定的 GitHub 仓库账户', 'No bound GitHub repository accounts')}
                           description={t(
-                            '请前往「项目与部署 → Git 来源 / 部署凭据」绑定 GitHub App 或个人访问令牌（PAT），此处将自动复用其加密凭据。',
-                            'Connect a GitHub App or PAT under Projects → Git Sources / Deploy Credentials; bound accounts appear here automatically.',
+                            '请前往「集成 → GitHub」绑定 GitHub App 或个人访问令牌（PAT），此处将自动复用其加密凭据。',
+                            'Connect a GitHub App or PAT under Integrations → GitHub; bound accounts appear here automatically.',
                           )}
                         />
                       ) : (

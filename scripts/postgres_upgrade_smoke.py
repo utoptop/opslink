@@ -1,4 +1,4 @@
-"""Exercise the real OpsLink v29 -> v30 PostgreSQL 19 primary upgrade.
+"""Exercise the real OpsLink v29 -> v31 PostgreSQL 19 primary upgrade.
 
 Usage: python3 scripts/postgres_upgrade_smoke.py /path/to/v29/aegis-ssh
 Requires a local postgres:19-alpine image and both server binaries. Only the
@@ -115,7 +115,7 @@ def server(binary, root, db_url, name):
 
 def run(previous, binary, socket_path):
     if previous.samefile(binary):
-        raise ValueError("Provide separate v29 and v30 binaries")
+        raise ValueError("Provide separate v29 and v31 binaries")
     with tempfile.TemporaryDirectory(prefix="opslink-pg-") as tmp, database(socket_path) as (base, sql, restore):
         root = Path(tmp)
         owner = {"username": "fixture", "password": secrets.token_hex(24)}
@@ -166,7 +166,7 @@ def run(previous, binary, socket_path):
             if stage == "restore":
                 restore("restored")
             with server(binary, root, base + "/" + db, stage) as call:
-                verify_version(30, db)
+                verify_version(31, db)
                 assert sql(tokens, db) == sql(pending, db) == "0"
                 assert call("/api/v1/ready")["status"] == "ready"
                 assert call("/api/v1/auth/login", owner)["authenticated"]
@@ -180,7 +180,7 @@ def run(previous, binary, socket_path):
                     call("/api/v1/control", {"paused": True, "revision": 0}, "PUT")
                 state = call("/api/v1/control")
                 assert state["paused"] and state["revision"] == 1 and state["active_keys"] == 2
-                print("v30", stage, "verified: login, decryption, OAuth invalidation and control state")
+                print("v31", stage, "verified: login, decryption, OAuth invalidation and control state")
         with server(previous, root, base + "/rollback", "rollback") as call:
             verify_version(29, "rollback")
             assert call("/api/v1/auth/login", owner)["authenticated"]

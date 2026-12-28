@@ -80,13 +80,17 @@ client_secret = "test-application-secret"
     const tab = (name: string) => view.locator('nav').getByRole('button', { name, exact: true });
     await expect(view.getByRole('button', { name: '新建项目' })).toBeVisible();
     await photo('project-home');
-    await tab('Git 来源').click();
+    await tab('部署凭据').click();
+    const center = page.locator('.gh-shell');
+    const projects = page.locator('.rail nav').getByRole('button', { name: /^项目/ });
+    await expect(view.locator('input[name=token]')).toHaveCount(0);
+    await view.getByRole('button', { name: '管理 GitHub 账号' }).click();
     const source = await (await page.request.get(api + '/projects')).json();
     // The fixture has a sign-in application only. It cannot grant repository access.
     expect(source.github_enabled).toBe(false);
     expect(source.github_app.installations).toEqual([]);
     expect((await connect()).ok()).toBe(false);
-    await expect(view.getByText('尚未连接仓库')).toBeVisible();
+    await expect(center.getByText('还没有连接 GitHub 账号')).toBeVisible();
     await expect(view.getByRole('button', { name: '授权并获取安装列表' })).toHaveCount(0);
     await photo('github-connect');
     // No real GitHub navigation or access. Inspect the registration form before submission.
@@ -105,7 +109,7 @@ client_secret = "test-application-secret"
       await route.fulfill({ json: { url: registration, manifest: { name: 'ops-test', public: false } } });
     });
     await page.route('https://github.com/**', (route) => route.fulfill({ status: 204 }));
-    await view.getByRole('button', { name: '刷新数据' }).click();
+    await center.getByRole('button', { name: '连接账号', exact: true }).click();
     await view.getByRole('button', { name: '组织', exact: true }).click();
     await view.getByLabel('组织名称').fill('acme');
     await photo('github-create');
@@ -118,6 +122,8 @@ client_secret = "test-application-secret"
       public: false,
     });
     await page.unroute('**/api/v1/projects/catalog');
+    await page.keyboard.press('Escape');
+    await projects.click();
     await tab('项目').click();
     await view.getByRole('button', { name: '新建项目' }).click();
     await view.getByLabel('项目名称').fill('Acme');
@@ -196,6 +202,18 @@ client_secret = "test-application-secret"
         },
       }),
     );
+    await page.route('**/api/v1/github/accounts', (route) =>
+      route.fulfill({
+        json: {
+          github_app: {
+            enabled: true,
+            install_url: 'https://github.com/apps/example/installations/new',
+            installations: [{ id: 123, login: 'demo', selection: 'selected' }],
+          },
+          accounts: linked ? [{ ...appKey, account_id: appKey.id, auth_kind: 'github_app', status: 'verified' }] : [],
+        },
+      }),
+    );
     await page.route('**/api/v1/projects/github/install', (route) => {
       expect(route.request().postDataJSON()).toEqual({ installation_id: 123 });
       linked = true;
@@ -225,10 +243,14 @@ client_secret = "test-application-secret"
       'href',
       'https://github.com/apps/example/installations/new',
     );
-    await expect(view.getByText('尚未连接仓库')).toBeVisible();
+    await expect(center.getByText('还没有连接 GitHub 账号')).toBeVisible();
     await photo('github-app-install');
     await view.locator('.proj-install-item').click();
-    await view.locator('.proj-source-row').getByRole('button', { name: '选择仓库' }).click();
+    await expect(center.locator('.gh-account')).toContainText('demo');
+    await page.unroute('**/api/v1/github/accounts');
+    await projects.click();
+    await tab('部署凭据').click();
+    await view.locator('.proj-key').getByRole('button', { name: '用于项目' }).click();
     await expect(view.locator('.proj-repos')).toContainText('example/alpha');
     await view.getByRole('button', { name: '加载更多仓库' }).click();
     await view.getByRole('searchbox').fill('beta');
@@ -248,21 +270,17 @@ client_secret = "test-application-secret"
     await expect(view.getByLabel('分支、标签或 SHA')).toHaveValue('canary');
     await page.unroute('**/api/v1/projects');
 
+    // Legacy creation remains available for offline deployments. The new UI
+    // verifies credentials before saving; its provider traffic is mocked separately.
+    await post('/projects/keys', {kind:'github',label:'GitHub · Staging',token:fixture});
     await page.reload();
     await tab('部署凭据').click();
-    await view.getByRole('button', { name: '添加密钥' }).click();
-    await view.locator('input[name=label]').fill('GitHub · Staging');
-    await view.locator('input[name=token]').fill(fixture);
-    await view.getByRole('button', { name: '加密保存' }).click();
     await expect(view.locator('.proj-key')).toHaveCount(1);
     await expect(view.locator('.proj-key')).not.toContainText('Cloudflare · DNS');
     await photo('project-keys');
     const key = view.locator('.proj-key').filter({ hasText: 'GitHub · Staging' });
-    await key.getByRole('button', { name: '轮换' }).click();
-    await expect(view.locator('input[name=token]')).toHaveValue('');
-    await view.locator('input[name=token]').fill(fixture + '-rotated');
-    await view.getByRole('button', { name: '加密保存' }).click();
-    await expect(key).toContainText('v2');
+    await expect(key).toContainText('v1');
+    await expect(key.getByRole('button', { name: '轮换' })).toHaveCount(0);
     const result = await (await page.request.get(api + '/projects')).json();
     expect(JSON.stringify(result)).not.toContain(fixture);
     expect(JSON.stringify(result)).not.toContain('ciphertext');
@@ -348,11 +366,17 @@ client_secret = "test-application-secret"
     expect(launches).toBe(1);
     await page.unroute('**/api/v1/projects');
     await tab('部署凭据').click();
-    await key.getByRole('button', { name: /移除/ }).click();
-    const remove = page.getByRole('dialog', { name: /移除本地部署凭据/ });
-    await expect(remove.getByRole('button', { name: '确认移除' })).toBeDisabled();
+    await view.getByRole('button', { name: '管理 GitHub 账号' }).click();
+    await center.locator('.gh-account').filter({ hasText: 'GitHub · Staging' }).getByRole('button', { name: '权限与设置' }).click();
+    await page.getByRole('button', { name: '断开连接' }).click();
+    const remove = page.getByRole('dialog', { name: '断开 GitHub 账号' });
+    await expect(remove.getByRole('button', { name: '确认断开' })).toBeDisabled();
     await remove.getByPlaceholder('GitHub · Staging').fill('GitHub · Staging');
-    await remove.getByRole('button', { name: '确认移除' }).click();
+    await remove.getByRole('button', { name: '确认断开' }).click();
+    await expect(center.getByText('还没有连接 GitHub 账号')).toBeVisible();
+    await projects.click();
+    await tab('部署凭据').click();
+    await expect(view.getByText('还没有服务密钥')).toBeVisible();
     await expect(key).toHaveCount(0);
     await post('/auth/lock', {});
     expect([401, 403, 423]).toContain((await connect()).status());

@@ -2,6 +2,7 @@
 //! Browser authorizations discover permitted installations. A one-time selection
 //! stores a sealed installation reference, never a GitHub user access token.
 use super::*;
+use crate::api::client_api::github::{Subject, permission_scopes, safe_permissions};
 use crate::{
     api::catalog::{GitApp, github_settings},
     security::{
@@ -35,6 +36,9 @@ struct Installation {
     id: u64,
     login: String,
     selection: String,
+    #[serde(flatten)]
+    subject: Subject,
+    permissions: Value,
 }
 
 enum Step {
@@ -181,7 +185,7 @@ fn callback_url() -> AppResult<String> {
     origin.set_path(CALLBACK);
     Ok(origin.into())
 }
-pub(super) async fn overview(st: &AppState, auth: &UnlockedAuth) -> AppResult<Value> {
+pub(crate) async fn overview(st: &AppState, auth: &UnlockedAuth) -> AppResult<Value> {
     let Ok(app) = app(st).await else {
         return Ok(json!({"enabled":false,"install_url":null,"installations":[]}));
     };
@@ -284,10 +288,10 @@ fn parse_installations(payload: &Value, app_id: u64) -> AppResult<Vec<Installati
         if row["app_id"].as_u64() != Some(app_id) || !row["suspended_at"].is_null() {
             continue;
         }
-        let Some(login) = row["account"]["login"].as_str().filter(|v| component(v)) else {
+        let Ok(subject) = Subject::parse(&row["account"]) else {
             continue;
         };
-        let Some(id) = row["id"].as_u64().filter(|id| *id > 0) else {
+        let Some(id) = row["id"].as_u64().filter(|id| *id > 0 && i64::try_from(*id).is_ok()) else {
             continue;
         };
         let selection = if row["repository_selection"] == "all" {
@@ -297,8 +301,10 @@ fn parse_installations(payload: &Value, app_id: u64) -> AppResult<Vec<Installati
         };
         list.push(Installation {
             id,
-            login: login.to_string(),
+            login: subject.github_login.clone(),
             selection: selection.into(),
+            subject,
+            permissions: safe_permissions(&row["permissions"]),
         });
     }
     Ok(list)
@@ -630,20 +636,30 @@ async fn store(
              ON CONFLICT(id) DO UPDATE SET label=excluded.label,ciphertext=excluded.ciphertext,
              version=version+1,updated=unixepoch(),verified=unixepoch() RETURNING version",
             params![id,label,ciphertext],|r|r.get::<_,i64>(0))?;
-        tx.execute(
-            "INSERT INTO github_account_meta(account_id,auth_kind,github_login,installation_id,app_id,repository_selection,verified_at,updated_at)
-             VALUES(?,'github_app',?,?,?,?,unixepoch(),unixepoch())
-             ON CONFLICT(account_id) DO UPDATE SET
-               auth_kind='github_app',
-               github_login=excluded.github_login,
-               installation_id=excluded.installation_id,
-               app_id=excluded.app_id,
-               repository_selection=excluded.repository_selection,
-               last_error=NULL,
-               verified_at=unixepoch(),
-               updated_at=unixepoch()",
-            params![id, installation.login, installation.id as i64, app_id.to_string(), installation.selection],
-        )?;
+        let subject = &installation.subject;
+        let orgs = if subject.account_type == "Organization" { json!([subject.github_login]) } else { json!([]) };
+        if tx.execute(
+            "INSERT INTO github_account_meta(account_id,auth_kind,github_login,installation_id,app_id,
+                repository_selection,github_id,avatar_url,account_type,permissions_json,scopes_json,orgs_json,
+                verified_at,updated_at)
+             VALUES(?,'github_app',?,?,?,?,?,?,?,?,?,?,unixepoch(),unixepoch())
+             ON CONFLICT(account_id) DO UPDATE SET github_login=excluded.github_login,
+                installation_id=excluded.installation_id,app_id=excluded.app_id,
+                repository_selection=excluded.repository_selection,github_id=excluded.github_id,
+                avatar_url=excluded.avatar_url,account_type=excluded.account_type,
+                permissions_json=excluded.permissions_json,scopes_json=excluded.scopes_json,orgs_json=excluded.orgs_json,
+                private_repos_access=0,installation_token_expires_at=NULL,
+                rate_limit_remaining=NULL,rate_limit_limit=NULL,rate_limit_reset=NULL,
+                last_error=NULL,verified_at=unixepoch(),updated_at=unixepoch()
+             WHERE auth_kind='github_app' AND (github_id IS NULL OR github_id=excluded.github_id)
+                AND (installation_id IS NULL OR installation_id=excluded.installation_id)
+                AND (app_id IS NULL OR app_id=excluded.app_id)",
+            params![id, subject.github_login, installation.id as i64, app_id.to_string(), installation.selection,
+                subject.github_id,subject.avatar_url,subject.account_type,installation.permissions.to_string(),
+                json!(permission_scopes(&installation.permissions)).to_string(),orgs.to_string()],
+        )? != 1 {
+            return Err(AppError::Conflict("GitHub installation owner changed".into()));
+        }
         audit(&tx,"github.install",&id,&actor.username)?;
         tx.commit()?;
         Ok((id,version))
@@ -798,6 +814,8 @@ mod tests {
             id: 3008,
             login: name.into(),
             selection: "selected".into(),
+            subject: Subject::parse(&json!({"id": 4321, "login":name})).unwrap(),
+            permissions:json!({"contents":"read"}),
         }
     }
     #[test]
@@ -820,7 +838,7 @@ mod tests {
     #[test]
     fn only_owned_app_installations_and_safe_metadata_are_selectable() -> AppResult<()> {
         let payload = json!({"installations":[
-            {"id":11,"app_id":1,"account":{"login":"org"},"repository_selection":"selected"},
+            {"id":11,"app_id":1,"account":{"login":"org","id":21,"type":"Organization"},"repository_selection":"selected"},
             {"id":22,"app_id":2,"account":{"login":"org"}},
             {"id":33,"app_id":1,"account":{"login":"org"},"suspended_at":"date"},
             {"id":44,"app_id":1,"account":{"login":"../bad"}}
@@ -828,7 +846,9 @@ mod tests {
         let selected = parse_installations(&payload, 1)?;
         assert_eq!(
             serde_json::to_value(selected)?,
-            json!([{"id":11,"login":"org","selection":"selected"}])
+            json!([{"id":11,"login":"org","selection":"selected","github_id":21,"github_login":"org",
+                "avatar_url":"https://avatars.githubusercontent.com/u/21?v=4","account_type":"Organization",
+                "permissions":{}}])
         );
         let payload = json!({"repositories":[
             {"full_name":"team/tool","private":true,"default_branch":"stable","other":"private"},
@@ -1030,6 +1050,9 @@ mod tests {
             assert_eq!(c.execute("DELETE FROM project_keys WHERE id='manual' AND ciphertext='manual-fixture'",[])?,1);
             Ok(())
         }).await?;
+        let mut swapped = installation("demo");
+        swapped.subject.github_id += 1;
+        assert!(store(&st, session.clone(), "33", swapped).await.is_err());
         let (next, version) = store(&st, session.clone(), "33", installation("newname")).await?;
         assert_eq!(id, next);
         assert_eq!(version, 2);

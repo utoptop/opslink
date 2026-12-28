@@ -95,6 +95,7 @@ fn trusted_origin(req: &Request, public: Option<&str>) -> bool {
             path,
             "/api/v1/auth/sso/google/callback"
                 | "/api/v1/auth/sso/github/callback"
+                | "/api/v1/github/oauth/callback"
                 | "/api/v1/projects/github/callback"
                 | "/api/v1/projects/github/manifest/callback"
         )
@@ -407,6 +408,10 @@ mod tests {
         assert!(!trusted_origin(&req, public));
         *req.uri_mut() = "/api/v1/auth/sso/github/callback".parse().unwrap();
         assert!(trusted_origin(&req, public));
+        *req.uri_mut() = "/api/v1/github/oauth/callback".parse().unwrap();
+        assert!(trusted_origin(&req, public));
+        *req.method_mut() = axum::http::Method::POST;
+        assert!(!trusted_origin(&req, public));
     }
 
     #[tokio::test]

@@ -313,7 +313,7 @@ fn registration(origin: &str, org: &str, state: &str) -> AppResult<Value> {
  "manifest":{"name":format!("OpsLink-{}",&Uuid::new_v4().to_string()[..8]),"url":origin,"public":false,
  "redirect_url":format!("{origin}/api/v1/projects/github/manifest/callback"),
  "callback_urls":[format!("{origin}/api/v1/projects/github/callback")],
- "hook_attributes":{"active":false,"url":format!("{origin}/api/v1/projects/github/webhook")},"default_permissions":{"contents":"read","metadata":"read"},"default_events":[]}}),
+ "hook_attributes":{"active":false,"url":format!("{origin}/api/v1/projects/github/webhook")},"default_permissions":{"contents":"read","metadata":"read","checks":"read"},"default_events":[]}}),
     )
 }
 fn begin_registration(c: &Connection, session: &str, state: &str) -> AppResult<()> {
@@ -344,7 +344,13 @@ async fn manifest(
     let state = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
     let body = registration(&origin(), req.organization.trim(), &state)?;
     st.db
-        .with_conn(move |c| begin_registration(c, &auth.session.token_hash, &state))
+        .with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx, &auth)?;
+            begin_registration(&tx, &auth.session.token_hash, &state)?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
     Ok(Json(body))
 }
@@ -354,6 +360,25 @@ struct Conversion {
     code: String,
     state: String,
 }
+// A browser can edit the manifest before forwarding it to GitHub. Only accept
+// the read-only repository permissions requested by this registration flow.
+fn registration_permissions(granted: &std::collections::HashMap<String, String>) -> bool {
+    ["contents", "checks"].iter().all(|key| granted.get(*key).is_some_and(|v| v == "read"))
+        && granted.iter().all(|(key, v)| {
+            matches!(key.as_str(), "contents" | "checks" | "metadata") && v == "read"
+        })
+}
+
+fn record_registration(c: &Connection, auth: &UnlockedAuth, secret: &str, slug: &str) -> AppResult<()> {
+    let tx = c.unchecked_transaction()?;
+    crate::api::control::verify_session(&tx, auth)?;
+    tx.execute("INSERT INTO github_registration(id,secret) VALUES(1,?)", [secret])
+        .map_err(|_| stale())?;
+    action(&tx, "github.register", slug, &auth.session.identity.username)?;
+    tx.commit()?;
+    Ok(())
+}
+
 async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppResult<()> {
     if !(16..=128).contains(&query.code.len())
         || !query
@@ -364,10 +389,15 @@ async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppRe
     {
         return Err(stale());
     }
-    let token = auth.session.token_hash;
-    let id = token.clone();
+    let current = auth.clone();
     st.db
-        .with_conn(move |c| consume_registration(c, &id, &query.state))
+        .with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx, &current)?;
+            consume_registration(&tx, &current.session.token_hash, &query.state)?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
     if github_settings(st).await?.is_some() {
         return Err(stale());
@@ -406,11 +436,7 @@ async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppRe
         permissions: std::collections::HashMap<String, String>,
     }
     let data = resp.json::<Registered>().await.map_err(|_| fail())?;
-    if data.permissions.get("contents").map(String::as_str) != Some("read")
-        || data
-            .permissions
-            .values()
-            .any(|v| v == "write" || v == "admin")
+    if !registration_permissions(&data.permissions)
         || data.pem.is_empty()
         || data.client_secret.is_empty()
         || data.client_id.is_empty()
@@ -431,14 +457,7 @@ async fn register(st: &AppState, auth: UnlockedAuth, query: Conversion) -> AppRe
         .vault
         .encrypt(AAD, Zeroizing::new(serde_json::to_string(&app)?).as_str())
         .await?;
-    st.db.with_conn(move|c|{
-   let tx=c.unchecked_transaction()?;
-   let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM identities JOIN sessions ON token=token_hash JOIN users USING(username) WHERE token=? AND username=? AND role='admin' AND disabled=0 AND grant_epoch=? AND unixepoch(expires_at)>unixepoch())",params![token,auth.session.identity.username,auth.session.identity.grant],|r|r.get(0))?;
-   if !active{return Err(stale())}
-   tx.execute("INSERT INTO github_registration(id,secret) VALUES(1,?)",[secret]).map_err(|_|stale())?;
-   action(&tx,"github.register",&app.slug,&auth.session.identity.username)?;
-   tx.commit()?;Ok(())
- }).await
+    st.db.with_conn(move |c| record_registration(c, &auth, &secret, &app.slug)).await
 }
 async fn convert(
     State(st): State<AppState>,

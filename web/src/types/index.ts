@@ -118,6 +118,7 @@ export type WorkspaceMode =
   | 'ops'
   | 'compose'
   | 'projects'
+  | 'github'
   | 'users';
 
 export interface TerminalTab {

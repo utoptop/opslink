@@ -136,6 +136,8 @@ async fn main() -> anyhow::Result<()> {
     aegis_ssh::api::runs::recover(&state).await?;
     aegis_ssh::api::workspaces::worker(state.clone()).await?;
     aegis_ssh::api::runs::worker(state.clone());
+    aegis_ssh::api::github_events::spawn(state.clone());
+    aegis_ssh::api::github_sync::spawn(state.clone());
     // Background low-frequency host & Docker metric collector (15-30s + rolling cleanup).
     MonitorEngine::spawn_background_scheduler(state.clone());
     aegis_ssh::api::ops::spawn(state.clone()).await?;

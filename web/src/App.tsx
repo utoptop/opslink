@@ -23,6 +23,8 @@ const HostModal = lazy(() => import('./components/HostModal').then((m) => ({ def
 const HostKeyAlertModal = lazy(() =>
   import('./components/HostKeyAlertModal').then((m) => ({ default: m.HostKeyAlertModal })),
 );
+import type { Source } from './components/projectModel';
+const GitHubCenter = lazy(() => import('./github/GitHubCenter'));
 const Projects = lazy(() => import('./components/Projects'));
 const TerminalWorkspace = lazy(() =>
   import('./components/TerminalWorkspace').then((m) => ({ default: m.TerminalWorkspace })),
@@ -80,6 +82,7 @@ export function App() {
   const [hosts, setHosts] = useState<HostDto[]>([]);
   const [snippets, setSnippets] = useState<SnippetRecord[]>([]);
 
+  const [publishSource, setPublishSource] = useState<Source>();
   const [quickPublish, setQuickPublish] = useState(false);
   const [mode, setMode] = useState<WorkspaceMode>('monitor');
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
@@ -141,7 +144,7 @@ export function App() {
   const [aiRequest, setAiRequest] = useState<{ hostId: string; prompt: string }>();
   const [aiAdminTab, setAiAdminTab] = useState<string>('overview');
   const [accessWorkspaceFilter, setAccessWorkspaceFilter] = useState<string>('');
-  const [projectsTab, setProjectsTab] = useState<'projects' | 'compose' | 'sources' | 'history' | 'secrets'>('projects');
+  const [projectsTab, setProjectsTab] = useState<'projects' | 'compose' | 'history' | 'secrets'>('projects');
   const [pendingApprovals, setPendingApprovals] = useState<number>(0);
   const openAiAdmin = useCallback((tab?: string) => {
     if (tab) setAiAdminTab(tab);
@@ -363,18 +366,17 @@ export function App() {
     if (isUnlocked && !restored.current) {
       restored.current = true;
       // New visits open the fleet. Keep active workflows on an explicit reload
-      // and always route GitHub installation callbacks back to the project.
+      // and return GitHub App callbacks to account setup.
       const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming;
       const last = navigation?.type === 'reload' ? sessionStorage.getItem('opslink.view') : null;
       if (location.hash.startsWith('#github=') && authStatus?.role === 'admin') {
-        setProjectsTab('sources');
-        setMode('projects');
+        setMode('github');
       } else if ((location.hash === '#compose' || last === 'compose') && authStatus?.role === 'admin') {
         setProjectsTab('compose');
         setMode('projects');
       } else if (location.hash === '#clients') {
         setMode('access');
-      } else if ((last === 'overview' || last === 'projects') && authStatus?.role === 'admin') {
+      } else if ((last === 'overview' || last === 'projects' || last === 'github') && authStatus?.role === 'admin') {
         setMode(last);
       } else if (last === 'ai' || last === 'access' || last === 'workspaces' || last === 'approvals') {
         setMode(last);
@@ -385,6 +387,7 @@ export function App() {
       if (authStatus && !authStatus.authenticated) {
         setReadOnly(false);
         sessionStorage.removeItem('opslink.view');
+        setPublishSource(undefined);
         sessionStorage.removeItem('opslink.chat');
         sessionStorage.removeItem('opslink.host');
         sessionStorage.removeItem('opslink.range');
@@ -827,6 +830,7 @@ export function App() {
     setShowAgents(false);
     if (next !== 'terminal') setSnippetsOpen(false);
     setQuickPublish(false);
+    setPublishSource(undefined);
     if (next === 'compose') {
       setProjectsTab('compose');
       setMode('projects');
@@ -947,10 +951,24 @@ export function App() {
             <ControlOverview hosts={hosts} pendingApprovals={pendingApprovals} onNavigate={select} />
           </Suspense>
         )}
+        {mode === 'github' && authStatus.role === 'admin' && (
+          <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
+            <GitHubCenter
+              onAccess={() => select('access')}
+              username={authStatus.username || ''}
+              onDeploy={(key_id, repo, git_ref) => {
+                select('projects');
+                setPublishSource({ key_id, repo, git_ref, host_id: selectedHostId || '', action: 'compose', manifest: 'compose.yaml' });
+              }}
+            />
+          </Suspense>
+        )}
         {mode === 'projects' && authStatus.role === 'admin' && (
           <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
             <Projects
               quick={quickPublish}
+              initialSource={publishSource}
+              onGitHub={() => select('github')}
               initialTab={projectsTab}
               hosts={hosts}
               selected={selectedHostId}

@@ -11,6 +11,8 @@ pub mod hosts;
 pub mod monitor;
 pub mod ops;
 pub mod postgres_service;
+pub mod github_events;
+pub mod github_sync;
 pub mod projects;
 pub mod routing;
 pub mod runs;
@@ -40,6 +42,8 @@ pub fn api_router() -> Router<AppState> {
         .merge(client_api::routes())
         .merge(ops::routes())
         .merge(projects::routes())
+        .merge(github_events::routes())
+        .merge(github_sync::routes())
         .merge(postgres_service::routes())
         .merge(catalog::routes())
         .route("/agent/installations", get(crate::monitor::install::list))

@@ -159,6 +159,7 @@ impl Key {
             self.id.clone()
         };
         github::GithubKeyContext {
+            workspace_proof: self.workspace_proof.clone(),
             key_kind: if is_ws { "workspace" } else { "client" }.into(),
             key_id: raw_id,
             admission: (self.generation, self.serial),
@@ -289,12 +290,14 @@ pub fn routes() -> Router<AppState> {
         .route("/client/whoami", get(whoami))
         .merge(access_center::routes())
         .merge(github::routes())
+        .merge(github::operations::routes())
         .merge(oauth::admin_routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
 pub async fn reconcile(db: &Database) -> AppResult<()> {
     db.with_conn(|c|{
+   github::operations::recover(c)?;
    c.execute("UPDATE client_keys SET turbo_until=NULL,turbo_epoch=NULL WHERE turbo_until IS NOT NULL",[])?;
    c.execute("DELETE FROM client_calls WHERE created<unixepoch()-2592000",[])?;
    c.execute("UPDATE client_requests SET status='rejected',phase='cancelled',finished=unixepoch(),payload='' WHERE status='running' AND phase='queued'",[])?;

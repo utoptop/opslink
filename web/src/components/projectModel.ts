@@ -10,6 +10,7 @@ export type KeyInfo = {
   version: number;
   updated: number;
   verified: number | null;
+  status?: 'verified' | 'unverified' | 'disabled' | 'expired' | 'error';
   oauth?: boolean;
   app?: boolean;
   auth_kind?: 'pat' | 'oauth' | 'github_app';
@@ -31,7 +32,13 @@ export type Source = {
   host_id: string;
   key_id: string | null;
 };
-export type Plan = { id: string; project: string; revision: string; fingerprint: string };
+export type Plan = {
+  id: string;
+  project: string;
+  revision: string;
+  fingerprint: string;
+  checks?: { total: number; security: number; sha: string };
+};
 export type Release = Source &
   Omit<Plan, 'fingerprint'> & {
     actor: string;

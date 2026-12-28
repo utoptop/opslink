@@ -783,6 +783,8 @@ fn derive_scopes_and_tools(
         tool_set.insert("github_repos_list".into());
         tool_set.insert("github_repo_get".into());
         tool_set.insert("github_api_call".into());
+        tool_set.insert("github_operation".into());
+        tool_set.insert("github_capabilities".into());
     }
     if any_github_write {
         scope_set.insert("github.write".into());
@@ -1914,6 +1916,7 @@ pub(super) async fn save_client_key_with_consent(
                 cloud_entries.push((acct, preset, allow_read, allow_write, allow_delete));
             }
             for gid in &github_ids_check {
+                github::require_active_account(c, gid)?;
                 let exists: bool = c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='github')",
                     [gid],
@@ -2412,6 +2415,7 @@ async fn save_workspace_key(
                 cloud_entries.push((acct, preset, allow_read, allow_write, allow_delete));
             }
             for gid in &github_ids_check {
+                github::require_active_account(c, gid)?;
                 let exists: bool = c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='github')",
                     [gid],
@@ -3907,7 +3911,7 @@ fn evaluate_dry_run(
     // Branch G: GitHub tools
     if matches!(
         tool,
-        "github_accounts_list" | "github_repos_list" | "github_repo_get" | "github_api_call"
+        "github_accounts_list" | "github_repos_list" | "github_repo_get" | "github_api_call" | "github_operation" | "github_capabilities"
     ) {
         if tool == "github_accounts_list" {
             push_check(
@@ -3950,7 +3954,7 @@ fn evaluate_dry_run(
             push_check(&mut checks, "target_isolation", false, msg.clone());
             return Ok(deny_reply("CLIENT_SCOPE", msg, Some("github.read"), None, checks));
         };
-        let Some((allow_read, allow_write, allow_delete, _repos, has_sealed)) =
+        let Some((allow_read, allow_write, allow_delete, repos, has_sealed)) =
             sim.github_grants.get(&aid)
         else {
             let msg = format!("GitHub 账户 '{aid}' 未勾选授权给此密钥");
@@ -3964,7 +3968,9 @@ fn evaluate_dry_run(
             format!("GitHub 账户 '{aid}' 已在账户级授权范围内"),
         );
 
-        let method = if tool == "github_api_call" {
+        let method = if tool=="github_operation" {
+            github::operations::preview_method(req.arguments["operation"].as_str().unwrap_or_default())?.to_owned()
+        } else if tool == "github_api_call" {
             req.arguments
                 .get("method")
                 .and_then(Value::as_str)
@@ -3973,6 +3979,11 @@ fn evaluate_dry_run(
         } else {
             "GET".into()
         };
+        if github::operations::preview_target(c, tool, &aid, &method, &req.arguments, repos).is_err() {
+            let msg = "GitHub 目标不在授权范围内、账户不可用或请求参数无效".to_owned();
+            push_check(&mut checks, "github_target", false, msg.clone());
+            return Ok(deny_reply("GITHUB_POLICY", msg, None, None, checks));
+        }
         let is_write = !matches!(method.as_str(), "GET" | "HEAD");
         let is_delete = method == "DELETE";
         if is_write && (!sim_key.allows("github.write") || !*allow_write) {
@@ -4067,10 +4078,13 @@ fn evaluate_dry_run(
             push_check(&mut checks, "vault_and_unattended", true, "凭据库已解锁，可直接调用 GitHub API".into());
         }
 
+        if is_write && (tool=="github_operation" || method!="POST" || !req.arguments["path"].as_str().is_some_and(|p|p.ends_with("/issues"))) {
+            return Ok(json!({"decision":"approval","reason_code":"APPROVAL_REQUIRED","reason":"实际提交须通过仓库策略、上游权限检查和人工审批","checks":checks,"effective_mode":"approval","run_mode":sim.run_mode,"vault_locked_simulated":req.simulate_vault_locked}));
+        }
         return Ok(json!({
             "decision": "allow",
             "reason_code": "OK",
-            "reason": "GitHub 权限与运行模式检查全部通过，可直接放行",
+            "reason": "本地权限检查通过，执行时还将核查仓库策略和 GitHub 权限",
             "missing_scope": null,
             "guardrail": null,
             "vault_locked_simulated": req.simulate_vault_locked,

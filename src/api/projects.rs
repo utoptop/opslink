@@ -22,7 +22,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod github;
+pub(super) mod checks;
 pub(crate) use github::GithubState;
+pub(crate) use github::overview as github_overview;
 pub(crate) use github::sign_jwt as github_sign_jwt;
 pub(crate) use github::forget_tokens as github_forget_tokens;
 
@@ -59,44 +61,22 @@ fn status(code: u16) -> AppError {
 }
 
 fn history(c: &Connection) -> AppResult<Value> {
-    let keys = c.prepare(
-        "SELECT pk.id, pk.kind, pk.label, pk.version, pk.updated, pk.verified, \
-                COALESCE(m.github_login,''), COALESCE(m.account_type,''), \
-                COALESCE(m.scopes_json,'[]'), COALESCE(m.private_repos_access,0), \
-                COALESCE(m.orgs_json,'[]'), m.last_error, COALESCE(m.verified_at, pk.verified), \
-                (SELECT count(*) FROM access_key_github_grants g \
-                   JOIN access_key_profiles p ON p.key_kind=g.key_kind AND p.key_id=g.key_id \
-                  WHERE g.account_id=pk.id AND p.run_mode='unattended') \
-         FROM project_keys pk \
-         LEFT JOIN github_account_meta m ON m.account_id=pk.id \
-         ORDER BY pk.label",
-    )?
-   .query_map([], |row|{
-       let id: String = row.get(0)?;
-       let scopes_raw: String = row.get(8)?;
-       let orgs_raw: String = row.get(10)?;
-       Ok(json!({
-           "id": id,
-           "kind": row.get::<_,String>(1)?,
-           "label": row.get::<_,String>(2)?,
-           "oauth": id.starts_with("oauth-"),
-           "app": id.starts_with("app-"),
-           "auth_kind": if id.starts_with("app-") { "github_app" } else if id.starts_with("oauth-") { "oauth" } else { "pat" },
-           "purpose": "repo_access",
-           "version": row.get::<_,i64>(3)?,
-           "updated": row.get::<_,i64>(4)?,
-           "verified": row.get::<_,Option<i64>>(5)?,
-           "github_login": row.get::<_,String>(6)?,
-           "account_type": row.get::<_,String>(7)?,
-           "scopes": serde_json::from_str::<Value>(&scopes_raw).unwrap_or_else(|_| json!([])),
-           "private_repos_access": row.get::<_,i64>(9)? != 0,
-           "orgs": serde_json::from_str::<Value>(&orgs_raw).unwrap_or_else(|_| json!([])),
-           "last_error": row.get::<_,Option<String>>(11)?,
-           "verified_at": row.get::<_,Option<i64>>(12)?,
-           "unattended_keys_count": row.get::<_,i64>(13)?,
-       }))
-   })?
-   .collect::<Result<Vec<_>,_>>()?;
+    let mut keys = crate::api::client_api::github::list_accounts_conn(c)?;
+    for entry in &mut keys {
+        entry["kind"] = json!("github");
+        entry["oauth"] = json!(entry["auth_kind"] == "oauth");
+        entry["app"] = json!(entry["auth_kind"] == "github_app");
+    }
+    // Retain any legacy Cloudflare rows until their existing migration succeeds.
+    let legacy = c.prepare("SELECT id,kind,label,version,updated,verified FROM project_keys WHERE kind!='github'")?
+        .query_map([], |row| Ok(json!({
+            "id":row.get::<_,String>(0)?, "kind":row.get::<_,String>(1)?, "label":row.get::<_,String>(2)?,
+            "version":row.get::<_,i64>(3)?, "updated":row.get::<_,i64>(4)?, "verified":row.get::<_,Option<i64>>(5)?,
+            "app":false, "oauth":false, "auth_kind":"pat", "purpose":"repo_access",
+            "github_login":"", "account_type":"", "scopes":[], "private_repos_access":false,
+            "orgs":[], "last_error":null, "verified_at":row.get::<_,Option<i64>>(5)?, "unattended_keys_count":0,
+        })))?.collect::<Result<Vec<_>,_>>()?;
+    keys.extend(legacy);
     let github_sso = crate::api::client_api::github::sso_separation_summary(c)?;
     let releases=c.prepare("SELECT id,project,repo,git_ref,revision,action,manifest,host_id,key_id,actor,created,job,status,report,service_id FROM project_releases WHERE status!='planned' ORDER BY status IN ('unknown','running') DESC, job DESC,created DESC LIMIT 100")?
    .query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"project":r.get::<_,String>(1)?,"repo":r.get::<_,String>(2)?,"git_ref":r.get::<_,String>(3)?,"revision":r.get::<_,String>(4)?,"action":r.get::<_,String>(5)?,"manifest":r.get::<_,String>(6)?,"host_id":r.get::<_,String>(7)?,"key_id":r.get::<_,Option<String>>(8)?,"actor":r.get::<_,String>(9)?,"created":r.get::<_,i64>(10)?,"job":r.get::<_,Option<i64>>(11)?,"status":r.get::<_,String>(12)?,"report":r.get::<_,String>(13)?,"service_id":r.get::<_,Option<String>>(14)?})))?
@@ -158,54 +138,15 @@ async fn save_key(
         label,
         token,
     } = input;
-    let value = Zeroizing::new(token);
-    let label = label.trim().to_owned();
-    let raw = value.trim();
-    if kind == "cloudflare" {
-        return Err(bad(
-            "云服务凭据请统一在「工作空间 → 云账户」配置与管理，密钥库仅保留部署凭据",
-        ));
+    if kind != "github" {
+        return Err(bad("云服务凭据请统一在「工作空间 → 云账户」配置与管理，密钥库仅保留部署凭据"));
     }
-    if kind != "github"
-        || label.is_empty()
-        || label.chars().count() > 60
-        || label.chars().any(char::is_control)
-        || !(8..=4096).contains(&raw.len())
-        || !raw.bytes().all(|b| b.is_ascii_graphic())
-        || label.contains(raw)
-    {
-        return Err(bad("请输入有效的名称和完整 API Token，请勿将令牌用作名称"));
+    if id.is_some() && version.is_none() {
+        return Err(stale());
     }
-    if id
-        .as_deref()
-        .is_some_and(|v| v.starts_with("oauth-") || v.starts_with("app-"))
-    {
-        return Err(bad("请通过 GitHub 重新授权此连接"));
-    }
-    let create = id.is_none();
-    let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    let ciphertext = st.vault.encrypt(aad(&id, &kind).as_bytes(), raw).await?;
-    let actor = auth.session.identity.username;
-    st.db.with_conn(move|c|{
-  let tx=c.unchecked_transaction()?;
-  if tx.query_row("SELECT EXISTS(SELECT 1 FROM project_keys WHERE label=? AND id!=?)",params![label,id],|r|r.get::<_,bool>(0))?{
-   return Err(bad("密钥名称已存在"));
-  }
-  if create {
-   tx.execute("INSERT INTO project_keys(id,kind,label,ciphertext) VALUES(?,?,?,?)",params![id,kind,label,ciphertext])?;
-  }else{
-   editable(&tx,&id)?;
-   if tx.execute("UPDATE project_keys SET label=?,ciphertext=?,version=version+1,verified=NULL,updated=unixepoch() WHERE id=? AND kind=? AND version=?",params![label,ciphertext,id,kind,version])?!=1{return Err(stale())}
-  }
-  audit(&tx,if create{"key.create"}else{"key.rotate"},&format!("{kind} · {id}"),&actor)?;
-  let affected = if create {
-      Vec::new()
-  } else {
-      crate::api::client_api::github::query_affected_unattended_github_keys(&tx, &id)?
-  };
-  tx.commit()?;
-  Ok(Json(json!({"id":id,"affected_unattended_keys":affected})))
- }).await
+    Ok(Json(crate::api::client_api::github::save_pat(
+        &st, auth, id, version, label, token, false,
+    ).await?))
 }
 
 #[derive(Deserialize)]
@@ -224,6 +165,7 @@ async fn remove_key(
         .db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx, &auth)?;
             editable(&tx, &id)?;
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_services WHERE key_id=?)",
@@ -250,15 +192,16 @@ async fn remove_key(
     Ok(result)
 }
 
-struct Credential {
-    version: i64,
-    token: Zeroizing<String>,
+pub(crate) struct Credential {
+    pub(crate) version: i64,
+    pub(crate) token: Zeroizing<String>,
 }
-async fn credential(st: &AppState, id: &str, required: Option<&str>) -> AppResult<Credential> {
+pub(crate) async fn credential(st: &AppState, id: &str, required: Option<&str>) -> AppResult<Credential> {
     let key = id.to_string();
     let (kind, version, ciphertext) = st
         .db
         .with_conn(move |c| {
+            crate::api::client_api::github::require_active_account(c, &key)?;
             c.query_row(
                 "SELECT kind,version,ciphertext FROM project_keys WHERE id=?",
                 [key],
@@ -286,6 +229,14 @@ async fn credential(st: &AppState, id: &str, required: Option<&str>) -> AppResul
     } else {
         token
     };
+    // A concurrent suspend, delete or rotation may have happened during App token issuance.
+    let key = id.to_owned();
+    st.db.with_conn(move |c| {
+        crate::api::client_api::github::require_active_account(c, &key)?;
+        if !c.query_row("SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND version=?)",
+            params![key, version], |r| r.get::<_,bool>(0))? { return Err(stale()); }
+        Ok(())
+    }).await?;
     Ok(Credential {
         version,
         token,
@@ -332,7 +283,7 @@ async fn verify(
     let res = crate::api::client_api::github::verify_account_inner(
         &st,
         &id,
-        &auth.session.identity.username,
+        auth,
     )
     .await?;
     Ok(Json(res))
@@ -609,17 +560,29 @@ async fn make_plan(
     let revision = timeout(Duration::from_secs(30), resolve(&source, key.as_ref()))
         .await
         .map_err(|_| network())??;
+    let checks = if source.action == "compose" {
+        Some(checks::review(&source.repo, &revision, key.as_ref()).await?)
+    } else {
+        None
+    };
     let id = Uuid::new_v4().to_string();
     let project = source.project();
     st.db.with_conn(move|c|{
   let tx=c.unchecked_transaction()?;
   source.check_service(&tx)?;
+  if let Some(ref account) = source.key_id {
+      crate::api::client_api::github::require_active_account(&tx, account)?;
+      if !tx.prepare_cached("SELECT 1 FROM project_keys WHERE id=? AND version=?")?
+          .exists(params![account,version])? { return Err(stale()); }
+  }
   tx.execute("DELETE FROM project_releases WHERE status='planned' AND created<unixepoch()-600",[])?;
   tx.execute("INSERT INTO project_releases(id,project,repo,git_ref,revision,action,manifest,host_id,host_stamp,fingerprint,key_id,key_version,actor,session_hash,service_id)
    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
    params![id,project,source.repo,source.git_ref,revision,source.action,source.manifest,source.host_id,stamp,fingerprint,source.key_id,version,actor,session,source.service_id])?;
   tx.commit()?;
-  Ok(Json(json!({"id":id,"project":project,"revision":revision,"fingerprint":fingerprint})))
+  let mut preview=json!({"id":id,"project":project,"revision":revision,"fingerprint":fingerprint});
+  if let Some(checks)=checks { preview["checks"]=checks; }
+  Ok(Json(preview))
  }).await
 }
 
@@ -775,6 +738,11 @@ fn outcome(code: Option<u32>, pull: bool) -> (&'static str, &'static str) {
             "unknown",
             "Compose 启动或等待失败，可能已部分更新，请核实服务",
         ),
+        Some(60) => ("failed", "每个服务都需要带 @sha256 摘要的镜像和支持配置哈希的 Docker Compose"),
+        Some(61) => ("failed", "目标主机无法拉取或验证指定摘要的镜像，服务未更新"),
+        Some(62) => ("failed", "启动失败，已恢复上次的 Compose 配置并通过等待检查，数据变更未回滚"),
+        Some(63) => ("unknown", "服务已启动，但保存当前版本失败，请核实服务与版本记录"),
+        Some(64) => ("failed", "版本记录或配置已变更，或上一版本的镜像已缺失，服务未更新"),
         _ => ("unknown", UNKNOWN),
     }
 }
@@ -801,6 +769,9 @@ async fn deploy(
         let version = s.version;
         st.db.with_conn(move|c|{
             source.check_service(c)?;
+            if let Some(ref id)=source.key_id {
+                crate::api::client_api::github::require_active_account(c, id)?;
+            }
             if let Some(id)=source.key_id && !c.query_row("SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND version=? AND kind='github')",
                 params![id,version],|r|r.get::<_,bool>(0))?{return Err(stale())}
             Ok::<_,AppError>(())
@@ -821,7 +792,6 @@ async fn deploy(
         None
     };
     let data = archive(s, key.as_ref()).await?;
-    drop(key);
     let job = s.job;
     st.db.with_conn(move|c|{
    c.execute("UPDATE project_releases SET report='传输与校验版本' WHERE job=? AND status='running'",[job])?;
@@ -837,6 +807,12 @@ async fn deploy(
     let dedicated = SshPool::strict();
     let result = async {
         let ssh = dedicated.get_or_connect(host, &st.db, &st.vault).await?;
+        // A failed or newly queued rerun invalidates even an approved plan.
+        // Re-check the immutable SHA immediately before the SSH write boundary.
+        if s.source.action == "compose" {
+            checks::review(&s.source.repo, &s.revision, key.as_ref()).await?;
+        }
+        drop(key);
         let (stamp, fingerprint) = target(&st.db, host).await?;
         if (&stamp, &fingerprint) != expected || ssh.fingerprint != s.fingerprint {
             return Err(stale());
@@ -948,7 +924,7 @@ fn launch_release(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::{auth::AuthSession, identity::Identity};
+    use crate::security::{auth::{AuthSession, SESSION_COOKIE_NAME, hash_session_token}, identity::{Credentials, lookup}};
     fn source() -> Source {
         Source {
             service_id: None,
@@ -1030,25 +1006,32 @@ mod tests {
             .is_ok()
         );
     }
-    fn auth() -> UnlockedAuth {
-        UnlockedAuth {
-            session: AuthSession {
-                token_hash: "test-session".into(),
-                identity: Identity {
-                    username: "owner".into(),
-                    role: "admin".into(),
-                    grant: None,
-                },
-            },
-        }
-    }
     #[tokio::test]
     async fn encrypted_write_only_key_rotation_and_lock() -> AppResult<()> {
         let db = Database::open_in_memory()?;
-        let st = AppState::new(crate::config::Config::from_env(), db.clone());
-        st.vault
-            .setup(&db, Zeroizing::new("fixture-only-password-01".into()))
-            .await?;
+        let mut config = crate::config::Config::from_env();
+        let dir = tempfile::tempdir().unwrap();
+        config.data_dir = dir.path().into();
+        let st = AppState::new(config, db.clone());
+        let (jar, _) = crate::api::auth::setup(
+            State(st.clone()), axum_extra::extract::cookie::CookieJar::new(),
+            Json(Credentials { username:"owner321".into(),password:"fixture-only-password-01".into(), ..Default::default() })
+        ).await?;
+        let hash = hash_session_token(jar.get(SESSION_COOKIE_NAME).unwrap().value());
+        let actor = lookup(&st,hash.clone()).await?;
+        let auth = || UnlockedAuth {session: AuthSession {token_hash:hash.clone(), identity:actor.clone()}};
+        let router = Router::new()
+            .route("/user", get(|headers:axum::http::HeaderMap| async move {
+                let token = headers["authorization"].to_str().unwrap();
+                let id = if token.ends_with("different-owner") { 43 } else { 42 };
+                Json(json!({"id":id,"login":"same-name"}))
+            }))
+            .route("/user/orgs", get(|| async { Json(json!([])) }))
+            .route("/user/repos", get(|| async { Json(json!([])) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {axum::serve(listener,router).await.unwrap()});
+        let _guard=crate::api::client_api::github::lock_test_github_api_base(url).await;
         let input = |id: Option<String>, token: &str| SaveKey {
             version: id.as_ref().map(|_| 1),
             id,
@@ -1065,6 +1048,11 @@ mod tests {
         .0;
         let id = saved["id"].as_str().unwrap().to_string();
         assert!(credential(&st, &id, Some("cloudflare")).await.is_err());
+        let swapped = save_key(
+            State(st.clone()), auth(), Json(input(Some(id.clone()), "fixture-different-owner"))
+        ).await.unwrap_err();
+        assert_eq!(swapped.code(), "GITHUB_IDENTITY_MISMATCH");
+        assert_eq!(credential(&st, &id, Some("github")).await?.version, 1);
         let _ = save_key(
             State(st.clone()),
             auth(),
@@ -1080,6 +1068,7 @@ mod tests {
             .await
             .is_err()
         );
+        server.abort();
         let k = credential(&st, &id, Some("github")).await?;
         assert_eq!(k.version, 2);
         assert_eq!(k.token.as_str(), "fixture-private-v2");
@@ -1123,6 +1112,11 @@ mod tests {
         assert_eq!(data["releases"].as_array().unwrap().len(), 1);
         assert_eq!(data["releases"][0]["status"], "unknown");
         assert_eq!(outcome(Some(59), false).0, "unknown");
+        for code in [60, 61, 62, 64] {
+            assert_eq!(outcome(Some(code), false).0, "failed");
+        }
+        assert_eq!(outcome(Some(63), false).0, "unknown");
+        assert_eq!(outcome(None, false).0, "unknown");
         Ok(())
     }
 }
