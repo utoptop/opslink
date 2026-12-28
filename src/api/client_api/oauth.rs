@@ -957,6 +957,11 @@ async fn authorize_inspect(
 ) -> AppResult<Json<Value>> {
     let expected_origin = resolve_origin(&headers);
     let client = resolve_or_fetch_client(&st, req.client_id.trim()).await?;
+    if client.registration_source == "manual" {
+        let owner=auth.session.identity.username.clone();
+        let cid=client.client_id.clone();
+        st.db.with_conn(move |c| grant::verify_owner(c,&cid,&owner)).await?;
+    }
     validate_authorize_params(
         &client,
         req.redirect_uri.trim(),
@@ -970,13 +975,36 @@ async fn authorize_inspect(
     let brand = detect_client_brand(&client.client_name, req.redirect_uri.trim());
     let scope = grant::requested(&client.scope, &req.scope)?;
     let resource = grant::resource(req.resource.trim(), &expected_origin)?;
+    let owner=auth.session.identity.username.clone();
     let mut overview = access_center::overview_value(&st, auth).await?;
+    let mut keys=overview["keys"].take();
+    let requested=scope.clone();
+    overview["keys"] = st.db.with_conn(move |c| {
+        if let Some(rows)=keys.as_array_mut() {
+            rows.retain_mut(|row| {
+                if row["kind"]!="client" || row["status"]!="active" {return false;}
+                let Some(id)=row["id"].as_str() else {return false};
+                let Some(version)=row["version"].as_i64() else {return false};
+                let Ok(key)=grant::preview(c,id,&requested,&owner,version) else {return false};
+                row["effective_tools"]=json!(super::catalog::effective_tools(&key));
+                row["scopes"]=json!(key.scopes);
+                row["host_ids"]=json!(key.hosts);
+                true
+            });
+        }
+        Ok(keys)
+    }).await?;
     for preset in ["readonly", "standard", "full"] {
         let role = access_center::HostRoleConfig {
             preset: preset.into(),
             tools: vec![],
         };
-        overview["host_presets"][preset]["tools"] = json!(grant::tools(&scope, &role));
+        let mut tools = grant::tools(&scope, &role);
+        overview["host_presets"][preset]["tools"] = json!(tools);
+        if tools.iter().any(|tool| super::catalog::queues_host_tool(tool)) {
+            tools.extend(["request_wait".to_owned(), "request_status".to_owned()]);
+        }
+        overview["host_presets"][preset]["effective_tools"] = json!(tools);
     }
     // Do not send unrelated request history, including decrypted arguments,
     // to the consent page.
@@ -1061,6 +1089,11 @@ async fn authorize_decision(
 ) -> AppResult<Json<Value>> {
     let expected_origin = resolve_origin(&headers);
     let client = resolve_or_fetch_client(&st, req.client_id.trim()).await?;
+    if client.registration_source == "manual" {
+        let owner=auth.session.identity.username.clone();
+        let cid=client.client_id.clone();
+        st.db.with_conn(move |c| grant::verify_owner(c,&cid,&owner)).await?;
+    }
     validate_authorize_params(
         &client,
         req.redirect_uri.trim(),
@@ -1379,6 +1412,9 @@ async fn token_endpoint(State(st): State<AppState>, headers: HeaderMap, body: By
                         revoke_family(c, &key_id, &owner, &cid, &code_hash, "oauth_code_replay")?;
                         return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Authorization code already used")));
                     }
+                    if grant::verify_owner(c,&cid,&owner).is_err() {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Invalid grant owner")));
+                    }
                     let Ok((scope, expires)) = grant::lifetime(c, &key_id, &owner, &scope, &requested_scope) else {
                         return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Invalid key or requested scope")));
                     };
@@ -1549,6 +1585,9 @@ async fn token_endpoint(State(st): State<AppState>, headers: HeaderMap, body: By
                             revoke_family(c, &key_id, &owner, &cid, hash, "oauth_refresh_replay")?;
                         }
                         return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Refresh token revoked")));
+                    }
+                    if grant::verify_owner(c,&cid,&owner).is_err() {
+                        return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Invalid grant owner")));
                     }
                     let Ok((scope, expires)) = grant::lifetime(c, &key_id, &owner, &scope, &requested_scope) else {
                         return Ok(Err((StatusCode::BAD_REQUEST, "invalid_grant", "Invalid key or requested scope")));
@@ -1803,7 +1842,8 @@ pub(super) fn load_oauth_summary_conn(
                 c.registration_source, c.client_uri, c.scope, c.created_at, c.last_used_at, \
                 (SELECT count(*) FROM oauth_tokens t WHERE t.client_id=c.client_id AND t.revoked_at IS NULL AND t.refresh_expires_at > ?1 AND t.owner=?2), \
                 (SELECT count(DISTINCT t.key_id) FROM oauth_tokens t WHERE t.client_id=c.client_id AND t.revoked_at IS NULL AND t.refresh_expires_at > ?1 AND t.owner=?2) \
-         FROM oauth_clients c WHERE c.created_by IS NULL OR c.created_by=?2 \
+         FROM oauth_clients c WHERE (c.registration_source!='manual' AND c.created_by IS NULL) \
+             OR c.created_by=(SELECT 'principal:'||id FROM iam_users WHERE username=?2) \
          ORDER BY c.last_used_at DESC NULLS LAST, c.created_at DESC LIMIT 100",
     )?;
     let mut total_active_tokens: i64 = 0;
@@ -1974,7 +2014,7 @@ async fn create_manual_oauth_client(
     };
     let secret_hash = raw_secret.as_deref().map(hash_session_token);
     let now = chrono::Utc::now().timestamp();
-    let actor = auth.session.identity.username;
+    let actor = auth.session.identity.username.clone();
 
     let cid = client_id.clone();
     let cname = name.clone();
@@ -1982,14 +2022,19 @@ async fn create_manual_oauth_client(
     let am = auth_method.clone();
     st.db
         .with_conn(move |c| {
-            c.execute(
+            let tx=c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx,&auth)?;
+            let owner:String=tx.query_row(
+                "SELECT 'principal:'||id FROM iam_users WHERE username=?", [&actor], |r|r.get(0))?;
+            tx.execute(
                 "INSERT INTO oauth_clients(\
                     client_id, client_name, client_secret_hash, redirect_uris_json, \
                     grant_types_json, response_types_json, token_endpoint_auth_method, \
                     registration_source, client_uri, logo_uri, scope, created_by, created_at\
                  ) VALUES(?1,?2,?3,?4,'[\"authorization_code\",\"refresh_token\"]','[\"code\"]',?5,'manual','','','mcp:tools',?6,?7)",
-                params![cid, cname, secret_hash, uris_json, am, actor, now],
+                params![cid, cname, secret_hash, uris_json, am, owner, now],
             )?;
+            tx.commit()?;
             Ok(())
         })
         .await?;
@@ -2010,13 +2055,16 @@ async fn delete_oauth_client(
     auth: UnlockedAuth,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let actor = auth.session.identity.username;
+    let actor = auth.session.identity.username.clone();
     let deleted = st
         .db
         .with_conn(move |c| {
-            let n = c.execute("DELETE FROM oauth_clients WHERE client_id = ? AND created_by = ?", params![id, actor])?;
+            let tx=c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx,&auth)?;
+            let n = tx.execute("DELETE FROM oauth_clients WHERE client_id=? AND registration_source='manual'
+                AND created_by=(SELECT 'principal:'||id FROM iam_users WHERE username=?)", params![id, actor])?;
             if n > 0 {
-                let _ = c.execute(
+                tx.execute(
                     "INSERT INTO audit_logs(timestamp,category,host_id,action,summary,status,details_json) \
                      VALUES(?,'client_api',NULL,'oauth_client_delete',?,'ok',?)",
                     params![
@@ -2024,8 +2072,9 @@ async fn delete_oauth_client(
                         format!("{actor} · Deleted OAuth client {id}"),
                         json!({"client_id": id}).to_string()
                     ],
-                );
+                )?;
             }
+            tx.commit()?;
             Ok(n)
         })
         .await?;
@@ -2040,12 +2089,13 @@ async fn revoke_client_tokens(
     auth: UnlockedAuth,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let actor = auth.session.identity.username;
+    let actor = auth.session.identity.username.clone();
     let now = chrono::Utc::now().timestamp();
     let count = st
         .db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx,&auth)?;
             let n = tx.execute(
                 "UPDATE oauth_tokens SET revoked_at=?1 WHERE client_id=?2 AND owner=?3 AND revoked_at IS NULL",
                 params![now, id, actor],
@@ -2070,12 +2120,13 @@ async fn revoke_key_tokens(
     auth: UnlockedAuth,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
-    let actor = auth.session.identity.username;
+    let actor = auth.session.identity.username.clone();
     let now = chrono::Utc::now().timestamp();
     let count = st
         .db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
+            crate::api::control::verify_session(&tx,&auth)?;
             let n = tx.execute(
                 "UPDATE oauth_tokens SET revoked_at=?1 WHERE key_id=?2 AND owner=?3 AND revoked_at IS NULL",
                 params![now, id, actor],

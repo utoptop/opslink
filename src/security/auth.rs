@@ -121,6 +121,8 @@ impl FromRequestParts<AppState> for AuthSession {
                 if restricted
                     && !path.starts_with("/api/v1/workspaces/")
                     && path != "/api/v1/workspaces"
+                    && path != "/api/v1/iam"
+                    && !path.starts_with("/api/v1/iam/")
                     && !matches!(
                         path,
                         "/api/v1/auth/logout" | "/api/v1/auth/activity" | "/api/v1/auth/methods"

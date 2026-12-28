@@ -31,6 +31,7 @@ export type Space = {
   name: string;
   kind: 'personal' | 'team';
   organization: string;
+  organization_id?: string;
   role: string;
   permissions: string[];
 };
@@ -74,6 +75,7 @@ export type Workspace = {
   accessLost: () => void;
   onOpenAccessCenter?: (wsId: string) => void;
   onOpenApprovals?: () => void;
+  onIdentity?: (tab:'users'|'organizations')=>void;
 };
 export const Context = createContext<Workspace | null>(null);
 export const useWorkspace = () => useContext(Context)!;
@@ -96,7 +98,7 @@ export const date = (value?: number | string | null) =>
 export const value = (f: FormData, key: string) => String(f.get(key) ?? '').trim();
 export const list = (f: FormData, key: string) => f.getAll(key).map(String);
 export const words = (input: string) => Array.from(new Set(input.split(/[\s,，]+/).filter(Boolean)));
-type Result = { status?: string; id?: string; token?: string };
+type Result = { status?: string; id?: string; token?: string; pending?: boolean };
 export const post = (path: string, body: unknown) =>
   request<Result>(path, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(75000) });
 export function failure(e: unknown, t: Text) {
@@ -363,7 +365,12 @@ export function Form({
       setDirty(false);
       if (result?.token) reveal(result.token);
       else {
-        toast.push(t('操作已完成', 'Saved successfully'), 'success');
+        if (result?.pending) {
+          toast.push(t(
+            '已提交，等待其他管理员在「组织与权限 → 审批」复核。批准前权限不变，邀请码将在批准后显示。',
+            'Pending independent review in Organizations → Reviews. Access is unchanged. Invitations appear after approval.',
+          ), 'info');
+        } else toast.push(t('操作已完成', 'Saved successfully'), 'success');
         close();
       }
       if (done) done(result || undefined);

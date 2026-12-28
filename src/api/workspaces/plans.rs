@@ -574,6 +574,7 @@ pub(super) fn verify(c: &Connection, w: &str, p: &Value, run: bool) -> AppResult
             return Err(denied());
         }
         if p["action"]=="cloud" && c.query_row("SELECT EXISTS(SELECT 1 FROM users u JOIN ws_members m ON m.username=u.username WHERE m.ws=? AND m.username=? AND m.role IN ('owner','admin') AND u.role='admin' AND u.disabled=0 AND m.disabled=0)",params![w,user],|r|r.get::<_,bool>(0))?{
+            iam_check(c,w,&user,"cloud.manage",None)?;
             cloud_admin=true;
         }
         let reviewer = access(

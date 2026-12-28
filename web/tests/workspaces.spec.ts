@@ -510,3 +510,183 @@ test('3.0 · personal credentials allow dynamic monitoring, in-place changes, ov
     expect((await who(next)).status).toBe(401);
   });
 });
+
+test('IAM · isolated organization invite, permission ceiling and independent review', async ({
+  page,
+  browser,
+}, info) => {
+  test.setTimeout(90000);
+  await withServer(async (base) => {
+    const api = base + '/api/v1';
+    const password = randomBytes(24).toString('hex');
+    const other = randomBytes(24).toString('hex');
+    const viewerPassword = randomBytes(24).toString('hex');
+    const viewerName = 'viewer38';
+    const admin = 'owner38';
+    const reviewerName = 'review38';
+    expect(
+      (await page.request.post(api + '/auth/setup', { data: { username: admin, password } })).ok(),
+    ).toBeTruthy();
+    for (const [username, password] of [[reviewerName, other], [viewerName, viewerPassword]]) {
+      const account = await page.request.post(api + '/auth/users', {
+        data: { username, password, workspace_only: true, role: 'viewer', action: 'create' },
+      });
+      expect(account.ok()).toBeTruthy();
+    }
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto(base);
+    await page.locator('.rail nav').getByText('账号与安全').click();
+    await page.locator('.identity-nav').getByText('组织与权限').click();
+    const dialog = page.getByRole('dialog');
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const send = async (token = false) => {
+      const result = page.waitForResponse(
+        (r) => r.request().method() === 'POST' && /\/(iam|workspaces)(\/|$)/.test(new URL(r.url()).pathname),
+      );
+      await dialog.locator('button[type=submit]').click();
+      const response = await result;
+      expect(response.ok(), new URL(response.url()).pathname + ' ' + response.status()).toBeTruthy();
+      if (!token) await expect(dialog).toBeHidden();
+      return response.json();
+    };
+    await button('新建组织').click();
+    await dialog.getByLabel('组织名称').fill('星云科技');
+    const org = await send();
+    await expect(page.getByLabel('切换组织')).toHaveValue(org.id);
+    const tabs = page.locator('.iam-tabs');
+    await tabs.getByText('空间绑定').click();
+    await button('新建工作空间').click();
+    await dialog.getByLabel('名称').fill('应用运行组');
+    const space = await send();
+    await expect(page.locator('.iam-record')).toContainText('应用运行组');
+    await button('查看权限').click();
+    await expect(page.locator('.iam-matrix')).toContainText('inventory.read');
+    await expect(page.locator('.ui-toast-host > *')).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath('iam-permissions-local.png'), animations: 'disabled' });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('.iam-matrix').scrollIntoViewIfNeeded();
+    await expect
+      .poll(() => page.locator('main.iam').evaluate((e) => e.scrollWidth - e.clientWidth))
+      .toBeLessThanOrEqual(1);
+    await page.screenshot({
+      path: info.outputPath('iam-permissions-mobile-local.png'),
+      animations: 'disabled',
+    });
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await tabs.getByText('组织成员').click();
+    await button('添加组织成员').click();
+    await dialog.getByLabel('已有平台账号').fill(viewerName);
+    await dialog.getByLabel('组织角色').selectOption('viewer');
+    await send();
+    await expect(page.locator('.iam-stack')).toContainText(viewerName);
+    await button('生成邀请').click();
+    await dialog.getByLabel('已有平台账号').fill(reviewerName);
+    await dialog.getByLabel('组织角色').selectOption('admin');
+    await send(true);
+    const invitation = await dialog.getByLabel('一次性显示').inputValue();
+    await dialog.getByText('已保存并关闭').click();
+    const reviewer = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const viewer = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    const scope = api + '/workspaces/' + space.id;
+    try {
+      const login = await viewer.request.post(api + '/auth/login', {
+        data: { username: viewerName, password: viewerPassword },
+      });
+      expect(login.ok()).toBeTruthy();
+      expect((await viewer.request.get(scope)).status()).toBe(403);
+      expect(
+        (
+          await reviewer.request.post(api + '/auth/login', {
+            data: { username: reviewerName, password: other },
+          })
+        ).ok(),
+      ).toBeTruthy();
+      await reviewer.goto(base);
+      await reviewer.getByRole('button', { name: '账号与安全' }).click();
+      await reviewer.locator('.identity-nav').getByText('组织与权限').click();
+      await reviewer.getByRole('button', { name: '加入组织' }).click();
+      const modal = reviewer.getByRole('dialog');
+      await modal.getByLabel('组织邀请码').fill(invitation);
+      await modal.locator('button[type=submit]').click();
+      await expect(modal).toBeHidden();
+      await expect(reviewer.getByLabel('切换组织')).toHaveValue(org.id);
+      expect(
+        (await reviewer.request.post(api + '/iam/join', { data: { token: invitation } })).ok(),
+      ).toBeFalsy();
+      expect((await reviewer.request.get(api + '/workspaces/' + space.id)).ok()).toBeFalsy();
+      await button('刷新组织').click();
+      await expect(page.locator('.iam-stack')).toContainText(reviewerName);
+      await tabs.getByText('团队', { exact: false }).click();
+      await button('创建团队').click();
+      await dialog.getByLabel('名称').fill('值班组');
+      await dialog.getByLabel(viewerName).check();
+      await expect(dialog.getByLabel(reviewerName)).not.toBeChecked();
+      await dialog.getByLabel('inventory.read', { exact: true }).check();
+      const pending = await send();
+      expect(pending.pending).toBeTruthy();
+      await tabs.getByText('审批').click();
+      await expect(page.locator('.iam-record')).toContainText('等待其他管理员复核');
+      await expect(button('批准')).toHaveCount(0);
+      await reviewer.getByRole('button', { name: '刷新组织' }).click();
+      await reviewer.locator('.iam-tabs').getByText('审批').click();
+      await reviewer.getByRole('button', { name: '批准', exact: true }).click();
+      await expect(modal).toContainText('值班组');
+      await modal.getByRole('checkbox').check();
+      await modal.locator('button[type=submit]').click();
+      await expect(modal).toBeHidden();
+      await reviewer.locator('.iam-tabs').getByText('团队').click();
+      await expect(reviewer.locator('.iam-stack')).toContainText('值班组');
+      await reviewer.locator('.iam-tabs').getByText('组织审计').click();
+      await expect(reviewer.locator('.iam-stack')).toContainText('team.set');
+      await button('刷新组织').click();
+      await tabs.getByText('团队').click();
+      await expect(page.locator('.iam-stack')).toContainText('值班组');
+      await tabs.getByText('空间绑定').click();
+      await button('绑定团队').click();
+      await dialog.getByRole('combobox', { name: '工作空间', exact: true }).selectOption(space.id);
+      await dialog.getByRole('combobox', { name: '团队', exact: true }).selectOption({ index: 1 });
+      await dialog.getByLabel('工作空间角色').selectOption('viewer');
+      await expect(dialog.getByLabel('工作空间角色').locator('option[value=admin]')).toHaveCount(0);
+      expect((await send()).pending).toBeTruthy();
+      expect((await viewer.request.get(scope)).status()).toBe(403);
+      await reviewer.getByRole('button', { name: '刷新组织' }).click();
+      await reviewer.locator('.iam-tabs').getByText('审批').click();
+      await reviewer.getByRole('button', { name: '批准', exact: true }).click();
+      await expect(modal).toContainText('viewer');
+      await modal.getByRole('checkbox').check();
+      await modal.locator('button[type=submit]').click();
+      await expect(modal).toBeHidden();
+      expect((await reviewer.request.get(scope)).status()).toBe(403);
+      const rights = await viewer.request.get(scope);
+      expect(rights.ok()).toBeTruthy();
+      const effective = await rights.json();
+      expect(effective.permissions).toContain('monitor.read');
+      expect(effective.permissions).not.toContain('inventory.read');
+      expect((await viewer.request.get(scope + '/monitor')).ok()).toBeTruthy();
+      expect((await viewer.request.get(scope + '/resources')).status()).toBe(403);
+      await viewer.goto(base);
+      await expect(viewer.locator('.ws main')).toContainText('应用运行组');
+      await expect(viewer.locator('.ws nav')).not.toContainText('资源清单');
+      await expect(viewer.locator('.ws main')).toContainText('monitor.read');
+      await button('刷新组织').click();
+      await tabs.getByText('权限预览').click();
+      await page.getByLabel('预览成员').selectOption(viewerName);
+      const row = page.locator('.iam-matrix tr', { hasText: 'inventory.read' });
+      await expect(row).toContainText('拒绝');
+      await expect(row).toContainText('team/值班组/viewer');
+      await expect(page.locator('.ui-toast-host > *')).toHaveCount(0);
+      await page.getByLabel('查找权限或来源').fill('值班组');
+      await expect(page.locator('.iam-table tbody tr')).toHaveCount(3);
+      await page.locator('main.iam').evaluate((el) => (el.scrollTop = 0));
+      await page.screenshot({ path: info.outputPath('iam-team-local.png'), animations: 'disabled' });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.locator('.workbar button[title="主题风格"]').click();
+      await page.getByRole('button', { name: /晴空浅白/ }).click();
+      await page.locator('.iam-stack').evaluate((el) => el.scrollIntoView({block: 'start'}));
+      await page.screenshot({ path: info.outputPath('iam-team-mobile-local.png'), animations: 'disabled' });
+    } finally {
+      await viewer.close();
+      await reviewer.close();
+    }
+  });
+});

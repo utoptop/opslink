@@ -9,14 +9,19 @@ import {
   list,
   post,
   useWorkspace,
+  useGet,
   useText,
   type Member,
   type Key,
 } from './shared';
+import { EffectiveMatrix } from '../iam/Effective';
 import { Button, EmptyState } from '../ui';
 function Permissions({ options, checked = [] }: { options: string[]; checked?: string[] }) {
   const t = useText();
   const names: Record<string, string> = {
+    'github.read': '读取 GitHub',
+    'github.write': '写入 GitHub',
+    'github.delete': '删除 GitHub 资源',
     'inventory.read': '查看资源',
     'inventory.manage': '管理资源',
     'monitor.read': '查看监控',
@@ -51,14 +56,23 @@ function Permissions({ options, checked = [] }: { options: string[]; checked?: s
     </fieldset>
   );
 }
-type Action =
-  | { kind: 'invite' | 'role' }
-  | { kind: 'member'; member: Member; action: string };
+type Action = { kind: 'invite' | 'role' } | { kind: 'member'; member: Member; action: string };
 export function Access({ keys }: { keys: boolean }) {
-  const { space, auth, url, onOpenAccessCenter } = useWorkspace();
+  const { space, auth, url, onOpenAccessCenter, onIdentity, revision } = useWorkspace();
   const t = useText();
   const [dialog, show] = useState<Action>();
   const [inviting, invite] = useState(true);
+  const [query, search] = useState('');
+  const [focus, inspect] = useState('');
+  const [chosen, pick] = useState('viewer');
+  const directory = useGet<Array<{ username: string; disabled: boolean }>>(
+    dialog?.kind === 'invite' && auth.role === 'admin' && !auth.workspace_only ? '/auth/users' : null,
+    revision,
+  );
+  const filtered = space.members.filter((m) =>
+    [m.username, m.role].join(' ').toLowerCase().includes(query.trim().toLowerCase()),
+  );
+  const searchLabel = t('按成员或角色搜索', 'Find members or roles');
   const expired = (k: Key) => k.expired ?? k.expires * 1000 <= Date.now();
   const names: Record<string, string> = {
     remove: t('移除', 'Remove'),
@@ -70,7 +84,10 @@ export function Access({ keys }: { keys: boolean }) {
     ids.map((id) => space.groups.find((g) => g.id === id)?.name || id).join(' · ') ||
     t('全部可用组', 'All available groups');
   const roleOptions = space.roles.filter(
-    (r) => r.name !== 'owner' && r.permissions.every((p) => space.permissions.includes(p)),
+    (r) =>
+      r.name !== 'owner' &&
+      (r.name !== 'admin' || space.role === 'owner') &&
+      r.permissions.every((p) => space.permissions.includes(p)),
   );
   const member = dialog?.kind === 'member' ? dialog.member : undefined;
   const action = dialog && 'action' in dialog ? dialog.action : '';
@@ -116,6 +133,7 @@ export function Access({ keys }: { keys: boolean }) {
                 <button
                   className="ws-primary"
                   onClick={() => {
+                    pick('viewer');
                     invite(true);
                     show({ kind: 'invite' });
                   }}
@@ -133,7 +151,25 @@ export function Access({ keys }: { keys: boolean }) {
                 )}
               </p>
             )}
-            {space.members.map((m) => (
+            {!restricted && (
+              <div className="ws-head">
+                <input
+                  value={query}
+                  type="search"
+                  placeholder={searchLabel}
+                  aria-label={searchLabel}
+                  onChange={(e) => search(e.target.value)}
+                />
+                {onIdentity && auth.role === 'admin' && !auth.workspace_only && (
+                  <button onClick={() => onIdentity('users')}>
+                    {t('前往账号与安全创建账号', 'Create account in Identity')}
+                    <ArrowUpRight size={14} />
+                  </button>
+                )}
+              </div>
+            )}
+            {!filtered.length && <p>{t('未找到匹配成员', 'No matching members')}</p>}
+            {filtered.map((m) => (
               <div className="ws-line" key={m.username}>
                 <div className="ws-grow">
                   <h3>
@@ -143,10 +179,24 @@ export function Access({ keys }: { keys: boolean }) {
                   </h3>
                   <p>{groupNames(m.group_ids)}</p>
                 </div>
-                {m.role !== 'owner' && auth.username !== m.username && (
+                {space.organization_id && onIdentity && auth.role === 'admin' && !auth.workspace_only && (
+                  <button
+                    aria-expanded={focus === m.username}
+                    onClick={() => inspect(focus === m.username ? '' : m.username)}
+                  >
+                    {t('查看权限', 'Inspect access')}
+                  </button>
+                )}
+                {roleOptions.some((r) => r.name === m.role) && auth.username !== m.username && (
                   <div className="ws-row">
                     {['update', m.disabled ? 'enable' : 'disable', 'remove'].map((a) => (
-                      <button key={a} onClick={() => show({ kind: 'member', member: m, action: a })}>
+                      <button
+                        key={a}
+                        onClick={() => {
+                          pick(m.role);
+                          show({ kind: 'member', member: m, action: a });
+                        }}
+                      >
                         {names[a]}
                       </button>
                     ))}
@@ -154,6 +204,14 @@ export function Access({ keys }: { keys: boolean }) {
                 )}
               </div>
             ))}
+            {focus && space.organization_id && space.members.some((m) => m.username === focus) && (
+              <EffectiveMatrix
+                org={space.organization_id}
+                workspace={space.id}
+                user={focus}
+                revision={revision}
+              />
+            )}
           </section>
           <section className="ws-card">
             <div className="ws-head">
@@ -186,7 +244,9 @@ export function Access({ keys }: { keys: boolean }) {
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <KeyRound size={20} />
                 <div>
-                  <h2>{t('客户端密钥已统一收口至「授权中心」', 'Client keys moved to unified Access Center')}</h2>
+                  <h2>
+                    {t('客户端密钥已统一收口至「授权中心」', 'Client keys moved to unified Access Center')}
+                  </h2>
                   <p style={{ margin: '4px 0 0' }}>
                     {t(
                       '不再在工作空间内重复维护发 Key 表单。所有绑定本空间的客户端密钥（含既有 ows_ 密钥与新签发密钥）、后台独立运行托付、主机/云账户权限矩阵、安全护栏与权限模拟测试，均在「授权中心」一页完成配置。',
@@ -204,9 +264,20 @@ export function Access({ keys }: { keys: boolean }) {
                   {t('前往授权中心（按此空间筛选）', 'Open Access Center (filtered)')}
                 </Button>
               ) : (
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.84rem', opacity: 0.85 }}>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: '0.84rem',
+                    opacity: 0.85,
+                  }}
+                >
                   <ShieldCheck size={15} />
-                  {t('请联系平台管理员在主控台「授权中心」管理密钥', 'Ask a platform admin to manage keys in Access Center')}
+                  {t(
+                    '请联系平台管理员在主控台「授权中心」管理密钥',
+                    'Ask a platform admin to manage keys in Access Center',
+                  )}
                 </span>
               )}
             </div>
@@ -323,8 +394,14 @@ export function Access({ keys }: { keys: boolean }) {
           impacts={
             ['disable', 'remove'].includes(action)
               ? [
-                  t('目标成员将立即失去当前工作空间的后续访问权', 'Target member immediately loses workspace access'),
-                  t('已下发执行中的任务不受影响，历史审计记录保留', 'In-flight tasks continue; audit logs are retained'),
+                  t(
+                    '目标成员将立即失去当前工作空间的后续访问权',
+                    'Target member immediately loses workspace access',
+                  ),
+                  t(
+                    '已下发执行中的任务不受影响，历史审计记录保留',
+                    'In-flight tasks continue; audit logs are retained',
+                  ),
                 ]
               : undefined
           }
@@ -335,13 +412,20 @@ export function Access({ keys }: { keys: boolean }) {
                 <>
                   <p>
                     {t(
-                      '仅限已有平台账号。请在「账号与安全」创建仅限工作空间的子账号。',
-                      'Use an existing platform identity. Create workspace-only accounts under Identity.',
+                      '请先在「账号与安全」中创建账号。受管工作空间仅能绑定现有组织成员，敏感授权需经独立审批。',
+                      'Create accounts under Identity. Managed workspaces require existing organization members and may require independent approval.',
                     )}
                   </p>
                   <label>
                     {t('用户名', 'Username')}
-                    <input name="username" required maxLength={64} />
+                    <input name="username" list="ws-available-members" required maxLength={48} />
+                    <datalist id="ws-available-members">
+                      {directory?.data
+                        ?.filter((u) => !u.disabled && !space.members.some((m) => m.username === u.username))
+                        .map((u) => (
+                          <option key={u.username} value={u.username} />
+                        ))}
+                    </datalist>
                   </label>
                   <label>
                     {t('加入方式', 'Method')}
@@ -354,13 +438,29 @@ export function Access({ keys }: { keys: boolean }) {
               )}
               <label>
                 {t('角色', 'Role')}
-                <select required name="role" defaultValue={member?.role || 'viewer'}>
+                <select required name="role" value={chosen} onChange={(e) => pick(e.target.value)}>
                   {roleOptions.map((r) => (
                     <option key={r.name}>{r.name}</option>
                   ))}
                 </select>
               </label>
-              <Groups selected={member?.group_ids} />
+              <div className="iam-chips">
+                {roleOptions
+                  .find((r) => r.name === chosen)
+                  ?.permissions.map((p) => (
+                    <code key={p}>{p}</code>
+                  ))}
+              </div>
+              {chosen === 'admin' ? (
+                <p>
+                  {t(
+                    '管理员拥有全部资源组权限，包括未来新建的组。',
+                    'Workspace administrators cover every resource group, including future groups.',
+                  )}
+                </p>
+              ) : (
+                <Groups selected={member?.group_ids} />
+              )}
             </>
           )}
           {dialog.kind === 'role' && (

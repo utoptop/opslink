@@ -12,6 +12,7 @@ import type {
   TerminalTab,
   WorkspaceMode,
 } from './types';
+const MemberIdentity=lazy(()=>import('./iam/MemberIdentity'));
 const ControlOverview = lazy(() => import('./components/ControlOverview'));
 const Workspaces = lazy(() => import('./workspaces/Workspaces'));
 const Duty = lazy(() => import('./components/Operations').then((m) => ({ default: m.Duty })));
@@ -23,6 +24,7 @@ const HostModal = lazy(() => import('./components/HostModal').then((m) => ({ def
 const HostKeyAlertModal = lazy(() =>
   import('./components/HostKeyAlertModal').then((m) => ({ default: m.HostKeyAlertModal })),
 );
+import type { IamLink } from './iam/Organizations';
 import type { Source } from './components/projectModel';
 const GitHubCenter = lazy(() => import('./github/GitHubCenter'));
 const Projects = lazy(() => import('./components/Projects'));
@@ -84,6 +86,8 @@ export function App() {
 
   const [publishSource, setPublishSource] = useState<Source>();
   const [quickPublish, setQuickPublish] = useState(false);
+  const [iamScope, scopeIAM] = useState<IamLink>();
+  const [identityTab, showIdentityTab] = useState<'users'|'organizations'>();
   const [mode, setMode] = useState<WorkspaceMode>('monitor');
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [isDesktop, setIsDesktop] = useState(() => window.innerWidth >= 900);
@@ -393,6 +397,8 @@ export function App() {
         sessionStorage.removeItem('opslink.range');
       }
       setFinder(null);
+      scopeIAM(undefined);
+      showIdentityTab(undefined);
       setTabs([]);
       setAiRequest(undefined);
       setSftpOpenReq(null);
@@ -766,11 +772,21 @@ export function App() {
     );
   }
 
-  if (authStatus.authenticated && isolated) {
+  if(authStatus.authenticated&&mode==='users'&&(isolated||authStatus.role!=='admin')){
+    return <Suspense fallback={<span>{t('app.loading')}</span>}>
+      <MemberIdentity key={authStatus.username} auth={authStatus} logout={handleLogout}
+        leave={scope=>{if(scope)scopeIAM(scope);setMode('workspaces')}}/>
+    </Suspense>
+  }
+  if (authStatus.authenticated && (isolated||(!authStatus.vault_unlocked&&mode==='workspaces'&&(readOnly||authStatus.role!=='admin')))) {
     return (
       <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
         <Workspaces
           key={authStatus.username}
+          selection={iamScope}
+          onSelection={scopeIAM}
+          leave={isolated?undefined:()=>setMode('monitor')}
+          openAccount={authStatus.role!=='admin'?()=>setMode('users'):undefined}
           auth={authStatus}
           refresh={refreshAuth}
           logout={handleLogout}
@@ -826,6 +842,7 @@ export function App() {
   const select = (next: WorkspaceMode) => {
     mobileClose();
     if (next === 'monitor') setMonitorHost(null);
+    if (next === 'users') showIdentityTab(undefined);
     if (next === 'access') setAccessWorkspaceFilter('');
     setShowAgents(false);
     if (next !== 'terminal') setSnippetsOpen(false);
@@ -984,6 +1001,9 @@ export function App() {
           <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
             <Operations
               key={mode}
+              identityTab={identityTab}
+              selection={iamScope}
+              onIAM={(selection,open)=>{scopeIAM(selection);if(open)select('workspaces')}}
               onOpenAccessCenter={() => openAccessCenter('')}
               onOpenApprovals={() => select('approvals')}
               onProjects={openProjects}
@@ -1005,6 +1025,9 @@ export function App() {
             <Suspense fallback={<span className="m-auto p-4 text-xs text-muted">{t('app.loading')}</span>}>
               <Workspaces
                 embedded
+                selection={iamScope}
+                onSelection={scopeIAM}
+                onIdentity={(tab)=>{select('users');showIdentityTab(tab)}}
                 key={authStatus.username}
                 auth={authStatus}
                 refresh={refreshAuth}

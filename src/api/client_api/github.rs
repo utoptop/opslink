@@ -7,6 +7,7 @@
 //! - Never exposes upstream tokens, GitHub App private keys, or Authorization headers to AI or callers.
 
 use super::*;
+use crate::api::workspaces::integrations::{require_github_owner,require_key_github_binding};
 use crate::{
     ai::redactor::redact_sensitive,
     api::catalog::github_settings,
@@ -629,9 +630,14 @@ async fn list_accounts(State(st): State<AppState>, auth: UnlockedAuth) -> AppRes
         "app_id": app_cfg.as_ref().map(|a| a.app_id.clone()),
         "install_url": app_cfg.as_ref().map(|a| format!("https://github.com/apps/{}/installations/new", a.slug)),
     });
+    let owner = auth.session.identity.username.clone();
     let (sso, accounts) = st
         .db
-        .with_conn(|c| Ok((sso_separation_summary(c)?, list_accounts_conn(c)?)))
+        .with_conn(move |c| {
+            let mut accounts = list_accounts_conn(c)?;
+            accounts.retain(|a| a["id"].as_str().is_some_and(|id| require_github_owner(c,id,&owner).is_ok()));
+            Ok((sso_separation_summary(c)?, accounts))
+        })
         .await?;
     Ok(Json(json!({
         "sso": sso,
@@ -656,6 +662,10 @@ async fn save_account(
     auth: UnlockedAuth,
     Json(input): Json<SaveGithubAccountReq>,
 ) -> AppResult<Json<Value>> {
+    if let Some(id) = input.id.clone().filter(|id| !id.is_empty()) {
+        let owner = auth.session.identity.username.clone();
+        st.db.with_conn(move |c| require_github_owner(c,&id,&owner)).await?;
+    }
     Ok(Json(save_pat(
         &st, auth, input.id, input.version, input.label, input.token, input.verify,
     ).await?))
@@ -680,6 +690,7 @@ async fn delete_account(
             let tx = c.unchecked_transaction()?;
             crate::api::control::verify_session(&tx, &auth)?;
             let actor = auth.session.identity.username;
+            require_github_owner(&tx,&id,&actor)?;
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_releases WHERE key_id=? AND status='running')",
                 [&id],
@@ -723,6 +734,9 @@ async fn verify_account(
     auth: UnlockedAuth,
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
+    let owner = auth.session.identity.username.clone();
+    let key = id.clone();
+    st.db.with_conn(move |c| require_github_owner(c,&key,&owner)).await?;
     let res = verify_account_inner(&st, &id, auth).await?;
     Ok(Json(res))
 }
@@ -744,7 +758,7 @@ pub(super) struct GithubKeyContext {
     pub allow_write_scope: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 pub(super) struct GithubGrantRow {
     pub account_id: String,
@@ -792,7 +806,7 @@ pub(super) fn load_key_github_grants(
          WHERE g.key_kind = ? AND g.key_id = ? AND m.disabled_at IS NULL AND (m.expires_at IS NULL OR m.expires_at>unixepoch()) \
          ORDER BY pk.label, g.account_id",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params![key_kind, key_id], |r| {
             let allowlist_raw: String = r.get(8)?;
             let scopes_raw: String = r.get(14)?;
@@ -820,6 +834,19 @@ pub(super) fn load_key_github_grants(
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Clamp discovery and all execution paths to the same live group and
+    // account binding. A previously issued key never acquires a new grant.
+    rows.retain_mut(|grant| {
+        let allowed = |write, delete| require_key_github_binding(
+            c, key_kind, key_id, &grant.account_id, write, delete,
+        ).is_ok();
+        grant.allow_read &= allowed(false, false);
+        grant.allow_write &= allowed(true, false);
+        if !grant.allow_write || !allowed(true, true) {
+            grant.allow_delete = "deny".into();
+        }
+        grant.allow_read || grant.allow_write
+    });
     Ok(rows)
 }
 
@@ -862,6 +889,33 @@ async fn resolve_grant(
                 "reason": "github_account_not_granted"
             }),
         })
+}
+
+// A multi-page read or token mint can span a revocation. Verify again
+// before each provider request and before returning its response.
+async fn read_boundary(
+    st: &AppState, ctx: &GithubKeyContext, grant: &GithubGrantRow, tool: &'static str,
+) -> AppResult<()> {
+    let k = ctx.clone();
+    let expected = grant.clone();
+    st.db.with_conn(move |c| {
+        let key = if k.key_kind == "client" {
+            current(c, &k.key_id, k.admission.0, k.admission.1)?
+        } else {
+            let proof = k.workspace_proof.as_deref().ok_or_else(denied)?;
+            let key = crate::api::client_api::iam::workspace_key(c, proof)?;
+            if key.id != format!("workspace:{}", k.key_id) || key.generation != k.admission.0 {
+                return Err(denied());
+            }
+            key
+        };
+        if !catalog::allowed(&key,tool) || !key.allows("github.read")
+            || key.profile.run_mode != k.run_mode || !expected.allow_read
+            || !load_key_github_grants(c,&k.key_kind,&k.key_id)?.contains(&expected) {
+            return Err(denied());
+        }
+        Ok(())
+    }).await
 }
 
 async fn resolve_bearer_token(
@@ -966,7 +1020,7 @@ fn valid_github_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn repo_allowed(allowlist: &[String], owner: &str, repo: &str) -> bool {
+pub(in crate::api) fn repo_allowed(allowlist: &[String], owner: &str, repo: &str) -> bool {
     if allowlist.is_empty() {
         return true;
     }
@@ -1178,6 +1232,7 @@ pub(super) async fn tool_github_repos_list(
             )
         };
 
+        read_boundary(st, ctx, &grant, "github_repos_list").await?;
         let resp = raw_github_request(HttpMethod::GET, &endpoint, &qparams, None, &token).await?;
         rate_remaining = resp.rate_limit_remaining;
         if !resp.ok {
@@ -1265,6 +1320,7 @@ pub(super) async fn tool_github_repos_list(
         if let Some((o, r)) = lookup_pair
             && repo_allowed(&grant.repo_allowlist, &o, &r)
         {
+            read_boundary(st, ctx, &grant, "github_repos_list").await?;
             let direct = raw_github_request(
                 HttpMethod::GET,
                 &format!("/repos/{o}/{r}"),
@@ -1299,6 +1355,7 @@ pub(super) async fn tool_github_repos_list(
             .collect();
     }
 
+    read_boundary(st, ctx, &grant, "github_repos_list").await?;
     Ok(json!({
         "account_id": grant.account_id,
         "account_label": grant.label,
@@ -1407,6 +1464,7 @@ pub(super) async fn tool_github_repo_get(
     let mut rate_remaining = None;
 
     if includes.contains("metadata") {
+        read_boundary(st, ctx, &grant, "github_repo_get").await?;
         let resp = raw_github_request(
             HttpMethod::GET,
             &format!("/repos/{owner}/{repo}"),
@@ -1437,6 +1495,7 @@ pub(super) async fn tool_github_repo_get(
     }
 
     if includes.contains("branches") {
+        read_boundary(st, ctx, &grant, "github_repo_get").await?;
         let resp = raw_github_request(
             HttpMethod::GET,
             &format!("/repos/{owner}/{repo}/branches"),
@@ -1476,6 +1535,7 @@ pub(super) async fn tool_github_repo_get(
         if !git_ref.is_empty() {
             q.push(("sha".into(), git_ref.to_owned()));
         }
+        read_boundary(st, ctx, &grant, "github_repo_get").await?;
         let resp = raw_github_request(
             HttpMethod::GET,
             &format!("/repos/{owner}/{repo}/commits"),
@@ -1532,6 +1592,7 @@ pub(super) async fn tool_github_repo_get(
         if !git_ref.is_empty() {
             q.push(("ref".into(), git_ref.to_owned()));
         }
+        read_boundary(st, ctx, &grant, "github_repo_get").await?;
         let resp = raw_github_request(HttpMethod::GET, &endpoint, &q, None, &token).await?;
         rate_remaining = resp.rate_limit_remaining.or(rate_remaining);
         if !resp.ok {
@@ -1593,6 +1654,7 @@ pub(super) async fn tool_github_repo_get(
     }
 
     out["rate_limit_remaining"] = json!(rate_remaining);
+    read_boundary(st, ctx, &grant, "github_repo_get").await?;
     Ok(out)
 }
 
@@ -1870,6 +1932,7 @@ pub(super) async fn tool_github_api_call(
         return operations::legacy_write(st, ctx, &grant, &method_str, &path, args).await;
     }
     let (token, effective_kind) = resolve_bearer_token(st, ctx, &grant).await?;
+    read_boundary(st, ctx, &grant, "github_api_call").await?;
     let resp = raw_github_request(method, &path, &query_pairs, body_opt, &token).await?;
 
     // A truncated JSON fragment cannot be safely redacted by field name.
@@ -1928,6 +1991,7 @@ pub(super) async fn tool_github_api_call(
         });
     }
 
+    read_boundary(st, ctx, &grant, "github_api_call").await?;
     Ok(json!({
         "ok": true,
         "account_id": grant.account_id,

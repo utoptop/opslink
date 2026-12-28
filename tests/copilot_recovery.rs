@@ -18,7 +18,12 @@ fn upgrade_fixture(c: &Connection) {
  CREATE TABLE hosts(id TEXT PRIMARY KEY,hostname TEXT,port INTEGER,username TEXT,jump_host_id TEXT,name TEXT,tags TEXT DEFAULT '[]');
  CREATE TABLE host_metrics(id INTEGER PRIMARY KEY, host_id TEXT, sampled_at TEXT, cpu_percent REAL, mem_total_kb INTEGER, mem_used_percent REAL, disk_max_percent REAL, net_rx_bps REAL, net_tx_bps REAL, container_running INTEGER, payload_json TEXT);
  CREATE TABLE known_hosts(hostname TEXT,port INTEGER,algorithm TEXT,fingerprint TEXT);
- CREATE TABLE jobs(id INTEGER PRIMARY KEY, target TEXT, status TEXT NOT NULL);
+ -- v6 job history is used to disambiguate renamed accounts in v32.
+ CREATE TABLE jobs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
+ started INTEGER NOT NULL DEFAULT(unixepoch()), finished INTEGER, status TEXT NOT NULL DEFAULT 'running',
+ report TEXT NOT NULL DEFAULT ''
+);
  CREATE TABLE users(username TEXT PRIMARY KEY,role TEXT,created_at TEXT);
  INSERT INTO users VALUES('owner','admin','0');
  CREATE TABLE ai_sessions(id TEXT PRIMARY KEY);
@@ -67,7 +72,7 @@ async fn upgrades_v8_and_rolls_back_entire_migration_on_sql_failure() {
  assert!(c.prepare("SELECT id FROM github_plans").is_ok());
  assert_eq!(c.query_row("SELECT owner FROM ai_sessions",[],|r|r.get::<_,String>(0))?,"owner");
  assert_eq!(c.query_row("SELECT group_concat(status) FROM (SELECT status FROM ai_action_proposals ORDER BY id)",[],|r|r.get::<_,String>(0))?,"expired,unknown");
- assert_eq!(c.query_row("SELECT MAX(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0))?,31);
+ assert_eq!(c.query_row("SELECT MAX(version) FROM schema_migrations",[],|r|r.get::<_,i64>(0))?,32);
  Ok(())
  }).await.unwrap();
     }

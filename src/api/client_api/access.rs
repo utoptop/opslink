@@ -634,12 +634,11 @@ mod tests {
             .with_conn(|c| crate::api::workspaces::client_cloud_auth(c, "digest-wk1"))
             .await?;
         assert_eq!((r1, w1), (true, true));
-        let ws_key = Key {
-            id: "workspace:wk-1".into(),
-            workspace_proof: Some("digest-wk1".into()),
-            scopes: vec!["cloud.read".into(), "cloud.write".into()],
-            ..Key::default()
-        };
+        let ws_key = db.with_conn(|c| iam::workspace_key(c, "digest-wk1")).await?;
+        let mut stale_ws_key = ws_key.clone();
+        stale_ws_key.generation -= 1;
+        assert_eq!(catalog::dispatch(&st, &stale_ws_key, "cloud_accounts_list", json!({}))
+            .await.unwrap_err().status_code(), StatusCode::UNAUTHORIZED);
         let ws_accounts = catalog::dispatch(&st, &ws_key, "cloud_accounts_list", json!({})).await?;
         assert_eq!(ws_accounts["accounts"][0]["allowed_levels"], json!(["read", "write"]));
 

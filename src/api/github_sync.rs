@@ -1,5 +1,6 @@
 //! Admin-only repository inventory. This cache is never an authorization
 //! source. Fetch into memory first, then publish a complete snapshot atomically.
+use super::workspaces::integrations::require_github_owner;
 use super::{
     client_api::github::{api_base, http_client, require_active_account},
     control::verify_session,
@@ -87,6 +88,7 @@ async fn list(
     st.db
         .with_conn(move |c| {
             verify_session(c, &auth)?;
+            require_github_owner(c,&id,&auth.session.identity.username)?;
             require_active_account(c, &id)?;
             let (synced, automatic, syncing, error) = c
                 .query_row(
@@ -163,6 +165,7 @@ async fn schedule(
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             verify_session(&tx, &auth)?;
+            require_github_owner(&tx,&id,&auth.session.identity.username)?;
             ensure(&tx, &id)?;
             tx.execute(
                 "UPDATE github_repo_sync SET automatic=?1,next_sync=unixepoch(),lease=NULL,lease_until=NULL
@@ -194,6 +197,7 @@ impl Lease {
     fn check(&self, c: &Connection) -> AppResult<()> {
         if let Some(auth) = &self.auth {
             verify_session(c, auth)?;
+            require_github_owner(c, &self.account, &auth.session.identity.username)?;
         }
         require_active_account(c, &self.account)?;
         if !c
@@ -230,6 +234,7 @@ fn claim(
     let tx = c.unchecked_transaction()?;
     if let Some(user) = &auth {
         verify_session(&tx, user)?;
+        require_github_owner(&tx, &account, &user.session.identity.username)?;
         ensure(&tx, &account)?;
     }
     let generation = Uuid::new_v4().to_string();
@@ -706,6 +711,7 @@ mod tests {
         st.db
             .with_conn(move |c| {
                 c.execute("INSERT INTO project_keys(id,kind,label,ciphertext) VALUES ('pat','github','test',?)", [cipher])?;
+                c.execute("INSERT INTO jobs(kind,target,actor,status) VALUES('github.account.create','pat','owner321','success')",[])?;
                 Ok(())
             })
             .await?;

@@ -16,7 +16,7 @@ fn digest(
     .to_hex()
     .to_string()
 }
-pub(super) fn append(
+pub(in crate::api) fn append(
     c: &Connection,
     actor: &str,
     w: &str,

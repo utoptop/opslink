@@ -271,6 +271,10 @@ async fn oauth_admission_rechecks_scope_owner_expiry_and_key_rotation() {
         let check = || current(c,"wide",api_key.generation,serial);
         assert!(catalog::allowed(&check()?,"host_metrics"));
         assert!(!catalog::allowed(&check()?,"server_exec"));
+        let preview=grant::preview(c,"wide","mcp:tools monitor","owner",api_key.access.version)?;
+        assert_eq!(catalog::effective_tools(&preview),catalog::effective_tools(&check()?));
+        assert!(grant::preview(c,"wide","mcp:tools monitor","other",api_key.access.version).is_err());
+        assert!(grant::preview(c,"wide","mcp:tools monitor","owner",api_key.access.version+1).is_err());
         c.execute("UPDATE oauth_tokens SET owner='different' WHERE id='session'",[])?;
         assert!(check().is_err());
         c.execute("UPDATE oauth_tokens SET owner='owner',access_expires_at=unixepoch()-1 WHERE id='session'",[])?;
@@ -280,6 +284,50 @@ async fn oauth_admission_rechecks_scope_owner_expiry_and_key_rotation() {
         c.execute("UPDATE client_keys SET digest='rotated' WHERE id='wide'",[])?;
         assert!(check().is_err());
         assert!(active(c,"wide").is_ok());
+        Ok(())
+    }).await.unwrap();
+}
+
+#[test]
+fn oauth_rejects_duplicate_hosts_and_contradictory_role_selection() {
+    for request in [
+        json!({"name":"test","host_ids":["h","h"]}),
+        json!({"name":"test","host_ids":["h"],"host_roles":{"h":{"preset":"full","tools":["host_metrics"]}}}),
+        json!({"name":"test","host_ids":["h"],"host_roles":{"h":{"preset":"custom","tools":["unknown_tool"]}}}),
+    ] {
+        let mut key = serde_json::from_value(request).unwrap();
+        assert!(grant::prepare_key(&mut key, "mcp:tools").is_err());
+    }
+}
+
+#[tokio::test]
+async fn manual_oauth_registration_follows_identity_and_old_tokens_never_revive() {
+    let (_dir, state, router, cookie) = setup_test_app().await;
+    let client=read_json(oauth_post(&router,"/api/v1/access-center/oauth/clients",json!({
+        "client_name":"Manual", "redirect_uris":["https://example.test/callback"], "token_endpoint_auth_method":"none"
+    }),&cookie).await).await;
+    let id = client["client_id"].as_str().unwrap().to_owned();
+    state.db.with_conn(move |c|{
+        grant::verify_owner(c,&id,"owner")?;
+        c.execute_batch(r#"
+            INSERT INTO client_keys(id,owner,name,digest,hint,scopes,expires)
+              VALUES('grant','owner','Fixture','digest','hint','["monitor"]',unixepoch()+600);
+        "#)?;
+        c.execute("INSERT INTO oauth_tokens(id,client_id,key_id,owner,scope,resource,access_token_hash,access_expires_at,refresh_expires_at)
+             VALUES('manual',?,'grant','owner','mcp:tools monitor','https://example.test/mcp','fixture',unixepoch()+300,unixepoch()+600)",[&id])?;
+        // Profile changes invalidate the browser session before renaming.
+        c.execute_batch("DELETE FROM sessions WHERE token_hash IN (SELECT token FROM identities WHERE username='owner');
+            UPDATE users SET username='renamed' WHERE username='owner';
+            INSERT INTO users(username,role,password) VALUES('owner','admin','fixture');")?;
+        grant::verify_owner(c,&id,"renamed")?;
+        assert!(grant::verify_owner(c,&id,"owner").is_err());
+        assert!(active(c,"grant").is_err());
+        assert!(c.prepare("SELECT 1 FROM oauth_tokens WHERE id='manual' AND revoked_at IS NOT NULL")?.exists([])?);
+        c.execute("UPDATE users SET disabled=1 WHERE username='renamed'",[])?;
+        assert!(grant::verify_owner(c,&id,"renamed").is_err());
+        c.execute("UPDATE users SET disabled=0 WHERE username='renamed'",[])?;
+        grant::verify_owner(c,&id,"renamed")?;
+        assert!(active(c,"grant").is_err());
         Ok(())
     }).await.unwrap();
 }

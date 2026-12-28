@@ -1,6 +1,7 @@
 //! GitHub ingress. HMAC verification precedes JSON parsing. The only
 //! synchronous security effect is revocation. Durable processing can link a
 //! summary to local services but cannot execute a deployment or make API calls.
+use super::workspaces::integrations::require_github_owner;
 use super::{
     client_api::github::suspend_account, control::verify_session, projects::github_forget_tokens,
 };
@@ -132,6 +133,7 @@ async fn status(
     st.db
         .with_conn(move |c| {
             verify_session(c, &auth)?;
+            require_github_owner(c,&id,&auth.session.identity.username)?;
             let h = load(c, &id)?;
             let (last, pending, failed) = c.query_row(
                 "SELECT (SELECT received_at FROM github_deliveries WHERE account_id=?1 ORDER BY id DESC LIMIT 1),
@@ -169,7 +171,15 @@ async fn configure(
     input.events.sort_unstable();
     input.events.dedup();
     let account = id.clone();
-    let h = st.db.with_conn(move |c| load(c, &account)).await?;
+    let requester = auth.clone();
+    let h = st
+        .db
+        .with_conn(move |c| {
+            verify_session(c, &requester)?;
+            require_github_owner(c, &account, &requester.session.identity.username)?;
+            load(c, &account)
+        })
+        .await?;
     if input.version != h.version || (h.disabled && input.enabled) {
         return Err(changed());
     }
@@ -233,6 +243,7 @@ async fn configure(
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             verify_session(&tx, &actor)?;
+            require_github_owner(&tx,&account,&actor.session.identity.username)?;
             let current = load(&tx, &account)?;
             if current.version != h.version || current.account_version != h.account_version || current.disabled != h.disabled {
                 return Err(changed());
@@ -653,6 +664,7 @@ async fn events(
     st.db
         .with_conn(move |c| {
             verify_session(c, &auth)?;
+            require_github_owner(c,&id,&auth.session.identity.username)?;
             load(c, &id)?;
             let mut q = c.prepare(
                 "SELECT id,delivery_id,event,status,attempts,received_at,processed_at,error,summary,service_ids
@@ -697,6 +709,7 @@ async fn retry(
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             verify_session(&tx, &auth)?;
+            require_github_owner(&tx,&id,&auth.session.identity.username)?;
             let h = load(&tx, &id)?;
             if !h.enabled || h.disabled {
                 return Err(changed());
@@ -836,6 +849,8 @@ mod tests {
                     "
                 INSERT INTO project_keys(id,kind,label,ciphertext)
                 VALUES('a','github','first','a'),('b','github','second','b'),('app-1','github','app','app');
+                INSERT INTO jobs(kind,target,actor,status)
+                SELECT 'github.account.create',id,'owner321','success' FROM project_keys;
                 INSERT INTO github_account_meta(account_id,auth_kind,app_id,installation_id)
                 VALUES ('app-1','github_app','33',42);
                 INSERT INTO hosts(id,name,hostname,username,auth_type,created_at,updated_at)

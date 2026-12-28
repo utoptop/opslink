@@ -627,6 +627,7 @@ async fn store(
             params![session,actor.username,actor.grant],|r|r.get(0))?;
         if !active{return Err(denied())}
         if find(&tx,&pattern)?!=old{return Err(stale())}
+        if old.is_some(){require_github_owner(&tx,&id,&actor.username)?;}
         editable(&tx,&id)?;
         let collision:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM project_keys WHERE label=? AND id!=?)",
             params![label,id],|r|r.get(0))?;
@@ -745,15 +746,26 @@ fn repo_request(app: bool) -> AppResult<reqwest::RequestBuilder> {
             .query(&[("sort", "pushed")])
     })
 }
+async fn require_source(st:&AppState,auth:&UnlockedAuth,id:&str)->AppResult<()> {
+    let auth=auth.clone();
+    let id=id.to_owned();
+    st.db.with_conn(move|c|{
+        crate::api::control::verify_session(c,&auth)?;
+        require_github_owner(c,&id,&auth.session.identity.username)
+    }).await
+}
+
 pub(super) async fn repositories(
     State(st): State<AppState>,
     auth: UnlockedAuth,
     Query(list): Query<List>,
 ) -> AppResult<Json<Value>> {
+    require_source(&st,&auth,&list.key).await?;
     let key = credential(&st, &list.key, Some("github")).await?;
     let app = list.key.starts_with("app-");
     let req = repo_request(app)?.bearer_auth(key.token.as_str());
     let (value, more) = page_json(req, list.page, PAGE).await?;
+    if !list.key.is_empty() {require_source(&st,&auth,&list.key).await?;}
     let entries = names(if app { &value["repositories"] } else { &value })?;
     if !auth.session.identity.unlocked(&st).await {
         return Err(AppError::VaultLocked);
@@ -794,10 +806,12 @@ pub(super) async fn branches(
     let key = if list.key.is_empty() {
         None
     } else {
+        require_source(&st,&auth,&list.key).await?;
         Some(credential(&st, &list.key, Some("github")).await?)
     };
     let req = api_get(&client()?, &list.repo, "branches", key.as_ref());
     let (value, more) = page_json(req, list.page, PAGE).await?;
+    if !list.key.is_empty() {require_source(&st,&auth,&list.key).await?;}
     let entries = branch_names(&value)?;
     if !auth.session.identity.unlocked(&st).await {
         return Err(AppError::VaultLocked);

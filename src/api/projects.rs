@@ -1,5 +1,6 @@
 //! Vault-backed GitHub releases. Never pass an upstream credential or signed
 //! download URL to the SSH server. Only the pinned release archive crosses SSH.
+use crate::api::workspaces::integrations::{require_github_owner,require_key_github_binding};
 use crate::{
     db::Database,
     error::{AppError, AppResult},
@@ -60,8 +61,9 @@ fn status(code: u16) -> AppError {
     ))
 }
 
-fn history(c: &Connection) -> AppResult<Value> {
+fn history(c: &Connection, user: &str) -> AppResult<Value> {
     let mut keys = crate::api::client_api::github::list_accounts_conn(c)?;
+    keys.retain(|v| v["id"].as_str().is_some_and(|id| require_github_owner(c,id,user).is_ok()));
     for entry in &mut keys {
         entry["kind"] = json!("github");
         entry["oauth"] = json!(entry["auth_kind"] == "oauth");
@@ -78,9 +80,10 @@ fn history(c: &Connection) -> AppResult<Value> {
         })))?.collect::<Result<Vec<_>,_>>()?;
     keys.extend(legacy);
     let github_sso = crate::api::client_api::github::sso_separation_summary(c)?;
-    let releases=c.prepare("SELECT id,project,repo,git_ref,revision,action,manifest,host_id,key_id,actor,created,job,status,report,service_id FROM project_releases WHERE status!='planned' ORDER BY status IN ('unknown','running') DESC, job DESC,created DESC LIMIT 100")?
+    let mut releases=c.prepare("SELECT id,project,repo,git_ref,revision,action,manifest,host_id,key_id,actor,created,job,status,report,service_id FROM project_releases WHERE status!='planned' ORDER BY status IN ('unknown','running') DESC, job DESC,created DESC LIMIT 100")?
    .query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"project":r.get::<_,String>(1)?,"repo":r.get::<_,String>(2)?,"git_ref":r.get::<_,String>(3)?,"revision":r.get::<_,String>(4)?,"action":r.get::<_,String>(5)?,"manifest":r.get::<_,String>(6)?,"host_id":r.get::<_,String>(7)?,"key_id":r.get::<_,Option<String>>(8)?,"actor":r.get::<_,String>(9)?,"created":r.get::<_,i64>(10)?,"job":r.get::<_,Option<i64>>(11)?,"status":r.get::<_,String>(12)?,"report":r.get::<_,String>(13)?,"service_id":r.get::<_,Option<String>>(14)?})))?
    .collect::<Result<Vec<_>,_>>()?;
+    releases.retain(|v|v["key_id"].as_str().is_none_or(|id|require_github_owner(c,id,user).is_ok()));
     Ok(json!({"keys":keys,"releases":releases,"github_sso":github_sso}))
 }
 async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<Json<Value>> {
@@ -89,7 +92,11 @@ async fn overview(State(st): State<AppState>, auth: UnlockedAuth) -> AppResult<J
         &auth.session.identity.username,
     )
     .await;
-    let mut data = st.db.with_conn(history).await?;
+    let requester=auth.clone();
+    let mut data = st.db.with_conn(move|c|{
+        crate::api::control::verify_session(c,&requester)?;
+        history(c,&requester.session.identity.username)
+    }).await?;
     let details = github::overview(&st, &auth).await?;
     data["github_enabled"] = details["enabled"].clone();
     data["github_app"] = details;
@@ -166,6 +173,9 @@ async fn remove_key(
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             crate::api::control::verify_session(&tx, &auth)?;
+            if tx.prepare("SELECT 1 FROM project_keys WHERE id=? AND kind='github'")?.exists([&id])? {
+                require_github_owner(&tx,&id,&auth.session.identity.username)?;
+            }
             editable(&tx, &id)?;
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_services WHERE key_id=?)",
@@ -539,6 +549,32 @@ pub(super) async fn client_preview(
     result["service_id"] = json!(source.service_id);
     Ok(result)
 }
+// Web previews use the private credential. An external service preview in
+// another workspace must also hold a live grant for this particular repository.
+fn source_access(c:&Connection,source:&Source,actor:&str,session:&str)->AppResult<()> {
+    let Some(id)=source.key_id.as_deref() else {return Ok(());};
+    crate::api::client_api::github::require_active_account(c,id)?;
+    if let Some(kid)=session.strip_prefix("client:") {
+        let ws:String=c.query_row("SELECT coalesce(p.workspace_id,'personal') FROM client_keys k
+            LEFT JOIN access_key_profiles p ON p.key_kind='client' AND p.key_id=k.id
+            WHERE k.id=? AND k.owner=? AND k.revoked IS NULL AND k.expires>unixepoch()",
+            params![kid,actor],|r|r.get(0)).optional()?.ok_or_else(stale)?;
+        if ws!="personal" {
+            require_key_github_binding(c,"client",kid,id,false,false)?;
+            let allowlist:String=c.query_row("SELECT g.repo_allowlist_json FROM access_key_github_grants g
+                JOIN client_keys k ON k.id=g.key_id
+                WHERE g.key_kind='client' AND g.key_id=? AND g.account_id=? AND g.allow_read=1
+                AND EXISTS(SELECT 1 FROM json_each(k.scopes) WHERE value='github.read')",
+                params![kid,id],|r|r.get(0)).optional()?.ok_or_else(stale)?;
+            let repos:Vec<String>=serde_json::from_str(&allowlist)?;
+            let (owner,repo)=source.repo.split_once('/').ok_or_else(stale)?;
+            if !crate::api::client_api::github::repo_allowed(&repos,owner,repo) {return Err(stale());}
+            return Ok(());
+        }
+    }
+    require_github_owner(c,id,actor)
+}
+
 async fn make_plan(
     st: AppState,
     source: Source,
@@ -546,10 +582,11 @@ async fn make_plan(
     session: String,
 ) -> AppResult<Json<Value>> {
     source.validate()?;
-    if source.service_id.is_some() {
-        let saved = source.clone();
-        st.db.with_conn(move |c| saved.check_service(c)).await?;
-    }
+    let (saved,principal,proof)=(source.clone(),actor.clone(),session.clone());
+    st.db.with_conn(move |c| {
+        saved.check_service(c)?;
+        source_access(c,&saved,&principal,&proof)
+    }).await?;
     let (stamp, fingerprint) = target(&st.db, &source.host_id).await?;
     let key = if let Some(id) = source.key_id.as_deref() {
         Some(credential(&st, id, Some("github")).await?)
@@ -570,6 +607,7 @@ async fn make_plan(
     st.db.with_conn(move|c|{
   let tx=c.unchecked_transaction()?;
   source.check_service(&tx)?;
+  source_access(&tx,&source,&actor,&session)?;
   if let Some(ref account) = source.key_id {
       crate::api::client_api::github::require_active_account(&tx, account)?;
       if !tx.prepare_cached("SELECT 1 FROM project_keys WHERE id=? AND version=?")?
@@ -587,6 +625,8 @@ async fn make_plan(
 }
 
 struct Release {
+    actor:String,
+    client_context:String,
     id: String,
     project: String,
     source: Source,
@@ -614,11 +654,12 @@ fn claim(
     let mut s=tx.query_row(
   "SELECT project,repo,git_ref,revision,action,manifest,host_id,host_stamp,fingerprint,key_id,key_version,service_id
   FROM project_releases WHERE id=? AND actor=? AND session_hash=? AND status='planned' AND created BETWEEN unixepoch()-600 AND unixepoch()",
-  params![id,actor,session],|r|Ok(Release{id:id.clone(),project:r.get(0)?,source:Source{
+  params![id,actor,session],|r|Ok(Release{actor:actor.to_owned(),client_context:if session.starts_with("client:"){session.to_owned()}else{String::new()},id:id.clone(),project:r.get(0)?,source:Source{
     repo:r.get(1)?,git_ref:r.get(2)?,action:r.get(4)?,manifest:r.get(5)?,host_id:r.get(6)?,key_id:r.get(9)?,service_id:r.get(11)?},
     revision:r.get(3)?,stamp:r.get(7)?,fingerprint:r.get(8)?,version:r.get(10)?,job:0})).optional()?.ok_or_else(stale)?;
     s.source.validate()?;
     s.source.check_service(&tx)?;
+    source_access(&tx,&s.source,actor,session)?;
     if s.source.project() != s.project
         || !revision_ok(&s.revision)
         || Uuid::parse_str(&s.id).is_err()
@@ -691,6 +732,9 @@ async fn review(
 ) -> AppResult<Json<Value>> {
     st.db.with_conn(move |c|{
   let tx=c.unchecked_transaction()?;
+  crate::api::control::verify_session(&tx,&auth)?;
+  let key:Option<String>=tx.query_row("SELECT key_id FROM project_releases WHERE id=?",[&id],|r|r.get(0)).optional()?.ok_or_else(stale)?;
+  if let Some(key)=key {require_github_owner(&tx,&key,&auth.session.identity.username)?;}
   if tx.execute("UPDATE project_releases SET status='reviewed' WHERE status='unknown' AND id=? AND repo=?",params![id,req.confirm])?!=1{return Err(stale())}
   audit(&tx,"project.review",&id,&auth.session.identity.username)?;
   tx.commit()?;
@@ -767,8 +811,10 @@ async fn deploy(
         }
         let source = s.source.clone();
         let version = s.version;
+        let (principal,client_context)=(s.actor.clone(),s.client_context.clone());
         st.db.with_conn(move|c|{
             source.check_service(c)?;
+            source_access(c,&source,&principal,&client_context)?;
             if let Some(ref id)=source.key_id {
                 crate::api::client_api::github::require_active_account(c, id)?;
             }
@@ -1072,7 +1118,7 @@ mod tests {
         let k = credential(&st, &id, Some("github")).await?;
         assert_eq!(k.version, 2);
         assert_eq!(k.token.as_str(), "fixture-private-v2");
-        let snapshot = db.with_conn(history).await?.to_string();
+        let snapshot = db.with_conn(|c|history(c,"owner321")).await?.to_string();
         assert!(!snapshot.contains("fixture-private") && !snapshot.contains("ciphertext"));
         let stored = db
             .with_conn(|c| {
@@ -1108,7 +1154,7 @@ mod tests {
    }).await?;
         reconcile(&db).await?;
         reconcile(&db).await?;
-        let data = db.with_conn(history).await?;
+        let data = db.with_conn(|c|history(c,"alice")).await?;
         assert_eq!(data["releases"].as_array().unwrap().len(), 1);
         assert_eq!(data["releases"][0]["status"], "unknown");
         assert_eq!(outcome(Some(59), false).0, "unknown");

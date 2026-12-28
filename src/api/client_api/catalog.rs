@@ -276,7 +276,8 @@ pub(super) fn required_scope_for_tool(name: &str) -> &'static str {
     }
 }
 fn tool_denied(k: &Key, t: &Tool) -> AppError {
-    if t.1 != "status" && !k.access.tools.is_empty() && !k.access.tools.iter().any(|s| s == t.0) {
+    if k.tool_snapshot.as_ref().is_some_and(|list| !list.iter().any(|name|name==t.0))
+        || (t.1 != "status" && !k.access.tools.is_empty() && !k.access.tools.iter().any(|s| s == t.0)) {
         return AppError::Structured {
             status: StatusCode::FORBIDDEN,
             code: "CLIENT_SCOPE".into(),
@@ -377,7 +378,16 @@ pub(super) fn validate_access(access: &Access, scopes: &[String], direct: bool) 
     }
     Ok(())
 }
+pub(super) fn queues_host_tool(name: &str) -> bool {
+    ALL.iter().any(|t| t.0 == name && t.4)
+}
+pub(super) fn requires_execution(name:&str) -> bool {
+    ALL.iter().any(|t| t.0==name && (t.4 || matches!(t.1,"terminal"|"deploy"|"network")))
+}
 fn visible(k: &Key, t: &Tool) -> bool {
+    if k.tool_snapshot.as_ref().is_some_and(|tools| !tools.iter().any(|name|name==t.0)) {
+        return false;
+    }
     if t.1 != "status" && !k.access.tools.is_empty() && !k.access.tools.iter().any(|s| s == t.0) {
         return false;
     }
@@ -845,6 +855,10 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
     let op = t.0;
     let generation = k.generation;
     let serial = k.serial;
+    if k.workspace_proof.is_some() {
+        let original = k.clone();
+        st.db.with_conn(move |c| iam::workspace_boundary(c,&original,op)).await?;
+    }
     if op == "cloud_accounts_list" {
         let proof = k.workspace_proof.clone();
         let ws_ctx = k.cloud_context();
@@ -890,14 +904,10 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
                 return Err(denied());
             }
             if !target.is_empty() {
-                access_center::verify_runtime_host_workspace(c, &key.profile.workspace_id, &target)?;
+                iam::host(c, &key.owner, &key.profile.workspace_id, &target, requires_execution(op))?;
             }
             if !checked_peer.is_empty() {
-                access_center::verify_runtime_host_workspace(
-                    c,
-                    &key.profile.workspace_id,
-                    &checked_peer,
-                )?;
+                iam::host(c, &key.owner, &key.profile.workspace_id, &checked_peer, false)?;
             }
             audit(
                 c,
@@ -983,7 +993,7 @@ pub(super) async fn dispatch(st: &AppState, k: &Key, name: &str, args: Value) ->
                 } else if t.1 == "status" {
                     current.target_allowed(&tool, &target)
                 } else {
-                    current.permits(op, &target)
+                    current.permits(op, &target) && current.profile.permits_tool_on_host(op,&target)
                 };
                 if !allowed(&current, op)
                     || !target_ok
@@ -1026,7 +1036,9 @@ async fn read(st: &AppState, k: &Key, name: &str, h: &str, args: &Value) -> AppR
         }
         "fleet_status" => {
             let ttl = st.config.monitor_bg_interval_secs * 3;
-            let id = json!(k.visible_hosts).to_string();
+            let visible: Vec<_> = k.visible_hosts.iter()
+                .filter(|host| k.profile.permits_tool_on_host("fleet_status",host)).collect();
+            let id = json!(visible).to_string();
             let mut items=st.db.with_conn(move|c|{
                 let mut q=c.prepare_cached("SELECT h.id,h.name,m.sampled_at,m.cpu_percent,v.ram,v.disk,
                    m.net_rx_bps,m.net_tx_bps,m.container_running,m.container_total,json_extract(m.payload_json,'$.docker_available'),json_extract(m.payload_json,'$.collection_ms'),
@@ -1152,7 +1164,7 @@ async fn read(st: &AppState, k: &Key, name: &str, h: &str, args: &Value) -> AppR
             st.db
                 .with_conn(move |c| {
                     let key = current(c, &kid, generation, serial)?;
-                    if !key.host(&target) || !allowed(&key, tool) {
+                    if !key.host(&target) || !allowed(&key, tool) || !key.profile.permits_tool_on_host(tool,&target) {
                         return Err(denied());
                     }
                     Ok(())

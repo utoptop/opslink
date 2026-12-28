@@ -257,6 +257,8 @@ fn dependencies(c: &Connection, w: &str, p: &Policy, active: &str, group: &str) 
     Ok(!unsafe_graph)
 }
 fn evidence(c: &Connection, w: &str, owner: &str, p: &Policy, t: i64) -> AppResult<Evidence> {
+    super::iam_check(c,w,owner,"policy.manage",None)?;
+    super::iam_check(c,w,owner,"cloud.write",None)?;
     // Pin one legacy key to one workspace policy. Every host must be in its static targets.
     let grant=c.query_row("SELECT k.generation,coalesce(a.serial,0),coalesce(a.version,0)
         FROM client_keys k JOIN users u ON k.owner=u.username JOIN ws_members m ON m.username=k.owner

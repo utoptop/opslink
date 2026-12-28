@@ -27,7 +27,7 @@ const pages: Record<PageId, Page> = {
   },
   ops: { icon: Workflow, zh: '运维中心', en: 'Operations', aliases: '任务 自动化 jobs automation' },
   approvals: { icon: ClipboardCheck, zh: '审批中心', en: 'Approvals', aliases: '批准 提案 计划 review proposal plan' },
-  users: { icon: Users, zh: '账号与安全', en: 'Identity', aliases: '成员 团队 MFA SSO members' },
+  users: { icon: Users, zh: '账号与安全', en: 'Identity', aliases: '成员 团队 组织 权限矩阵 角色 MFA SSO members organization roles security access control' },
   ai_admin: { icon: SlidersHorizontal, zh: 'AI 管理中心', en: 'AI Admin', aliases: '模型 models' },
 };
 

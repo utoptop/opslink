@@ -55,7 +55,7 @@ type InspectPayload = {
   };
   overview: {
     unattended: { configured: boolean; ready: boolean; reason: string | null };
-    host_presets: Record<HostPreset, { tools: string[] }>;
+    host_presets: Record<HostPreset, { tools: string[]; effective_tools?: string[] }>;
     workspaces: { id: string; name: string; kind: string; organization: string }[];
     hosts: {
       id: string;
@@ -78,6 +78,7 @@ type InspectPayload = {
       label: string;
       auth_kind: string;
       github_login: string;
+      visible_in_workspaces?: { workspace_id: string; allow_write: boolean }[];
       status: string;
     }[];
     keys: {
@@ -285,15 +286,16 @@ export function OAuthConsent({
   const scope = data?.client.requested_scope || '';
   const permits = (name: string) => scope === 'mcp:tools' || scope.split(' ').includes(name);
   const canSelectCloud = permits('cloud.read');
-  const githubAccounts = workspaceId === 'personal' && permits('github.read')
-    ? data?.overview.github_accounts || []
+  const githubAccounts = permits('github.read')
+    ? (data?.overview.github_accounts || []).filter((account) =>
+      account.visible_in_workspaces?.some((v) => v.workspace_id === workspaceId) ?? workspaceId === 'personal')
     : [];
-  const hostTools = data?.overview.host_presets?.[hostPreset]?.tools || [];
+  const preset = data?.overview.host_presets?.[hostPreset];
+  const hostTools = preset?.effective_tools ?? preset?.tools ?? [];
   const activeClientKeys = useMemo(
     () => (data?.overview.keys || []).filter((k) => k.kind === 'client' && k.status === 'active'
       && k.host_tags.length === 0
       && (k.authorized_cloud_count === 0 || k.cloud_scope_mode === 'explicit')
-      && (k.workspace_id === 'personal' || !k.authorized_github_count)
       && k.scopes.some((s) => data?.client.requested_scope === 'mcp:tools'
         || data?.client.requested_scope.split(' ').includes(s))),
     [data],
@@ -534,6 +536,7 @@ export function OAuthConsent({
                             <div><dt>{t('工作空间', 'Workspace')}</dt><dd>{existingKey.workspace_name}</dd></div>
                             <div><dt>{t('运行模式', 'Run mode')}</dt><dd>{runLabel(existingKey.run_mode)}</dd></div>
                             <div><dt>{t('授权范围', 'Granted scopes')}</dt><dd><code>{keyScopes.join(', ')}</code></dd></div>
+                            {!!existingKey.effective_tools?.length && <div><dt>{t('工具', 'Tools')}</dt><dd><code>{existingKey.effective_tools.join(', ')}</code></dd></div>}
                             {!!keyHosts?.length && <div><dt>{t('主机', 'Hosts')}</dt><dd>{keyHosts.join(', ')}</dd></div>}
                             {keyClouds.map(({ grant, read, write }) => (
                               <div key={'cloud-' + grant.account_id}>
@@ -735,8 +738,8 @@ export function OAuthConsent({
                         <section>
                           <h2><GitBranch size={16} />{t('GitHub 账户', 'GitHub accounts')} <small>{githubCount} / {githubAccounts.length}</small></h2>
                           <p>{t(
-                            '仅限个人空间。授权包括所选账户可访问的全部仓库。',
-                            'Personal workspace only. Includes every repository the selected accounts can access.',
+                            '授权包括所选账户可访问的全部仓库，读写权限受工作空间限制。',
+                            'Includes every repository the selected accounts can access, subject to workspace permissions.',
                           )}</p>
                           <div className="oc-list">
                             {githubAccounts.map((g) => (
@@ -746,7 +749,8 @@ export function OAuthConsent({
                                 id={g.account_id}
                                 name={g.label}
                                 detail={g.github_login ? '@' + g.github_login : ''}
-                                writable={permits('github.write')}
+                                writable={permits('github.write') && (g.visible_in_workspaces?.some(
+                                  (v) => v.workspace_id === workspaceId && v.allow_write) ?? workspaceId === 'personal')}
                                 grants={githubGrants}
                                 setGrants={setGithubGrants}
                               />

@@ -268,6 +268,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .merge(upload_route)
+        .merge(workspaces::iam::routes())
         .nest("/workspaces", workspaces::routes())
 }
 

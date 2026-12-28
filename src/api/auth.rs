@@ -165,8 +165,45 @@ async fn current(st: &AppState, jar: &CookieJar) -> AppResult<Json<Value>> {
        "site_key":env("OPSLINK_TURNSTILE_SITE_KEY"),"require_totp":env("OPSLINK_REQUIRE_TOTP").as_deref()==Some("true")
     })))
 }
-pub async fn status(State(st): State<AppState>, jar: CookieJar) -> AppResult<Json<Value>> {
-    current(&st, &jar).await
+pub async fn status(
+    State(st): State<AppState>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
+) -> AppResult<Json<Value>> {
+    let data = current(&st, &jar).await?;
+    if data["authenticated"] == true
+        && let Some(cookie) = jar.get(SESSION_COOKIE_NAME)
+        && let Some(ua) = headers
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+    {
+        // Store a coarse display label only. Never store raw request headers.
+        let browser = [
+            ("Edg/", "Edge"),
+            ("Firefox/", "Firefox"),
+            ("Chrome/", "Chrome"),
+            ("Safari/", "Safari"),
+        ]
+        .into_iter()
+        .find_map(|(mark, label)| ua.contains(mark).then_some(label))
+        .unwrap_or("Client");
+        let os = ["Android", "iPhone", "iPad", "Windows", "Macintosh", "Linux"]
+            .into_iter()
+            .find(|s| ua.contains(s))
+            .unwrap_or("Other");
+        let label = format!("{browser} · {os}");
+        let token = hash_session_token(cookie.value());
+        st.db
+            .with_conn(move |c| {
+                c.execute(
+                    "UPDATE iam_devices SET device=? WHERE token=? AND device='Unknown'",
+                    params![label, token],
+                )?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(data)
 }
 pub async fn setup(
     State(st): State<AppState>,
@@ -234,6 +271,7 @@ async fn complete_login(
     password: Zeroizing<String>,
     legacy: Zeroizing<String>,
 ) -> AppResult<(CookieJar, Json<Value>)> {
+    let actor = checked.name.clone();
     let (raw, ttl) = new_login(st, remember).await?;
     {
         let hash = hash_session_token(&raw);
@@ -298,6 +336,7 @@ async fn complete_login(
         .await;
         if let Err(e) = result {
             st.db.delete_session(hash).await?;
+            record_login(st, &actor, false).await?;
             return Err(e);
         }
         // A missing deployment key must not lock the owner out of password login.
@@ -305,6 +344,7 @@ async fn complete_login(
             tracing::warn!("SSO enrollment unavailable. Check sso.key or auth.sso_key");
         }
     }
+    record_login(st, &actor, true).await?;
     wake_login(st, &raw).await?;
     if let Some(old) = jar.get(SESSION_COOKIE_NAME) {
         st.db
