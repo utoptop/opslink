@@ -362,18 +362,19 @@ async fn github_live_private_sandbox() -> AppResult<()> {
     let server = tokio::spawn(async move {
         axum::serve(socket, cli).await.unwrap();
     });
-    let (st, app, cookie) = operation_session().await?;
-    let ciphertext = st
-        .vault
-        .encrypt(key_aad("local-live").as_bytes(), &marker)
-        .await?;
-    st.db
-        .with_conn(move |c| {
-            c.execute("INSERT INTO project_keys(id,kind,label,ciphertext) VALUES('local-live','github','isolated',?)", [ciphertext])?;
-            Ok(())
-        })
-        .await?;
-    let call = |op: &str, params: Value, body: Value| json!({"account_id":"local-live","operation":op,"owner":owner,"repo":name,"params":params,"body":body,"idempotency_key":Uuid::new_v4().to_string()});
+    let (_st, app, cookie) = operation_session().await?;
+    // Use the public account path, including its issuer and creation audit.
+    // Only the local relay understands this random marker.
+    let (status, saved) = admin_post(
+        &app,
+        &cookie,
+        "/api/v1/github/accounts",
+        json!({"label":"Sandbox","token":marker,"verify":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let account = saved["account_id"].as_str().unwrap();
+    let call = |op: &str, params: Value, body: Value| json!({"account_id":account,"operation":op,"owner":owner,"repo":name,"params":params,"body":body,"idempotency_key":Uuid::new_v4().to_string()});
     let meta = plan_post(&app, &cookie, call("repos.get", json!({}), Value::Null)).await;
     assert_eq!(meta["data"]["id"], numeric_id);
     assert_eq!(meta["data"]["private"], true);

@@ -20,11 +20,14 @@ mod accounts;
 mod cloud;
 pub(super) use cloud::client::{
     CloudCallPlan, CloudKeyContext, client_cloud_accounts, client_cloud_accounts_v2,
-    client_cloud_auth, client_workspace_tool_scopes, execute_cloud_call_v2, load_account_for_sealing,
-    prepare_cloud_call_v2, redact_json,
+    client_cloud_auth, client_workspace_tool_scopes, execute_cloud_call_v2,
+    load_account_for_sealing, prepare_cloud_call_v2, redact_json,
 };
 pub(super) use cloud::migrate_legacy_cloudflare_keys;
 pub(crate) mod failover;
+pub(crate) mod iam;
+pub(in crate::api) use iam::iam_check;
+pub(in crate::api) mod integrations;
 mod inventory;
 mod plans;
 mod records;
@@ -33,6 +36,7 @@ fn field<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 pub(crate) use accounts::revoke_held;
 pub use plans::worker;
+pub(in crate::api) use records::append as append_audit;
 pub use records::verify_archive;
 
 type Reply = AppResult<Json<Value>>;
@@ -119,8 +123,28 @@ const SAFE: &[&str] = &[
     "plan.read",
     "plan.create",
 ];
-const ROLES: &[&str] = &["owner", "admin", "operator", "viewer", "auditor"];
+const ROLES: &[&str] = &[
+    "owner",
+    "admin",
+    "operator",
+    "developer",
+    "viewer",
+    "auditor",
+];
 fn permissions(c: &Connection, ws: &str, role: &str) -> AppResult<Vec<String>> {
+    // Before v32 "developer" was an available custom name. Never replace an
+    // existing definition with the broader built-in permissions.
+    if role == "developer"
+        && let Some(raw) = c
+            .query_row(
+                "SELECT permissions FROM ws_roles WHERE ws=? AND name=?",
+                params![ws, role],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        return list(&raw);
+    }
     let allowed: &[&str] = match role {
         "owner" => ALL,
         "admin" => &[
@@ -150,6 +174,15 @@ fn permissions(c: &Connection, ws: &str, role: &str) -> AppResult<Vec<String>> {
             "events.read",
             "cloud.read",
             "github.read",
+        ],
+        "developer" => &[
+            "inventory.read",
+            "monitor.read",
+            "events.read",
+            "github.read",
+            "github.write",
+            "plan.read",
+            "plan.create",
         ],
         "viewer" => &["inventory.read", "monitor.read", "events.read"],
         "auditor" => &["inventory.read", "events.read", "audit.read", "plan.read"],
@@ -197,6 +230,7 @@ impl Access {
 fn machine(c: &Connection, d: &str, source: &str) -> AppResult<String> {
     let kid=c.query_row("SELECT k.id FROM ws_keys k JOIN ws_services s ON k.ws=s.ws AND k.service_id=s.id
  WHERE (k.digest=?1 OR (k.previous=?1 AND k.overlap_until>unixepoch())) AND k.disabled=0 AND k.revoked IS NULL AND s.disabled=0 AND k.expires>unixepoch()",[d],|r|r.get::<_,String>(0)).optional()?.ok_or_else(invalid)?;
+    crate::api::client_api::verify_workspace_issuer(c, &kid, d)?;
     c.execute("UPDATE ws_keys SET last_source=?,last_used=unixepoch() WHERE id=? AND coalesce(last_used,0)<unixepoch()-60",params![source,kid])?;
     Ok(kid)
 }
@@ -269,12 +303,14 @@ impl Limits {
 fn access(c: &Connection, a: &Actor, w: &str) -> AppResult<Access> {
     if let Some(k) = a.name.strip_prefix("machine:") {
         let proof = a.proof.as_deref().ok_or_else(invalid)?;
+        crate::api::client_api::verify_workspace_issuer(c, k, proof)?;
         let row=c.query_row("SELECT k.permissions,k.group_ids,k.host_ids,s.permissions,s.group_ids FROM ws_keys k JOIN ws_services s ON s.ws=k.ws AND s.id=k.service_id
  WHERE k.ws=? AND k.id=? AND k.disabled=0 AND k.revoked IS NULL AND k.expires>unixepoch() AND s.disabled=0
  AND (k.digest=? OR (k.previous=? AND k.overlap_until>unixepoch()))",params![w,k,proof,proof],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional()?.ok_or_else(denied)?;
         let mut permissions = list(&row.0)?;
         let ceiling = list(&row.3)?;
         permissions.retain(|p| ceiling.contains(p) && SAFE.contains(&p.as_str()));
+        iam::service_caps(c, w, &mut permissions)?;
         let groups = list(&row.1)?;
         let upper = list(&row.4)?;
         if groups.is_empty() || !groups.iter().all(|g| upper.contains(g)) {
@@ -288,6 +324,19 @@ fn access(c: &Connection, a: &Actor, w: &str) -> AppResult<Access> {
         });
     }
     let sid = a.session.as_ref().map(|s| &s.token_hash);
+    if iam::managed(c, w)? {
+        if let Some(token) = sid
+            && !c
+                .prepare_cached(
+                    "SELECT 1 FROM identities i JOIN sessions s ON i.token=s.token_hash
+            WHERE i.username=? AND i.token=? AND unixepoch(s.expires_at)>unixepoch()",
+                )?
+                .exists(params![a.name, token])?
+        {
+            return Err(denied());
+        }
+        return Ok(iam::evaluate(c, w, &a.name)?.access);
+    }
     let (role,groups)=c.query_row("SELECT CASE WHEN m.ws='personal' AND u.role!='admin' AND m.role='owner' THEN 'viewer' ELSE m.role END,m.group_ids FROM ws_members m JOIN users u ON u.username=m.username WHERE m.ws=?1 AND m.username=?2 AND m.disabled=0 AND u.disabled=0
  AND (?3 IS NULL OR EXISTS(SELECT 1 FROM identities i JOIN sessions s ON i.token=s.token_hash WHERE i.username=?2 AND i.token=?3 AND unixepoch(s.expires_at)>unixepoch()))",
  params![w,a.name,sid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?.ok_or_else(denied)?;
@@ -380,6 +429,7 @@ pub fn routes() -> Router<AppState> {
         .route("/{id}/plans", get(plans::index).post(plans::propose))
         .route("/{id}/plans/{plan}", post(plans::decide))
         .route("/{id}/bindings", post(plans::bind))
+        .merge(integrations::routes())
         .merge(cloud::routes())
         .merge(failover::routes())
         .merge(plans::workflow::routes())

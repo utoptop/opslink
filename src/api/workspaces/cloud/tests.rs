@@ -1164,7 +1164,9 @@ async fn cross_workspace_reference_sharing_and_isolation() -> AppResult<()> {
             &json!({"account_id": "cf-owned-1", "method": "GET", "path": "/zones"}),
         )?;
         assert!(!read_plan.is_write);
-        assert!(read_plan.delegated);
+        assert!(acc.delegated, "the owner keeps its own service delegation");
+        assert!(!read_plan.delegated, "a share cannot delegate the owner's inventory service");
+        assert_eq!(read_plan.workspace_id, "team-x");
         let write_err = client::prepare_cloud_call(
             c,
             &proof_copy,

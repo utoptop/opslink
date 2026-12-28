@@ -223,6 +223,7 @@ async fn validate(st: &AppState, auth: &UnlockedAuth, req: &Request) -> AppResul
                 (None, None) => Ok(()),
                 (Some(id), Some(v))
                     if infer_auth_kind(&id) == "oauth"
+                        && require_github_owner(c, &id, &auth.session.identity.username).is_ok()
                         && c.prepare_cached(
                             "SELECT 1 FROM project_keys WHERE id=? AND kind='github' AND version=?",
                         )?

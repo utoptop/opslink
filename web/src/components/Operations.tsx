@@ -1,3 +1,7 @@
+import { Directory, type User } from '../iam/Directory'
+import { Organizations, type IamLink } from '../iam/Organizations'
+import { Sessions } from '../iam/Sessions'
+import { Building2 } from 'lucide-react'
 import { FullscreenButton } from './FullscreenButton';
 import { Maintenance } from './Maintenance';
 import { Authenticator, randomSecret } from './Authenticator';
@@ -70,6 +74,9 @@ type Review = {
 type Props = {
   mode: 'users' | 'compose' | 'ops';
   openClients?: boolean;
+  selection?: IamLink;
+  onIAM?: (s:IamLink,open?:boolean)=>void;
+  identityTab?: 'users'|'organizations';
   onOpenAccessCenter?: () => void;
   onOpenApprovals?: () => void;
   onProjects: (hostId: string) => void;
@@ -79,7 +86,7 @@ type Props = {
   selected: string | null;
   refresh: () => void;
 };
-type User = { workspace_only?: boolean; username: string; role: string; disabled: boolean; mfa: boolean };
+
 type Project = { Name: string; Status: string; ConfigFiles: string };
 type Policy = {
   cpu: number;
@@ -447,7 +454,7 @@ export function Operations(props: Props) {
     ['books', BookOpen, zh ? '知识库' : 'Runbooks'],
   ] as const;
   return (
-    <main className="ops">
+    <main className={props.mode==='users'?'ops iam':'ops'}>
       <div className="ops-inner">
         {props.mode === 'users' ? (
           <Users {...props} />
@@ -749,12 +756,13 @@ function Settings({ done, onOpenApprovals }: { done: () => void; onOpenApprovals
   );
 }
 
-function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props) {
+function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter,selection,onIAM,identityTab }: Props) {
   const zh = useI18n().locale === 'zh';
-  const [section, showSection] = useState<'signin' | 'users' | 'policy' | 'proxy'>('signin');
+  const [section, showSection] = useState<'signin' | 'users' | 'organizations' | 'policy' | 'proxy'>(identityTab||'signin');
   const pages = [
     ['signin', Fingerprint, zh ? '登录与恢复' : 'Sign-in & recovery'],
     ['users', MemberIcon, zh ? '团队成员' : 'Members'],
+    ['organizations', Building2, zh ? '组织与权限' : 'Organizations'],
     ['policy', Bot, zh ? 'AI 权限' : 'AI permissions'],
     ['proxy', Network, zh ? '网络代理' : 'Panel Proxy'],
   ] as const;
@@ -823,7 +831,7 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
         body: JSON.stringify({ username: permUser, host_id: hostId, mode }),
       });
       loadPerms((v) => v + 1);
-      setPermMsg('已更新 AI 主机权限并记录审计日志');
+      setPermMsg(zh?'已更新 AI 主机权限并记录审计日志':'AI host permissions updated and audited.');
     } catch (e) {
       setPermMsg(msg(e));
     } finally {
@@ -865,8 +873,9 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
     roleSet(auth.managed ? 'workspace' : 'admin');
   }
   async function mutate(action: string, target = username, confirmed = false) {
+    if(busy) return;
     if (self && repeat !== password) {
-      fail('两次新密码不一致');
+      fail(zh?'两次新密码不一致':'New passwords do not match.');
       return;
     }
     if (!['create', 'reset', 'mfa', 'profile'].includes(action) && !confirmed) {
@@ -908,7 +917,7 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
         return;
       }
       await load();
-      fail('已保存');
+      fail(zh?'已保存':'Saved');
     } catch (e) {
       fail(msg(e));
     } finally {
@@ -917,6 +926,10 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
   }
   return (
     <>
+      <div className="iam-title">
+        <h2>{zh?'账号与安全':'Account & security'}</h2>
+        <p>{zh?'管理登录方式、团队成员及组织内的访问权限。':'Manage sign-in methods, members and organization access.'}</p>
+      </div>
       <nav className="ops-tabs identity-nav" aria-label={zh ? '账号管理' : 'Account settings'}>
         {pages.map(([id, I, label]) => (
           <button
@@ -939,6 +952,7 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
           </button>
         ))}
       </nav>
+      {section==='organizations'&&<Organizations selection={selection} select={onIAM} username={auth.username||''}/>}
       {section === 'signin' && (
         <div className="identity-overview">
           <section className="ops-panel profile-summary">
@@ -963,66 +977,14 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
             </button>
           </section>
           {!self && <SecurityMethods auth={auth} />}
+          {!self&&<Sessions/>}
           {!self && auth.role === 'admin' && <RecoveryCodes mfa={!!own?.mfa} />}
           {!self && error && <p role="alert">{error}</p>}
         </div>
       )}
       {(section === 'users' || self) && (
         <div className={self ? 'identity-edit' : 'ops-split identity-team'}>
-          {!self && (
-            <section className="ops-panel">
-              <h3>成员 · {items.length}</h3>
-              {!items.length && <p>请先设置独立管理员账号。请妥善保管动态码密钥。</p>}
-              {items.map((u) => (
-                <div className="user-row" key={u.username}>
-                  <div className="ops-flex">
-                    <strong>{u.username}</strong>
-                    <span>{u.workspace_only ? '限工作空间' : u.role}</span>
-                    <small>
-                      {u.mfa ? 'TOTP ✓' : '单因素'} · {u.disabled ? '停用' : '启用'}
-                    </small>
-                  </div>
-                  <div className="ops-flex">
-                    {auth.username === u.username && <small>{zh ? '当前账号' : 'You'}</small>}
-                    {u.role !== 'admin' && (
-                      <button
-                        onClick={() => {
-                          reset();
-                          change('mfa');
-                          name(u.username);
-                          generate();
-                        }}
-                      >
-                        扫码绑定 / 更换 TOTP
-                      </button>
-                    )}
-                    {u.role !== 'admin' && (
-                      <>
-                        <button
-                          onClick={() => {
-                            reset();
-                            change('reset');
-                            name(u.username);
-                          }}
-                        >
-                          重置密码
-                        </button>
-                        <button onClick={() => void mutate('revoke', u.username)}>注销会话</button>
-                        <button onClick={() => void mutate(u.disabled ? 'enable' : 'disable', u.username)}>
-                          {u.disabled ? '启用' : '停用'}
-                        </button>
-                        <button onClick={() => void mutate('delete', u.username)}>删除</button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              ))}
-              <p>
-                管理员可解锁凭据库，管理主机、用户及自动化。只读成员查看指标。审批员可以复核 AI
-                提案，无法打开终端。
-              </p>
-            </section>
-          )}
+          {!self&&<Directory items={items} username={auth.username} busy={busy} mutate={(action,target)=>void mutate(action,target)} edit={(action,target)=>{reset();change(action);name(target);if(action==='mfa')generate()}}/>}
           <form
             className="ops-panel"
             onSubmit={(e: FormEvent) => {
@@ -1031,16 +993,10 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
             }}
           >
             <h3>
-              {self
-                ? '管理员安全设置'
-                : mode === 'create'
-                  ? '新增账号'
-                  : mode === 'reset'
-                    ? '重置密码'
-                    : '身份验证器'}
+              {self?(zh?'管理员安全设置':'Administrator profile'):mode==='create'?(zh?'新增账号':'New account'):mode==='reset'?(zh?'重置密码':'Reset password'):(zh?'身份验证器':'Authenticator')}
             </h3>
             <label>
-              {self ? '管理员 ID' : '用户名'}
+              {self ? (zh?'管理员 ID':'Administrator ID') : (zh?'用户名':'Username')}
               <input
                 autoComplete="off"
                 required
@@ -1053,20 +1009,23 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
               />
             </label>
             {mode === 'create' && (
+              <>
               <label>
-                角色
-                <select value={role} disabled={!auth.managed} onChange={(e) => roleSet(e.target.value)}>
-                  <option value="workspace">仅限工作空间 · 需另行加入团队</option>
-                  <option value="viewer">只读成员 · 全平台监控</option>
-                  <option value="approver">审批员</option>
+                {zh?'角色':'Role'}
+                <select value={role} disabled={!auth.managed||busy} onChange={(e) => roleSet(e.target.value)}>
+                  <option value="workspace">{zh?'仅限工作空间 · 需另行加入团队':'Workspace only · requires membership'}</option>
+                  <option value="viewer">{zh?'只读成员 · 全平台监控':'Viewer · platform monitoring'}</option>
+                  <option value="approver">{zh?'审批员':'Approver'}</option>
                 </select>
               </label>
+              <p className="iam-hint">{role==='workspace'?(zh?'仅限已加入的工作空间。创建后请在组织或工作空间内绑定成员。':'No workspace access until a membership is granted.'):role==='approver'?(zh?'可访问全平台监控和审批 AI 提案，无法打开终端。':'Platform monitoring and AI reviews. No terminal access.'):(zh?'可查看全平台监控数据。':'Can view monitoring across the platform.')}</p></>
             )}
+            {(mode==='reset'||mode==='mfa')&&<p className="iam-hint">{zh?'保存后将注销此账号的全部会话，并移除 SSO 绑定。':'Saving ends all sessions and removes SSO links for this account.'}</p>}
             {self && (
               <>
-                <p>修改后当前账号的所有会话会退出。留空新密码可保留现有密码。加密凭据自动迁移。</p>
+                <p>{zh?'修改后当前账号的所有会话会退出。留空新密码可保留现有密码。加密凭据自动迁移。':'All sessions will end. Leave the new password blank to keep the existing password. Encrypted credentials migrate automatically.'}</p>
                 <label>
-                  当前登录密码
+                  {zh?'当前登录密码':'Current password'}
                   <input
                     required
                     type="password"
@@ -1077,13 +1036,13 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
                 </label>
                 {own?.mfa && (
                   <label>
-                    当前动态码
+                    {zh?'当前动态码':'Current code'}
                     <input
                       required
                       value={currentOTP}
                       pattern="[0-9]{6}"
                       inputMode="numeric"
-                      placeholder="请使用登录后新一期的动态码"
+                      placeholder={zh?'请使用登录后新一期的动态码':'Use a new code'}
                       onChange={(e) => oldCode(e.target.value)}
                     />
                   </label>
@@ -1092,10 +1051,10 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
             )}
             {mode !== 'mfa' && (
               <label>
-                {self ? '新登录密码（选填）' : '独立登录密码'}
+                {self?(zh?'新登录密码（选填）':'New password (optional)'):(zh?'独立登录密码':'Sign-in password')}
                 <input
                   autoComplete="new-password"
-                  placeholder="至少 12 位"
+                  placeholder={zh?'至少 12 位':'At least 12 characters'}
                   type="password"
                   required={!self}
                   minLength={12}
@@ -1106,7 +1065,7 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
             )}
             {self && password && (
               <label>
-                确认新密码
+                {zh?'确认新密码':'Confirm new password'}
                 <input
                   required
                   type="password"
@@ -1119,7 +1078,7 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
             {mode !== 'reset' && (
               <>
                 <button type="button" onClick={generate}>
-                  {secret ? '重新生成二维码' : '扫码绑定身份验证器'} · TOTP
+                  {secret?(zh?'重新生成二维码':'Generate another code'):(zh?'扫码绑定身份验证器':'Link authenticator')} · TOTP
                 </button>
                 {secret && <Authenticator name={username} secret={secret} code={code} setCode={otp} />}
               </>
@@ -1130,15 +1089,15 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
                 disabled={
                   busy ||
                   (self && !secret && !password && username === auth.username) ||
-                  (mode === 'create' && auth.require_totp && !secret)
+                  (mode === 'create' && (!auth.managed || (auth.require_totp && !secret)))
                 }
                 className="primary"
                 type="submit"
               >
-                {mode === 'create' ? '创建账号' : '确认保存'}
+                {mode==='create'?(zh?'创建账号':'Create account'):(zh?'确认保存':'Save changes')}
               </button>
-              <button type="button" onClick={reset}>
-                取消
+              <button type="button" disabled={busy} onClick={reset}>
+                {zh?'取消':'Cancel'}
               </button>
             </div>
           </form>
@@ -1193,7 +1152,7 @@ function Users({ auth, hosts, refresh, openClients, onOpenAccessCenter }: Props)
               >
                 <div>
                   <strong>{row.host_name || row.host_id}</strong>
-                  <small style={{ marginLeft: 8 }}>{row.inherited_default ? '默认策略' : '自定义授权'}</small>
+                  <small style={{ marginLeft: 8 }}>{row.inherited_default ? (zh?'默认策略':'Default') : (zh?'自定义授权':'Override')}</small>
                 </div>
                 <select
                   disabled={permBusy}

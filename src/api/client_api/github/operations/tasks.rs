@@ -16,6 +16,8 @@ pub(super) fn check_live(
         |r| r.get(0),
     )?;
     let Some(k) = &origin.key else {
+        let owner = origin.actor.strip_prefix("admin:").ok_or_else(denied)?;
+        require_github_owner(c, id, owner)?;
         return Ok((version, 0, None));
     };
     let write = op.risk != "read";
@@ -34,12 +36,17 @@ pub(super) fn check_live(
         }
     } else {
         let proof = k.workspace_proof.as_ref().ok_or_else(denied)?;
-        let (wk, _, _, read, modify) =
-            crate::api::workspaces::client_workspace_tool_scopes(c, proof)?;
-        if wk != k.key_id || (write && !modify) || (!write && !read) {
+        let live = crate::api::client_api::iam::workspace_key(c, proof)?;
+        if live.id != format!("workspace:{}", k.key_id)
+            || live.generation != k.admission.0
+            || live.profile.run_mode != k.run_mode
+            || !catalog::allowed(&live, &origin.tool)
+            || !live.allows(if write { "github.write" } else { "github.read" })
+        {
             return Err(denied());
         }
     }
+    require_key_github_binding(c, &k.key_kind, &k.key_id, id, write, op.method == "DELETE")?;
     let g = load_key_github_grants(c, &k.key_kind, &k.key_id)?
         .into_iter()
         .find(|g| g.account_id == *id)
@@ -177,6 +184,8 @@ pub(super) async fn history(
 ) -> AppResult<Json<Value>> {
     st.db
         .with_conn(move |c| {
+            control::verify_session(c,&_auth)?;
+            require_github_owner(c,&q.account_id,&_auth.session.identity.username)?;
             let limit = q.limit.unwrap_or(30).clamp(1, 100) as usize;
             let mut stmt = c.prepare(
                 "SELECT id,timestamp,category,host_id,host_name,action,summary,status,details_json
@@ -200,6 +209,8 @@ pub(super) async fn list(
         .db
         .with_conn(move |c| {
             cleanup(c)?;
+            control::verify_session(c,&_auth)?;
+            require_github_owner(c,&q.account_id,&_auth.session.identity.username)?;
             let limit = q.limit.unwrap_or(30).clamp(1, 60) as usize;
             let mut stmt = c.prepare(&format!("SELECT {FIELDS},rowid FROM github_plans WHERE account_id=? AND rowid<? ORDER BY rowid DESC LIMIT ?"))?;
             let mut plans = stmt.query_map(params![q.account_id, q.before.unwrap_or(i64::MAX), limit + 1], |r| Ok((row(r)?, r.get::<_, i64>(15)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -349,9 +360,13 @@ pub(super) async fn decide(
     };
     let reviewer = auth.session.identity.username.clone();
     let pid = id.clone();
+    let requester = auth.clone();
     let (plan, encrypted) = st
         .db
         .with_conn(move |c| {
+            control::verify_session(c,&requester)?;
+            let account:String = c.query_row("SELECT account_id FROM github_plans WHERE id=?", [&pid], |r|r.get(0)).optional()?.ok_or_else(stale)?;
+            require_github_owner(c,&account,&requester.session.identity.username)?;
             cleanup(c)?;
             c.query_row(&format!("SELECT {FIELDS} FROM github_plans WHERE id=? AND digest=? AND status='pending' AND expires_at>unixepoch()"), params![pid, req.digest], row).optional()?.ok_or_else(stale)
         })
@@ -392,6 +407,7 @@ pub(super) async fn decide(
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             control::verify_session(&tx, &auth)?;
+            require_github_owner(&tx,&claim.input.account_id,&auth.session.identity.username)?;
             let job = if state == "running" {
                 claim.verify(&tx)?;
                 if tx.query_row("SELECT EXISTS(SELECT 1 FROM github_plans WHERE resource=? AND status='running')", [resource(&claim.input)], |r| r.get::<_, bool>(0))? {

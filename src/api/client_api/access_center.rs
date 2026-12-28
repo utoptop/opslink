@@ -2,6 +2,9 @@
 //! Single source of truth for Access Keys (`olk_` & legacy `ows_`), per-key run modes
 //! (`unattended` vs `manual`), atomic SSH + cloud delegation, guardrails, and dry-run simulation.
 use super::*;
+use crate::api::workspaces::{
+    iam_check, integrations::{cloud_owner, require_github_binding, require_github_owner, require_key_github_binding},
+};
 use crate::{
     api::workspaces::load_account_for_sealing,
     db::models::HostRecord,
@@ -230,8 +233,8 @@ pub(super) fn load_profile(c: &Connection, key_kind: &str, key_id: &str) -> AppR
         return Ok(KeyProfile::default());
     };
     let host_roles: BTreeMap<String, HostRoleConfig> =
-        serde_json::from_str(&host_roles_raw).unwrap_or_default();
-    let guardrails: Guardrails = serde_json::from_str(&guardrails_raw).unwrap_or_default();
+        serde_json::from_str(&host_roles_raw).map_err(|_| denied())?;
+    let guardrails: Guardrails = serde_json::from_str(&guardrails_raw).map_err(|_| denied())?;
     Ok(KeyProfile {
         has_profile: true,
         workspace_id,
@@ -246,7 +249,7 @@ pub(super) fn load_profile(c: &Connection, key_kind: &str, key_id: &str) -> AppR
 
 impl KeyProfile {
     pub(super) fn permits_tool_on_host(&self, tool: &str, host_id: &str) -> bool {
-        if matches!(tool, "request_wait" | "request_status" | "hosts_list" | "fleet_status") {
+        if matches!(tool, "request_wait" | "request_status" | "hosts_list") {
             return true;
         }
         let Some(role) = self.host_roles.get(host_id) else {
@@ -409,7 +412,7 @@ pub(super) fn verify_admin_workspace_manage(c: &Connection, username: &str, work
             details: json!({"workspace_id": workspace_id}),
         });
     }
-    Ok(())
+    iam_check(c, workspace_id, username, "keys.manage", None)
 }
 
 fn verify_host_in_workspace(c: &Connection, workspace_id: &str, host_id: &str) -> AppResult<()> {
@@ -895,6 +898,7 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
             let mut ws_name_map: HashMap<String, String> = HashMap::new();
             let mut workspaces = Vec::new();
             for (wid, wname, wkind, worg) in &ws_rows {
+                if verify_admin_workspace_manage(c,&owner,wid).is_err() { continue; }
                 ws_name_map.insert(wid.clone(), wname.clone());
                 let mut g_stmt = c.prepare(
                     "SELECT id, name, project, environment FROM ws_groups WHERE ws=? ORDER BY id!='default', name",
@@ -979,6 +983,9 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
                 ws_groups
                     .entry("personal".into())
                     .or_insert_with(|| "default".into());
+                ws_groups.retain(|ws,_| ws_name_map.contains_key(ws)
+                    && iam_check(c,ws,&owner,"inventory.read",Some(&rec.id)).is_ok());
+                if ws_groups.is_empty() { continue; }
                 let ws_ids: Vec<String> = ws_groups.keys().cloned().collect();
                 let fp_status = if fp.is_some() {
                     "verified"
@@ -1018,7 +1025,8 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
                 ))
             })? {
                 let (ows, aid, tws, tgid, aw) = row?;
-                if ws_name_map.contains_key(&tws) {
+                if ws_name_map.contains_key(&tws) && iam_check(c,&tws,&owner,"cloud.read",None).is_ok() {
+                    let aw = aw && iam_check(c,&tws,&owner,"cloud.write",None).is_ok();
                     shares_by_acct.entry((ows, aid)).or_default().push(json!({
                         "workspace_id": tws,
                         "shared": true,
@@ -1056,11 +1064,12 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
             })? {
                 let (ows, aid, gid, name, provider, region, paid, enabled, status, last_sync, count, legacy_del) = row?;
                 let mut visible = Vec::new();
-                if ws_name_map.contains_key(&ows) {
+                if ws_name_map.contains_key(&ows) && (ows!="personal" || cloud_owner(c,&aid,&owner)?)
+                    && iam_check(c,&ows,&owner,"cloud.read",None).is_ok() {
                     visible.push(json!({
                         "workspace_id": ows,
                         "shared": false,
-                        "allow_write": true,
+                        "allow_write": iam_check(c,&ows,&owner,"cloud.write",None).is_ok(),
                         "group_id": gid,
                     }));
                     *cloud_ws_count.entry(ows.clone()).or_default() += 1;
@@ -1093,7 +1102,22 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
                 }));
             }
 
-            let github_accounts = github::list_bound_accounts_conn(c)?;
+            let mut github_accounts = github::list_bound_accounts_conn(c)?;
+            for account in &mut github_accounts {
+                let id = account["account_id"].as_str().ok_or_else(denied)?;
+                let mut visible = Vec::new();
+                for ws in ws_name_map.keys() {
+                    if (ws=="personal" && require_github_owner(c,id,&owner).is_err())
+                        || iam_check(c,ws,&owner,"github.read",None).is_err()
+                        || require_github_binding(c,ws,id,false,false).is_err() {continue;}
+                    let write = iam_check(c,ws,&owner,"github.write",None).is_ok()
+                        && require_github_binding(c,ws,id,true,false).is_ok();
+                    visible.push(json!({"workspace_id":ws,"allow_write":write,
+                        "allow_delete":write && require_github_binding(c,ws,id,true,true).is_ok()}));
+                }
+                account["visible_in_workspaces"]=json!(visible);
+            }
+            github_accounts.retain(|a|a["visible_in_workspaces"].as_array().is_some_and(|v|!v.is_empty()));
             let github_sso = github::sso_separation_summary(c)?;
             let (oauth_summary, oauth_key_map) = super::oauth::load_oauth_summary_conn(c, &owner)?;
 
@@ -1153,6 +1177,7 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
                 access::normalize_tools(&mut tools);
                 let actions: Value = serde_json::from_str(&actions_raw).unwrap_or_else(|_| json!({}));
                 let profile = load_profile(c, "client", &id)?;
+                if !ws_name_map.contains_key(&profile.workspace_id) { continue; }
 
                 // Load SSH grants + result grants for this key
                 let mut ssh_map: HashMap<String, (String, bool)> = HashMap::new();
@@ -1280,6 +1305,7 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
                 };
 
                 let preview = Key {
+                    tool_snapshot: Some(iam::snapshot(c,"client",&id)?),
                     scopes: scopes.clone(),
                     access: Access {
                         tools: tools.clone(),
@@ -1391,6 +1417,7 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
                 expires, perms_raw, groups_raw, hosts_raw, last_used, version, overlap_until,
             ) in wk_rows
             {
+                if !ws_name_map.contains_key(&ws) { continue; }
                 let ws_perms: Vec<String> = serde_json::from_str(&perms_raw).unwrap_or_default();
                 let ws_groups: Vec<String> = serde_json::from_str(&groups_raw).unwrap_or_default();
                 let host_ids: Vec<String> = serde_json::from_str(&hosts_raw).unwrap_or_default();
@@ -1448,6 +1475,7 @@ pub(super) async fn overview_value(st: &AppState, auth: UnlockedAuth) -> AppResu
                     scopes.push("github.write".into());
                 }
                 let preview = Key {
+                    tool_snapshot: Some(iam::snapshot(c,"workspace",&id)?),
                     workspace_proof: Some("preview".into()),
                     scopes: scopes.clone(),
                     ..Key::default()
@@ -1817,9 +1845,9 @@ pub(super) async fn save_client_key_with_consent(
     let owner_check = owner.clone();
     let host_ids_check = req.host_ids.clone();
     let cloud_check = normalized_cloud_in.clone();
-    let github_ids_check: Vec<String> = normalized_github_in
+    let github_ids_check: Vec<_> = normalized_github_in
         .iter()
-        .map(|(aid, ..)| aid.clone())
+        .map(|(aid, _, _, write, delete, _)| (aid.clone(), *write, delete != "deny"))
         .collect();
     let confirm_map: HashMap<String, (String, String)> = req
         .confirm_fingerprints
@@ -1902,6 +1930,9 @@ pub(super) async fn save_client_key_with_consent(
             let mut cloud_entries = Vec::new();
             for (aid, preset, allow_read, allow_write, allow_delete) in cloud_check {
                 let acct = load_account_for_sealing(c, &ws_id, &aid)?;
+                if ws_id=="personal" && acct.owner_ws=="personal" && !cloud_owner(c,&aid,&owner_check)? {
+                    return Err(denied());
+                }
                 if allow_write && acct.shared_allow_write == Some(false) {
                     return Err(AppError::Structured {
                         status: StatusCode::FORBIDDEN,
@@ -1915,8 +1946,10 @@ pub(super) async fn save_client_key_with_consent(
                 }
                 cloud_entries.push((acct, preset, allow_read, allow_write, allow_delete));
             }
-            for gid in &github_ids_check {
+            for (gid,write,delete) in &github_ids_check {
                 github::require_active_account(c, gid)?;
+                if ws_id=="personal" {require_github_owner(c,gid,&owner_check)?;}
+                require_github_binding(c,&ws_id,gid,*write,*delete)?;
                 let exists: bool = c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='github')",
                     [gid],
@@ -2055,8 +2088,7 @@ pub(super) async fn save_client_key_with_consent(
     let kid_tx = key_id.clone();
     let owner_tx = owner.clone();
     let run_mode_out = req.run_mode.clone();
-    let scopes_for_out = scopes.clone();
-    let tools_for_out = access_obj.tools.clone();
+    let next_policy = Key { scopes: scopes.clone(), access: access_obj.clone(), ..Key::default() };
     let ssh_grants_count = prepared_hosts.len();
     let cloud_grants_count = prepared_clouds
         .iter()
@@ -2067,7 +2099,7 @@ pub(super) async fn save_client_key_with_consent(
         .filter(|g| g.sealed.is_some())
         .count();
 
-    let new_version = st
+    let (new_version, saved_tools) = st
         .db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
@@ -2082,6 +2114,18 @@ pub(super) async fn save_client_key_with_consent(
                 return Err(unauthorized());
             }
 
+            verify_admin_workspace_manage(&tx,&owner_tx,&req.workspace_id)?;
+            for scope in &scopes {
+                if is_cloud_scope(scope) || is_github_scope(scope) {
+                    iam_check(&tx,&req.workspace_id,&owner_tx,scope,None)?;
+                }
+            }
+            for hid in &req.host_ids {
+                let role=normalized_host_roles.get(hid).ok_or_else(denied)?;
+                let execute=host_role_tools(role).iter().any(|op|catalog::requires_execution(op));
+                iam::host(&tx,&owner_tx,&req.workspace_id,hid,execute)?;
+            }
+            let mut prior = None;
             // Apply any batch-confirmed TOFU fingerprints inside the same transaction
             let now_rfc = chrono::Utc::now().to_rfc3339();
             for (hid, (algo, fp)) in &confirm_map {
@@ -2139,6 +2183,8 @@ pub(super) async fn save_client_key_with_consent(
                 access_obj.serial = cur.access.serial;
                 access_obj.disabled = cur.access.disabled;
                 access_obj.version = cur.access.version + 1;
+                verify_admin_workspace_manage(&tx,&owner_tx,&cur.profile.workspace_id)?;
+                prior = Some(cur);
                 access_obj.save(&tx, &kid_tx)?;
                 tx.execute("DELETE FROM client_previous WHERE key_id=?", [&kid_tx])?;
                 // Updating generation automatically triggers cleanup of old client_ssh_grants.
@@ -2229,6 +2275,13 @@ pub(super) async fn save_client_key_with_consent(
                 [&kid_tx],
             )?;
             for pc in prepared_clouds {
+                let live=load_account_for_sealing(&tx,&req.workspace_id,&pc.account_id)?;
+                if req.workspace_id=="personal" && live.owner_ws=="personal" && !cloud_owner(&tx,&pc.account_id,&owner_tx)? {
+                    return Err(denied());
+                }
+                if live.owner_ws!=pc.owner_ws || (pc.allow_write && live.shared_allow_write==Some(false)) {
+                    return Err(denied());
+                }
                 let (gen_id, epoch, binding, sealed) = match pc.sealed {
                     Some(s) => (Some(s.generation), Some(s.epoch), Some(s.binding), Some(s.sealed)),
                     None => (None, None, None, None),
@@ -2258,6 +2311,8 @@ pub(super) async fn save_client_key_with_consent(
                 [&kid_tx],
             )?;
             for pg in prepared_githubs {
+                github::require_active_account(&tx,&pg.account_id)?;
+                require_key_github_binding(&tx,"client",&kid_tx,&pg.account_id,pg.allow_write,pg.allow_delete!="deny")?;
                 let (gen_id, epoch, binding, sealed) = match pg.sealed {
                     Some(s) => (Some(s.generation), Some(s.epoch), Some(s.binding), Some(s.sealed)),
                     None => (None, None, None, None),
@@ -2281,32 +2336,25 @@ pub(super) async fn save_client_key_with_consent(
                 )?;
             }
 
+            let saved_tools=iam::capture(&tx,&kid_tx,&next_policy,prior)?;
             if let Some(consent) = consent {
                 consent.save(&tx, &kid_tx)?;
             }
             tx.commit()?;
-            Ok(next_ver)
+            Ok((next_ver,saved_tools))
         })
         .await?;
 
     st.unattended.revoke(&key_id).await;
     actions::notify();
 
-    let eff_preview = Key {
-        scopes: scopes_for_out,
-        access: Access {
-            tools: tools_for_out,
-            ..Access::default()
-        },
-        ..Key::default()
-    };
     let mut resp = json!({
         "ok": true,
         "kind": "client",
         "id": key_id,
         "version": new_version,
         "run_mode": run_mode_out,
-        "effective_tools": catalog::effective_tools(&eff_preview),
+        "effective_tools": saved_tools,
         "ssh_grants_count": ssh_grants_count,
         "cloud_grants_count": cloud_grants_count,
         "github_grants_count": github_grants_count,
@@ -2376,9 +2424,9 @@ async fn save_workspace_key(
     let owner_r = owner.clone();
     let ver_check = req.version;
     let cloud_check = normalized_cloud_in.clone();
-    let github_ids_check: Vec<String> = normalized_github_in
+    let github_ids_check: Vec<_> = normalized_github_in
         .iter()
-        .map(|(aid, ..)| aid.clone())
+        .map(|(aid, _, _, write, delete, _)| (aid.clone(), *write, delete != "deny"))
         .collect();
 
     let (ws_id, service_id, cur_ver, cur_perms, cur_groups, cloud_to_seal) = st
@@ -2401,6 +2449,9 @@ async fn save_workspace_key(
             let mut cloud_entries = Vec::new();
             for (aid, preset, allow_read, allow_write, allow_delete) in cloud_check {
                 let acct = load_account_for_sealing(c, &ws, &aid)?;
+                if ws=="personal" && acct.owner_ws=="personal" && !cloud_owner(c,&aid,&owner_r)? {
+                    return Err(denied());
+                }
                 if allow_write && acct.shared_allow_write == Some(false) {
                     return Err(AppError::Structured {
                         status: StatusCode::FORBIDDEN,
@@ -2414,8 +2465,10 @@ async fn save_workspace_key(
                 }
                 cloud_entries.push((acct, preset, allow_read, allow_write, allow_delete));
             }
-            for gid in &github_ids_check {
+            for (gid,write,delete) in &github_ids_check {
                 github::require_active_account(c, gid)?;
+                if ws=="personal" {require_github_owner(c,gid,&owner_r)?;}
+                require_github_binding(c,&ws,gid,*write,*delete)?;
                 let exists: bool = c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM project_keys WHERE id=? AND kind='github')",
                     [gid],
@@ -2539,7 +2592,7 @@ async fn save_workspace_key(
         next_perms.remove("github.write");
     }
     if next_perms.is_empty() {
-        next_perms.insert("inventory.read".into());
+        return Err(bad("A workspace key needs an explicit permission"));
     }
     let next_perms_vec: Vec<String> = next_perms.into_iter().collect();
     let next_groups = if req.workspace_group_ids.is_empty() {
@@ -2564,30 +2617,31 @@ async fn save_workspace_key(
         .db
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
-            // Ensure service ceiling permits updated cloud scopes
-            let svc_perms_raw: String = tx.query_row(
-                "SELECT permissions FROM ws_services WHERE ws=? AND id=?",
-                params![ws_tx, service_id],
-                |r| r.get(0),
-            )?;
-            let mut svc_perms: BTreeSet<String> =
-                serde_json::from_str(&svc_perms_raw).unwrap_or_default();
-            let mut svc_changed = false;
-            for p in &next_perms_vec {
-                if matches!(
-                    p.as_str(),
-                    "cloud.read" | "cloud.write" | "github.read" | "github.write"
-                ) && svc_perms.insert(p.clone())
-                {
-                    svc_changed = true;
+            crate::api::control::verify_session(&tx,&auth)?;
+            verify_admin_workspace_manage(&tx,&owner,&ws_tx)?;
+            if ws_tx!=req.workspace_id {return Err(denied());}
+            // Validate against the existing service ceiling. Editing a key
+            // must never grant additional permissions to its service account.
+            let (permissions,groups):(String,String)=tx.query_row(
+                "SELECT permissions,group_ids FROM ws_services WHERE ws=? AND id=? AND disabled=0",
+                params![ws_tx,service_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(denied)?;
+            let cap:BTreeSet<String>=serde_json::from_str(&permissions).map_err(|_|denied())?;
+            let allowed_groups:BTreeSet<String>=serde_json::from_str(&groups).map_err(|_|denied())?;
+            if next_perms_vec.iter().any(|p|!cap.contains(p)) || next_groups.is_empty()
+                || next_groups.iter().any(|g|!allowed_groups.contains(g))
+                || (req.host_ids.is_empty() && next_perms_vec.iter().any(|p|p=="plan.create")) {
+                return Err(denied());
+            }
+            for perm in &next_perms_vec {
+                if is_cloud_scope(perm) || is_github_scope(perm) {
+                    iam_check(&tx,&ws_tx,&owner,perm,None)?;
                 }
             }
-            if svc_changed {
-                let svc_vec: Vec<String> = svc_perms.into_iter().collect();
-                tx.execute(
-                    "UPDATE ws_services SET permissions=? WHERE ws=? AND id=?",
-                    params![json!(svc_vec).to_string(), ws_tx, service_id],
-                )?;
+            for hid in &req.host_ids {
+                iam::host(&tx,&owner,&ws_tx,hid,next_perms_vec.iter().any(|p|p=="plan.create"))?;
+                let group:String=tx.query_row("SELECT group_id FROM ws_resources WHERE ws=? AND kind='host' AND external_id=?",
+                        params![ws_tx,hid], |r|r.get(0)).optional()?.ok_or_else(denied)?;
+                if !next_groups.contains(&group) {return Err(denied());}
             }
             let expires_expr = req
                 .days
@@ -2629,6 +2683,13 @@ async fn save_workspace_key(
                 [&kid_tx],
             )?;
             for pc in prepared_clouds {
+                let live=load_account_for_sealing(&tx,&ws_tx,&pc.account_id)?;
+                if ws_tx=="personal" && live.owner_ws=="personal" && !cloud_owner(&tx,&pc.account_id,&owner)? {
+                    return Err(denied());
+                }
+                if live.owner_ws!=pc.owner_ws || (pc.allow_write && live.shared_allow_write==Some(false)) {
+                    return Err(denied());
+                }
                 let (gen_id, epoch, binding, sealed) = match pc.sealed {
                     Some(s) => (Some(s.generation), Some(s.epoch), Some(s.binding), Some(s.sealed)),
                     None => (None, None, None, None),
@@ -2656,6 +2717,9 @@ async fn save_workspace_key(
                 [&kid_tx],
             )?;
             for pg in prepared_githubs {
+                github::require_active_account(&tx,&pg.account_id)?;
+                if ws_tx=="personal" {require_github_owner(&tx,&pg.account_id,&owner)?;}
+                require_key_github_binding(&tx,"workspace",&kid_tx,&pg.account_id,pg.allow_write,pg.allow_delete!="deny")?;
                 let (gen_id, epoch, binding, sealed) = match pg.sealed {
                     Some(s) => (Some(s.generation), Some(s.epoch), Some(s.binding), Some(s.sealed)),
                     None => (None, None, None, None),
@@ -2836,7 +2900,11 @@ async fn key_action(
                     .db
                     .with_conn(move |c| {
                         let tx = c.unchecked_transaction()?;
+                        crate::api::control::verify_session(&tx, &auth)?;
                         let cur = load(&tx, &kid, true).map_err(|_| denied())?;
+                        if cur.profile.has_profile {
+                            verify_admin_workspace_manage(&tx, &owner, &cur.profile.workspace_id)?;
+                        }
                         if cur.owner != owner || cur.access.disabled {
                             return Err(denied());
                         }
@@ -2919,6 +2987,7 @@ async fn key_action(
                     .db
                     .with_conn(move |c| {
                         let tx = c.unchecked_transaction()?;
+                        crate::api::control::verify_session(&tx, &auth)?;
                         let cur = load(&tx, &kid, true).map_err(|_| denied())?;
                         if cur.owner != owner {
                             return Err(denied());
@@ -2929,8 +2998,13 @@ async fn key_action(
                         let mut a = cur.access.clone();
                         tx.execute("DELETE FROM client_previous WHERE key_id=?", [&kid])?;
                         if act == "disable" {
+                            // A later re-enable must not resurrect an admitted old request.
+                            a.serial += 1;
                             a.disabled = true;
                         } else if act == "enable" {
+                            if cur.profile.has_profile {
+                                verify_admin_workspace_manage(&tx, &owner, &cur.profile.workspace_id)?;
+                            }
                             a.disabled = false;
                         }
                         a.version += 1;
@@ -2957,6 +3031,7 @@ async fn key_action(
                 st.db
                     .with_conn(move |c| {
                         let tx = c.unchecked_transaction()?;
+                        crate::api::control::verify_session(&tx, &auth)?;
                         if tx.execute(
                             "UPDATE client_keys SET revoked=unixepoch() WHERE owner=? AND id=? AND revoked IS NULL",
                             params![owner, kid],
@@ -2978,6 +3053,7 @@ async fn key_action(
                 st.db
                     .with_conn(move |c| {
                         let tx = c.unchecked_transaction()?;
+                        crate::api::control::verify_session(&tx, &auth)?;
                         if tx.execute(
                             "UPDATE client_keys SET revoked=coalesce(revoked,unixepoch()), name='[deleted]', \
                              hint='', digest='deleted:'||id, scopes='[]', direct=0, generation=generation+1 \
@@ -3029,6 +3105,7 @@ async fn key_action(
             .db
             .with_conn(move |c| {
                 let tx = c.unchecked_transaction()?;
+                crate::api::control::verify_session(&tx, &auth)?;
                 let ws: String = tx
                     .query_row("SELECT ws FROM ws_keys WHERE id=?", [&kid], |r| r.get(0))
                     .optional()?
@@ -3059,6 +3136,8 @@ async fn key_action(
                         {
                             return Err(denied());
                         }
+                        iam::bind_workspace_issuer(&tx, &ws, &kid, &owner)?;
+                        crate::api::workspaces::append_audit(&tx, &owner, &ws, "key.rotate", &kid, "ok")?;
                         res["token"] = json!(raw);
                     }
                     "end_overlap" => {
@@ -3078,11 +3157,11 @@ async fn key_action(
                         }
                     }
                     "delete" => {
-                        tx.execute(
+                        if tx.execute(
                             "UPDATE ws_keys SET revoked=coalesce(revoked,unixepoch()), disabled=1, previous=NULL, overlap_until=NULL, version=version+1 \
                              WHERE ws=?1 AND id=?2 AND NOT EXISTS(SELECT 1 FROM ws_plans WHERE ws=?1 AND actor='machine:'||?2 AND status='running')",
                             params![ws, kid],
-                        )?;
+                        )? != 1 { return Err(stale()); }
                         if tx.execute("DELETE FROM ws_keys WHERE ws=? AND id=?", params![ws, kid])?
                             != 1
                         {
@@ -3539,7 +3618,7 @@ fn evaluate_dry_run(
                 has_profile: profile.has_profile,
             }
         } else {
-            let k = match load(c, kid, true) {
+            let mut k = match load(c, kid, true) {
                 Ok(k) if k.owner == owner => k,
                 _ => {
                     push_check(&mut checks, "key_status", false, "密钥不存在、已撤销或已过期".into());
@@ -3608,7 +3687,9 @@ fn evaluate_dry_run(
                 let (aid, ar, aw, ad, repos, has_s) = r?;
                 gg_map.insert(aid, (ar, aw, ad, repos, has_s && unattended_ready));
             }
-            let visible_hosts = k.access.visible_hosts(c, &k.hosts)?;
+            k.visible_hosts = k.access.visible_hosts(c, &k.hosts)?;
+            iam::check_client(c, &mut k)?;
+            let visible_hosts = k.visible_hosts;
             SimState {
                 key_kind: "client".into(),
                 key_id: kid.into(),
@@ -3652,6 +3733,7 @@ fn evaluate_dry_run(
         return Ok(deny_reply("NOT_FOUND", format!("未知工具: {tool}"), None, None, checks));
     }
     let sim_key = Key {
+        tool_snapshot: if sim.is_draft {None} else {Some(iam::snapshot(c,&sim.key_kind,&sim.key_id)?)},
         id: sim.key_id.clone(),
         workspace_proof: (sim.key_kind == "workspace").then(|| "sim".into()),
         scopes: sim.scopes.clone(),
@@ -3723,6 +3805,9 @@ fn evaluate_dry_run(
             }
         };
 
+        if sim.workspace_id=="personal" && acct.owner_ws=="personal" && !cloud_owner(c,aid,owner)? {
+            return Ok(deny_reply("CLIENT_SCOPE", "无权访问此云账户".into(), None, None, checks));
+        }
         let grant = if sim.cloud_scope_mode == "explicit" {
             match sim.cloud_grants.get(aid) {
                 Some(g) => Some(g.clone()),
@@ -3768,8 +3853,8 @@ fn evaluate_dry_run(
                     .iter()
                     .any(|p| rpc_action.starts_with(p)));
 
-        let can_read = grant.as_ref().map_or(sim_key.allows("cloud.read"), |g| g.0);
-        let can_write = grant.as_ref().map_or(sim_key.allows("cloud.write"), |g| g.1)
+        let can_read = sim_key.allows("cloud.read") && grant.as_ref().is_none_or(|g| g.0);
+        let can_write = sim_key.allows("cloud.write") && grant.as_ref().is_none_or(|g| g.1)
             && acct.shared_allow_write.unwrap_or(true);
         if is_write && !can_write {
             let msg = if acct.shared_allow_write == Some(false) {
@@ -3979,12 +4064,19 @@ fn evaluate_dry_run(
         } else {
             "GET".into()
         };
-        if github::operations::preview_target(c, tool, &aid, &method, &req.arguments, repos).is_err() {
+        let write = !matches!(method.as_str(), "GET" | "HEAD");
+        let binding = if sim.is_draft {
+            require_github_binding(c,&sim.workspace_id,&aid,write,method=="DELETE")
+        } else {
+            require_key_github_binding(c,&sim.key_kind,&sim.key_id,&aid,write,method=="DELETE")
+        };
+        if binding.is_err() || (sim.workspace_id=="personal" && require_github_owner(c,&aid,owner).is_err())
+            || github::operations::preview_target(c, tool, &aid, &method, &req.arguments, repos).is_err() {
             let msg = "GitHub 目标不在授权范围内、账户不可用或请求参数无效".to_owned();
             push_check(&mut checks, "github_target", false, msg.clone());
             return Ok(deny_reply("GITHUB_POLICY", msg, None, None, checks));
         }
-        let is_write = !matches!(method.as_str(), "GET" | "HEAD");
+        let is_write = write;
         let is_delete = method == "DELETE";
         if is_write && (!sim_key.allows("github.write") || !*allow_write) {
             let msg = format!("此密钥或账户 '{aid}' 缺少写入权限 (github.write)，拒绝 {method} 请求");
@@ -4869,13 +4961,7 @@ mod tests {
         assert!(keys_arr.iter().any(|k| k["kind"] == "workspace" && k["id"] == "legacy-wk"));
 
         // Edit legacy ows_ key via Access Center -> grant cf-p read_write, verify MCP immediately refreshes!
-        let (s4, _, upd_ws) = http_json(
-            &app,
-            Method::PUT,
-            "/api/v1/access-center/keys/workspace/legacy-wk",
-            Some(&cookie),
-            None,
-            Some(json!({
+        let upgrade=json!({
                 "version": 1,
                 "name": "Legacy OWS Upgraded",
                 "note": "Upgraded in 3.1.0",
@@ -4885,7 +4971,23 @@ mod tests {
                     {"account_id": "cf-p", "permission_preset": "delete_approval"}
                 ],
                 "guardrails": {"delete_cloud": "approval", "force_container": "approval", "dangerous_shell": "approval"}
-            })),
+            });
+        let (refused,_,_) = http_json(&app, Method::PUT,
+            "/api/v1/access-center/keys/workspace/legacy-wk",Some(&cookie),None,Some(upgrade.clone())).await;
+        assert_eq!(refused,StatusCode::FORBIDDEN);
+        st.db.with_conn(|c| {
+            // Only an explicit service change may raise the key's ceiling.
+            assert_eq!(c.execute(r#"UPDATE ws_services SET permissions='["cloud.read","cloud.write"]'
+                WHERE id='svc-l' AND permissions='["cloud.read"]'"#,[])?,1);
+            Ok(())
+        }).await?;
+        let (s4, _, upd_ws) = http_json(
+            &app,
+            Method::PUT,
+            "/api/v1/access-center/keys/workspace/legacy-wk",
+            Some(&cookie),
+            None,
+            Some(upgrade),
         )
         .await;
         assert_eq!(s4, StatusCode::OK, "{upd_ws}");

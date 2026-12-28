@@ -453,6 +453,37 @@ test.describe('OpsLink Access Center', () => {
     });
   });
 
+  test('service identities link to scoped keys and GitHub grants honor binding ceilings', async ({ page }) => {
+    await installMocks(page);
+    const github = { auth_kind: 'pat', scopes: [], orgs: [], status: 'verified' };
+    await page.route('**/api/v1/access-center/overview', route => route.fulfill({ json: {
+      ...buildOverview(),
+      github_accounts: [
+        { ...github, id: 'hidden', account_id: 'hidden', label: 'Other tenant', visible_in_workspaces: [] },
+        { ...github, id: 'bound', account_id: 'bound', label: 'Team A Reader',
+          visible_in_workspaces: [{ workspace_id: 'ws-team-a', allow_write: false, allow_delete: false }] },
+      ],
+    }}));
+    await page.goto('/');
+    await page.locator('.rail nav').getByRole('button', { name: '授权中心' }).click();
+    await page.getByRole('tab', { name: '服务账户' }).click();
+    await page.getByLabel('服务账户工作空间').selectOption('ws-team-a');
+    await expect(page.locator('.iam-services')).toContainText('Default Service');
+    await page.locator('.iam-services').getByRole('button', { name: /Team A CI Key/ }).click();
+    const editor = page.locator('.ac-col--editor');
+    await expect(editor.getByLabel('密钥名称')).toHaveValue('Team A CI Key');
+    await editor.getByRole('tab', { name: /资源权限/ }).click();
+    await editor.getByRole('tab', { name: /GitHub/ }).click();
+    await expect(editor).not.toContainText('Other tenant');
+    await editor.getByRole('checkbox', { name: /Team A Reader/ }).check();
+    const preset = editor.getByLabel('GitHub 账户 Team A Reader 权限预设');
+    await expect(preset.locator('option[value=read_write]')).toBeDisabled();
+    await expect(preset.locator('option[value=delete_approval]')).toBeDisabled();
+    await preset.selectOption('custom');
+    await expect(editor.getByLabel(/允许写入/)).toBeDisabled();
+    await expect(editor.getByLabel(/DELETE 策略/)).toBeDisabled();
+  });
+
   test('a successful issuance followed by a failed refresh retries only the overview', async ({ page }) => {
     const methods: string[] = [];
     const opts: MockOpts = { empty: true, onSave: method => { methods.push(method); opts.errorMode = true; } };

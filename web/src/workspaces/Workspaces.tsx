@@ -4,6 +4,7 @@ import {
   Boxes,
   Cloud,
   FolderKanban,
+  Plug,
   GitPullRequest,
   History,
   KeyRound,
@@ -13,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  UserRound,
   Users,
   Waypoints,
   type LucideIcon,
@@ -33,6 +35,8 @@ import {
   type Detail,
   type Workspace,
 } from './shared';
+import { Integrations } from './Integrations';
+import type { IamLink } from '../iam/Organizations';
 import { Access } from './Access';
 import { Assets, Monitor } from './Assets';
 import { Clouds } from './Clouds';
@@ -48,9 +52,23 @@ type Props = {
   embedded?: boolean;
   onOpenAccessCenter?: (wsId: string) => void;
   onOpenApprovals?: () => void;
+  selection?: IamLink;
+  onSelection?: (s: IamLink) => void;
+  openAccount?: () => void;
+  onIdentity?: (tab: 'users' | 'organizations') => void;
 };
 type Index = { spaces: Space[]; username: string; workspace_only: boolean };
-type View = 'overview' | 'inventory' | 'graph' | 'cloud' | 'members' | 'keys' | 'plans' | 'events' | 'audit';
+type View =
+  | 'integrations'
+  | 'overview'
+  | 'inventory'
+  | 'graph'
+  | 'cloud'
+  | 'members'
+  | 'keys'
+  | 'plans'
+  | 'events'
+  | 'audit';
 
 export default function Workspaces({
   auth,
@@ -60,6 +78,10 @@ export default function Workspaces({
   embedded = false,
   onOpenAccessCenter,
   onOpenApprovals,
+  selection,
+  onSelection,
+  onIdentity,
+  openAccount,
 }: Props) {
   const t = useText();
   const [revision, inc] = useState(0);
@@ -68,7 +90,8 @@ export default function Workspaces({
     inc((n) => n + 1);
     restart((n) => n + 1);
   }, []);
-  const [choice, choose] = useState('');
+  const [choice, choose] = useState(selection?.workspace || '');
+  const [organization, filter] = useState(selection?.organization || '');
   const [view, go] = useState<View>('overview');
   const [dialog, show] = useState<'create' | 'join' | null>(null);
   const [signout, failed] = useState(false);
@@ -98,17 +121,34 @@ export default function Workspaces({
   const root = useGet<Index>('/workspaces', revision);
   const index = root?.data;
   const match = index && index.username === auth.username;
-  const current = match ? (choice ? index.spaces.find((s) => s.id === choice) : index.spaces[0]) : undefined;
+  const all = match ? index.spaces : [];
+  const orgs = new Map(all.filter((s) => s.organization_id).map((s) => [s.organization_id!, s.organization]));
+  const available = organization ? all.filter((s) => s.organization_id === organization) : all;
+  const current = choice ? available.find((s) => s.id === choice) : available[0];
   const url = current ? '/workspaces/' + encodeURIComponent(current.id) : '';
   const snapshot = useGet<Detail>(blocked ? null : url || null, revision);
   const data = snapshot?.data;
   const space = data && data.id === current?.id ? data : undefined;
   const can = (p: string) => Boolean(space?.permissions.includes(p));
   const context: Workspace | undefined = space
-    ? { space, url, can, auth, reload, revision, liveRevision, accessLost, onOpenAccessCenter, onOpenApprovals }
+    ? {
+        space,
+        url,
+        can,
+        auth,
+        reload,
+        revision,
+        liveRevision,
+        accessLost,
+        onOpenAccessCenter,
+        onOpenApprovals,
+        onIdentity,
+      }
     : undefined;
-  function switchSpace(id: string) {
+  function switchSpace(id: string, org = '') {
     block(false);
+    filter(org);
+    onSelection?.({ organization: org, workspace: id });
     choose(id);
     go('overview');
     show(null);
@@ -119,6 +159,9 @@ export default function Workspaces({
     ['inventory', Boxes, t('资源清单', 'Inventory'), 'inventory.read'],
     ['graph', Network, t('依赖拓扑', 'Dependencies'), 'inventory.read'],
     ['cloud', Cloud, t('云账户', 'Cloud accounts'), 'cloud.read'],
+    ...(space && space.kind !== 'personal' && (can('github.read') || can('cloud.read'))
+      ? [['integrations', Plug, t('集成授权', 'Integrations')] as [View, LucideIcon, string]]
+      : []),
     ['plans', GitPullRequest, t('变更与审批', 'Change plans'), 'plan.read'],
     ['members', Users, t('成员与角色', 'Membership'), 'team.manage'],
     ['keys', KeyRound, t('客户端密钥', 'Client keys'), 'keys.manage'],
@@ -154,6 +197,43 @@ export default function Workspaces({
   }, [selected, scope, heading]);
   const personal = space?.kind === 'personal';
   const admin = auth.role === 'admin' && !auth.workspace_only;
+  const switchers = (
+    <>
+      {(orgs.size > 0 || organization) && (
+        <select
+          value={organization}
+          aria-label={t('切换组织', 'Switch organization')}
+          onChange={(e) => switchSpace('', e.target.value)}
+        >
+          <option value="">{t('全部组织', 'All organizations')}</option>
+          {organization && !orgs.has(organization) && (
+            <option value={organization} disabled>
+              {t('组织不可用', 'Unavailable organization')}
+            </option>
+          )}
+          {[...orgs].map(([id, label]) => (
+            <option key={id} value={id}>
+              {label || id}
+            </option>
+          ))}
+        </select>
+      )}
+      <select
+        value={current?.id || ''}
+        aria-label={t('切换工作空间', 'Switch workspace')}
+        onChange={(e) => switchSpace(e.target.value, organization)}
+      >
+        {match &&
+          available.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.kind === 'personal' ? t('个人 · ', 'Personal · ') : s.organization + ' / '}
+              {s.name}
+            </option>
+          ))}
+        {!current && <option value="">{t('工作空间', 'Workspaces')}</option>}
+      </select>
+    </>
+  );
   return (
     <div className={embedded ? 'ws ws-embedded' : 'ws'}>
       {!embedded && (
@@ -164,6 +244,15 @@ export default function Workspaces({
               <button onClick={leave}>
                 <ArrowLeft size={15} />
                 {t('返回控制台', 'Console')}
+              </button>
+            )}
+            {openAccount && (
+              <button
+                onClick={openAccount}
+                aria-label={t('账号与安全', 'Account & security')}
+                title={t('账号与安全', 'Account & security')}
+              >
+                <UserRound size={16} />
               </button>
             )}
             <ThemeLangSwitcher compact />
@@ -181,20 +270,7 @@ export default function Workspaces({
       {embedded ? (
         <div className="ws-embedded-bar">
           <div className="ws-embedded-switcher">
-            <select
-              value={current?.id || ''}
-              aria-label={t('切换工作空间', 'Switch workspace')}
-              onChange={(e) => switchSpace(e.target.value)}
-            >
-              {match &&
-                index.spaces.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.kind === 'personal' ? t('个人 · ', 'Personal · ') : s.organization + ' / '}
-                    {s.name}
-                  </option>
-                ))}
-              {!current && <option value="">{t('工作空间', 'Workspaces')}</option>}
-            </select>
+            {switchers}
             <div className="ws-row">
               {admin && (
                 <button type="button" onClick={() => show('create')}>
@@ -218,9 +294,18 @@ export default function Workspaces({
               </button>
             </div>
           </div>
-          <nav ref={navigation} className="ws-embedded-nav" aria-label={t('工作空间导航', 'Workspace navigation')}>
+          <nav
+            ref={navigation}
+            className="ws-embedded-nav"
+            aria-label={t('工作空间导航', 'Workspace navigation')}
+          >
             {allowed.map(([v, Icon, label]) => (
-              <button type="button" key={v} onClick={() => go(v)} aria-current={selected === v ? 'page' : undefined}>
+              <button
+                type="button"
+                key={v}
+                onClick={() => go(v)}
+                aria-current={selected === v ? 'page' : undefined}
+              >
                 <Icon size={15} />
                 {label}
               </button>
@@ -230,20 +315,7 @@ export default function Workspaces({
       ) : (
         <aside className="ws-aside">
           <div className="ws-context">
-            <select
-              value={current?.id || ''}
-              aria-label={t('切换工作空间', 'Switch workspace')}
-              onChange={(e) => switchSpace(e.target.value)}
-            >
-              {match &&
-                index.spaces.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.kind === 'personal' ? t('个人 · ', 'Personal · ') : s.organization + ' / '}
-                    {s.name}
-                  </option>
-                ))}
-              {!current && <option value="">{t('工作空间', 'Workspaces')}</option>}
-            </select>
+            {switchers}
             <div className="ws-row">
               {admin && (
                 <button onClick={() => show('create')}>
@@ -407,6 +479,7 @@ export default function Workspaces({
               {(selected === 'inventory' || selected === 'graph') && <Assets graph={selected === 'graph'} />}
               {(selected === 'members' || selected === 'keys') && <Access keys={selected === 'keys'} />}
               {selected === 'cloud' && <Clouds />}
+              {selected === 'integrations' && <Integrations />}
               {selected === 'plans' && <Plans />}
               {(selected === 'audit' || selected === 'events') && <Ledger audit={selected === 'audit'} />}
             </Context.Provider>
@@ -419,17 +492,28 @@ export default function Workspaces({
           close={() => show(null)}
           submit={(f) =>
             dialog === 'create'
-              ? post('/workspaces', { name: value(f, 'name'), organization: value(f, 'organization') })
+              ? post('/workspaces', {
+                  name: value(f, 'name'),
+                  ...(organization
+                    ? { organization_id: organization }
+                    : { organization: value(f, 'organization') }),
+                })
               : post('/workspaces/join', { token: value(f, 'token') })
           }
           done={(r) => switchSpace(r?.id || '')}
         >
           {dialog === 'create' ? (
             <>
-              <label>
-                {t('组织', 'Organization')}
-                <input required name="organization" maxLength={64} />
-              </label>
+              {organization ? (
+                <p>
+                  {t('组织', 'Organization')} · {orgs.get(organization)}
+                </p>
+              ) : (
+                <label>
+                  {t('组织', 'Organization')}
+                  <input required name="organization" maxLength={64} />
+                </label>
+              )}
               <label>
                 {t('团队名称', 'Team name')}
                 <input required name="name" maxLength={64} />

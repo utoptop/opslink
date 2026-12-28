@@ -207,6 +207,15 @@ async fn open(path: PathBuf, url: String, import: bool) -> Result<Database> {
             (30, "oauth_auth_codes"),
             (30, "oauth_tokens"),
             (31, "github_account_meta"),
+            (32, "iam_users"),
+            (32, "iam_orgs"),
+            (32, "iam_spaces"),
+            (32, "iam_devices"),
+            (32, "iam_key_tools"),
+            (32, "oauth_clients"),
+            (32, "oauth_tokens"),
+            (32, "oauth_auth_codes"),
+            (32, "client_requests"),
         ] {
             if source_version < version {
                 conn.execute(

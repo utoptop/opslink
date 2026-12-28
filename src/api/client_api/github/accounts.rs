@@ -20,6 +20,8 @@ pub(crate) fn require_active_account(c: &Connection, id: &str) -> AppResult<()> 
     let usable = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM project_keys p LEFT JOIN github_account_meta m ON p.id=m.account_id
          WHERE p.id=? AND p.kind='github' AND m.disabled_at IS NULL
+         AND NOT EXISTS(SELECT 1 FROM iam_github_owners o LEFT JOIN users u ON u.username=o.creator
+              WHERE o.account_id=p.id AND o.captured=1 AND (u.username IS NULL OR u.disabled=1 OR u.role<>'admin'))
          AND (m.expires_at IS NULL OR m.expires_at>unixepoch()))",
         [id], |r| r.get::<_,bool>(0),
     )?;
@@ -436,9 +438,12 @@ pub(super) async fn save_token(
     let aad = key_aad(&id);
     let expected = if !create {
         let key = id.clone();
+        let requester = auth.clone();
         let (current, pinned, old) = st
             .db
             .with_conn(move |c| {
+                verify_session(c,&requester)?;
+                require_github_owner(c,&key,&requester.session.identity.username)?;
                 c.query_row(
                     "SELECT p.version,m.github_id,p.ciphertext FROM project_keys p
                 LEFT JOIN github_account_meta m ON m.account_id=p.id
@@ -512,6 +517,7 @@ pub(super) async fn save_token(
             return Err(bad("该 GitHub 账户名称已存在"));
         }
         let version = if let Some((version, _)) = expected {
+            require_github_owner(&tx,&key,actor)?;
             if tx.prepare_cached("SELECT 1 FROM project_releases WHERE key_id=? AND status='running'")?
                 .exists([&key])? {
                 return Err(AppError::Conflict("有正在运行的部署任务依赖该 GitHub 凭据".into()));
@@ -595,7 +601,6 @@ pub(super) async fn change_status(
     Path(id): Path<String>,
     Json(req): Json<ChangeStatus>,
 ) -> AppResult<Json<Value>> {
-    crate::api::projects::github_forget_tokens(&st, &id).await;
     if !req.disabled {
         let verified = verify(&st, &id, auth, Some(req.version)).await?;
         return Ok(Json(
@@ -609,6 +614,7 @@ pub(super) async fn change_status(
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             verify_session(&tx, &auth)?;
+            require_github_owner(&tx,&key,&auth.session.identity.username)?;
             let current = tx.prepare_cached(
             "SELECT 1 FROM project_keys p LEFT JOIN github_account_meta m ON p.id=m.account_id
              WHERE p.id=? AND p.kind='github' AND p.version=? AND m.disabled_at IS NULL"
@@ -686,9 +692,14 @@ async fn verify(
     resume: Option<i64>,
 ) -> AppResult<Value> {
     let key = id.to_owned();
+    let requester = auth.clone();
     let snapshot = st
         .db
-        .with_conn(move |c| Snapshot::begin(c, key, resume))
+        .with_conn(move |c| {
+            verify_session(c,&requester)?;
+            require_github_owner(c,&key,&requester.session.identity.username)?;
+            Snapshot::begin(c, key, resume)
+        })
         .await?;
     let plain = st
         .vault
@@ -705,6 +716,7 @@ async fn verify(
     st.db.with_conn(move |c| {
         let tx = c.unchecked_transaction()?;
         verify_session(&tx, &auth)?;
+        require_github_owner(&tx,&snapshot.id,&auth.session.identity.username)?;
         snapshot.check(&tx)?;
         let id = &snapshot.id;
         let actor = &auth.session.identity.username;

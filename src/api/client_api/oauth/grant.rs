@@ -80,7 +80,13 @@ pub(super) fn prepare_key(
         || !req.workspace_group_ids.is_empty()
         || !req.workspace_permissions.is_empty()
         || req.host_roles.keys().any(|id| !req.host_ids.contains(id))
-        || (req.workspace_id != "personal" && !req.github_grants.is_empty())
+        || req.host_ids.iter().any(|h| h.is_empty())
+        || req
+            .host_ids
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != req.host_ids.len()
     {
         return Err(bad(
             "OAuth requires explicit resources in the selected workspace",
@@ -108,7 +114,18 @@ pub(super) fn prepare_key(
         ) {
             return Err(bad("Unknown OAuth host preset"));
         }
+        if role.preset == "custom"
+            && role
+                .tools
+                .iter()
+                .any(|t| !access_center::PRESET_FULL_TOOLS.contains(&t.as_str()))
+        {
+            return Err(bad("Unknown OAuth host tool"));
+        }
         let allowed = tools(scope, role);
+        if role.preset != "custom" && !role.tools.is_empty() && role.tools != allowed {
+            return Err(bad("Host preset and consented tools disagree"));
+        }
         if allowed.is_empty() {
             return Err(bad("No host tools match the requested OAuth scope"));
         }
@@ -132,6 +149,45 @@ fn constrain(key: &mut Key, scope: &str) -> AppResult<()> {
     // A temporary console boost must never bypass OAuth approval.
     key.turbo_until = None;
     key.turbo_epoch = None;
+    if catalog::effective_tools(key).is_empty() {
+        return Err(unauthorized());
+    }
+    Ok(())
+}
+
+// The consent screen should show only tools usable under the requested OAuth
+// scope. Reconstruct the same policy used at approval and at token admission.
+pub(super) fn preview(
+    c: &Connection,
+    id: &str,
+    scope: &str,
+    owner: &str,
+    version: i64,
+) -> AppResult<Key> {
+    let mut key = active(c, id)?;
+    if key.owner != owner || key.access.version != version {
+        return Err(unauthorized());
+    }
+    verify_resources(c, &key)?;
+    constrain(&mut key, scope)?;
+    Ok(key)
+}
+
+/// Private registrations are owned by an immutable IAM identity. Public
+/// DCR/CIMD registrations have no owner and always require separate consent.
+pub(super) fn verify_owner(c: &Connection, client: &str, owner: &str) -> AppResult<()> {
+    let ok = c
+        .prepare_cached(
+            "SELECT 1 FROM oauth_clients o JOIN iam_users p ON p.username=?2
+        JOIN users u ON p.username=u.username AND u.role='admin' AND u.disabled=0
+        WHERE o.client_id=?1 AND NOT EXISTS(SELECT 1 FROM ws_subaccounts WHERE username=p.username)
+        AND ((o.registration_source!='manual' AND o.created_by IS NULL)
+             OR (o.registration_source='manual' AND o.created_by='principal:'||p.id))",
+        )?
+        .exists(params![client, owner])?;
+    if !ok {
+        return Err(unauthorized());
+    }
     Ok(())
 }
 
@@ -165,11 +221,13 @@ impl Authorization {
     }
 
     pub(in crate::api::client_api) fn save(&self, c: &Connection, kid: &str) -> AppResult<()> {
+        verify_owner(c, &self.client_id, &self.owner)?;
         if !c.query_row(
             "SELECT EXISTS(SELECT 1 FROM identities i JOIN sessions s ON s.token_hash=i.token
+             JOIN users u ON u.username=i.username AND u.role='admin' AND u.disabled=0
              JOIN oauth_clients o ON o.client_id=?1
              WHERE i.token=?2 AND i.username=?3 AND i.grant_epoch=?4 AND unixepoch(s.expires_at)>unixepoch()
-               AND (o.created_by IS NULL OR o.created_by=i.username)
+               AND NOT EXISTS (SELECT 1 FROM ws_subaccounts WHERE username=i.username)
                AND EXISTS (SELECT 1 FROM json_each(o.redirect_uris_json) WHERE value=?5))",
             params![self.client_id,self.admin_session,self.owner,self.admin_epoch,self.redirect],
             |r| r.get::<_,bool>(0),
@@ -211,7 +269,6 @@ fn verify_resources(c: &Connection, key: &Key) -> AppResult<()> {
     let ws = &key.profile.workspace_id;
     access_center::verify_admin_workspace_manage(c, &key.owner, ws)?;
     if !key.access.host_tags.is_empty()
-        || (ws != "personal" && key.scopes.iter().any(|s| super::super::is_github_scope(s)))
         || (key.profile.cloud_scope_mode != "explicit"
             && key.scopes.iter().any(|s| super::super::is_cloud_scope(s)))
     {
@@ -219,6 +276,49 @@ fn verify_resources(c: &Connection, key: &Key) -> AppResult<()> {
     }
     for hid in &key.hosts {
         access_center::verify_runtime_host_workspace(c, ws, hid)?;
+    }
+    if key.scopes.iter().any(|s| super::super::is_github_scope(s)) {
+        let mut grants=c.prepare("SELECT account_id,allow_write,allow_delete FROM access_key_github_grants WHERE key_kind='client' AND key_id=?")?;
+        let mut rows = grants.query([&key.id])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            found = true;
+            crate::api::workspaces::integrations::require_key_github_binding(
+                c,
+                "client",
+                &key.id,
+                &row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get::<_, String>(2)? != "deny",
+            )?;
+        }
+        if !found {
+            return Err(unauthorized());
+        }
+    }
+    if key.scopes.iter().any(|s| super::super::is_cloud_scope(s)) {
+        let mut grants=c.prepare("SELECT account_id,allow_write,owner_ws FROM access_key_cloud_grants WHERE key_kind='client' AND key_id=?")?;
+        let mut rows = grants.query([&key.id])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            found = true;
+            let id: String = row.get(0)?;
+            let acct = crate::api::workspaces::load_account_for_sealing(c, ws, &id)?;
+            if ws == "personal"
+                && acct.owner_ws == "personal"
+                && !crate::api::workspaces::integrations::cloud_owner(c, &id, &key.owner)?
+            {
+                return Err(unauthorized());
+            }
+            if acct.owner_ws != row.get::<_, String>(2)?
+                || (row.get::<_, bool>(1)? && acct.shared_allow_write == Some(false))
+            {
+                return Err(unauthorized());
+            }
+        }
+        if !found {
+            return Err(unauthorized());
+        }
     }
     Ok(())
 }
@@ -237,6 +337,7 @@ pub(in crate::api::client_api) fn recheck(
         params![serial.checked_neg().ok_or_else(unauthorized)?,key.id,key.owner],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
     ).optional()?.ok_or_else(unauthorized)?;
+    verify_owner(c, &client, &key.owner)?;
     verify_resources(c, key).map_err(|_| unauthorized())?;
     constrain(key, &scope)?;
     key.oauth_client_id = Some(client);

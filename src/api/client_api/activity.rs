@@ -144,6 +144,10 @@ pub(super) async fn dispatch_cancellable(
     };
     // Workspace calls are audited with their workspace actor, never as a personal key.
     if k.workspace_proof.is_some() {
+        if result.is_ok() {
+            let original = k.clone();
+            st.db.with_conn(move |c| iam::workspace_boundary(c,&original,tool)).await?;
+        }
         return result;
     }
     let elapsed = start.elapsed().as_millis() as i64;

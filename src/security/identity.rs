@@ -170,7 +170,41 @@ pub(crate) struct CheckedPassword {
     pub otp: Option<String>,
 }
 
+pub(crate) async fn record_login(st: &AppState, username: &str, success: bool) -> AppResult<()> {
+    let name = username.trim().to_ascii_lowercase();
+    st.db
+        .with_conn(move |c| {
+            // Unrecognized inputs are attacker-controlled. Only emit a stable local
+            // identifier, never the submitted login, factors, headers or body.
+            let actor = c
+                .query_row("SELECT id FROM iam_users WHERE username=?", [&name], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            let details = json!({"actor_id":actor,"trace_id":uuid::Uuid::new_v4().to_string()});
+            c.execute(
+                "INSERT INTO audit_logs(timestamp,category,action,summary,status,details_json)
+            VALUES(?,'security','auth.login','Password sign-in',?,?)",
+                params![
+                    Utc::now().to_rfc3339(),
+                    if success { "success" } else { "denied" },
+                    details.to_string()
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+}
+
 pub(crate) async fn check_password(st: &AppState, req: &Credentials) -> AppResult<CheckedPassword> {
+    let result = verify_password(st, req).await;
+    if result.is_err() {
+        record_login(st, &req.username, false).await?;
+    }
+    result
+}
+
+async fn verify_password(st: &AppState, req: &Credentials) -> AppResult<CheckedPassword> {
     if req.password.is_empty() || req.username.trim().is_empty() {
         return Err(denied());
     }
@@ -226,7 +260,13 @@ pub(crate) async fn login_factor(
             .await?
             .decrypt(format!("otp:{name}").as_bytes(), enc)
             .await?;
-        step = Some(verify(&secret, code)?);
+        match verify(&secret, code) {
+            Ok(value) => step = Some(value),
+            Err(error) => {
+                record_login(st, name, false).await?;
+                return Err(error);
+            }
+        }
     } else if env("OPSLINK_REQUIRE_TOTP").as_deref() == Some("true") {
         return Err(denied());
     }
@@ -338,8 +378,18 @@ pub async fn manage(
     }
     st.db.with_conn(move|c|{
     let tx=c.unchecked_transaction()?;
+    if !tx.prepare_cached("SELECT 1 FROM identities i JOIN sessions s ON i.token=s.token_hash JOIN users u USING(username)
+        WHERE u.username=? AND i.token=? AND u.role='admin' AND u.disabled=0 AND unixepoch(s.expires_at)>unixepoch()")?
+        .exists(params![actor,auth.session.token_hash])?{return Err(denied())}
+    if matches!(a.action.as_str(),"disable"|"delete") && tx.prepare_cached(
+        "SELECT 1 FROM iam_users u JOIN iam_members m ON m.user_id=u.id WHERE u.username=? AND m.role='owner'")?.exists([&name])?{
+        return Err(AppError::Conflict("Transfer organization ownership before disabling or deleting this account".into()))
+    }
     if tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE username=? AND role='admin')",[&name],|r|r.get::<_,bool>(0))?{return Err(denied())}
-    if matches!(a.action.as_str(),"disable"|"delete"){crate::api::workspaces::revoke_held(&tx,None,&name,&actor)?;}
+    if matches!(a.action.as_str(),"disable"|"delete"){
+        crate::api::workspaces::revoke_held(&tx,None,&name,&actor)?;
+        crate::api::workspaces::iam::deactivate(&tx,&name,&actor)?;
+    }
     let changed=match a.action.as_str(){
      "create" if matches!(a.role.as_str(),"viewer"|"approver")=>tx.execute("INSERT OR IGNORE INTO users(username,role,password,otp) VALUES(?,?,?,?)",params![name,a.role,password,otp])?,
      "disable"|"enable"=>tx.execute("UPDATE users SET disabled=? WHERE username=?",params![a.action=="disable",name])?,

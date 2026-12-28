@@ -287,8 +287,8 @@ export function AccountDialog({
           <>
             <p>
               {t(
-                '此授权用于 GitHub 仓库，与 SSO 登录分离。默认请求 read:user，仅读取公开仓库。',
-                'Repository authorization is independent of SSO. The default read:user scope only provides access to public repositories.',
+                '此授权用于 GitHub 仓库，与 SSO 登录分离。默认请求 read:user 读取 GitHub 个人资料，仓库仅读取公开内容。',
+                'Repository authorization is independent of SSO. The default read:user scope reads your GitHub profile. Only public repository content is accessible by default.',
               )}
             </p>
             {oauth.loading ? (

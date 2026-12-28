@@ -122,9 +122,7 @@ async fn change(
     if rotate || adjusts || metadata || r.disabled == Some(false) {
         super::super::auth::factors::recheck(&st, &auth.session, r.password, &r.otp).await?;
     }
-    let sid = auth.session.token_hash;
-    let epoch = auth.session.identity.grant.ok_or(AppError::VaultLocked)?;
-    let owner = auth.session.identity.username;
+    let owner = auth.session.identity.username.clone();
     let token = rotate.then(|| {
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
@@ -136,7 +134,11 @@ async fn change(
     let (invalidate,previous_until,version,effective_tools)=st.db.with_conn(move|c|{
         let tx=c.unchecked_transaction()?;
         let k=load(&tx,&kid,true).map_err(|_|denied())?;
-        if k.owner!=owner || !tx.query_row("SELECT EXISTS(SELECT 1 FROM identities i JOIN sessions s ON s.token_hash=i.token WHERE i.token=? AND i.username=? AND i.grant_epoch=? AND unixepoch(s.expires_at)>unixepoch())",params![sid,owner,epoch],|r|r.get::<_,bool>(0))?{return Err(denied())}
+        crate::api::control::verify_session(&tx,&auth)?;
+        if k.owner!=owner { return Err(denied()); }
+        if k.profile.has_profile && (rotate || adjusts || r.disabled==Some(false)) {
+            access_center::verify_admin_workspace_manage(&tx,&owner,&k.profile.workspace_id)?;
+        }
         if r.version.is_some_and(|version| version!=k.access.version){return Err(stale())}
         if rotate && k.access.disabled{return Err(denied())}
         let mut scopes=r.scopes.unwrap_or_else(||k.scopes.clone());
@@ -197,7 +199,11 @@ async fn change(
             access: a.clone(),
             ..Key::default()
         };
-        let effective_tools: Vec<&'static str> = catalog::effective_tools(&effective_preview);
+        let effective_tools = if scopes!=k.scopes || a.tools!=k.access.tools {
+            iam::capture(&tx, &kid, &effective_preview, Some(k.clone()))?
+        } else {
+            catalog::effective_tools(&k)
+        };
         let invalidate=(rotate && grace==0) || r.days.is_some() || scopes!=k.scopes || hosts!=k.hosts
             || direct!=k.direct || a.disabled!=k.access.disabled || a.host_tags!=k.access.host_tags
             || a.tools!=k.access.tools || a.actions!=k.access.actions || a.priority!=k.access.priority;
@@ -233,6 +239,9 @@ async fn change(
         if let Some(disabled)=r.disabled{audit(&tx,&kid,&owner,if disabled{"key.disable"}else{"key.enable"},None,"ok")?;}
         if adjusts{audit(&tx,&kid,&owner,"key.policy",None,"ok")?;}
         if r.end_overlap{audit(&tx,&kid,&owner,"key.end_overlap",None,"ok")?;}
+        if !a.disabled && (rotate || adjusts || r.disabled==Some(false)) {
+            iam::check_client(&tx,&mut load(&tx,&kid,true)?)?;
+        }
         let previous_until=tx.query_row("SELECT valid_until FROM client_previous WHERE key_id=? AND valid_until>unixepoch()",[&kid],|r|r.get::<_,i64>(0)).optional()?;
         tx.commit()?;
         Ok((invalidate,previous_until,a.version,effective_tools))

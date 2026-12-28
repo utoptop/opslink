@@ -24,8 +24,15 @@ pub(super) async fn manage(
     cap: &'static str,
     f: impl FnOnce(&Connection, &Actor, &str) -> AppResult<Value> + Send + 'static,
 ) -> Reply {
+    if a.session
+        .as_ref()
+        .is_some_and(|s| s.identity.role == "admin")
+    {
+        platform(&st, &a).await?;
+    }
     write(st, a, w, cap, move |c, a, w| {
-        if a.session.is_none() || !access(c, a, w)?.groups.is_empty() {
+        iam::verify_manager_session(c, a)?;
+        if !access(c, a, w)?.groups.is_empty() {
             return Err(denied());
         }
         f(c, a, w)
@@ -35,14 +42,29 @@ pub(super) async fn manage(
 fn summary(c: &Connection, a: &Actor, w: &str) -> AppResult<Value> {
     let x = access(c, a, w)?;
     let mut v=c.query_row("SELECT name,kind,organization,policy FROM ws_spaces WHERE id=?",[w],|r|Ok(json!({"id":w,"name":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"organization":r.get::<_,String>(2)?,"role":x.role,"permissions":x.permissions,"policy":r.get::<_,String>(3)?})))?;
+    v["organization_id"] = json!(
+        c.query_row("SELECT org FROM iam_spaces WHERE ws=?", [w], |r| r
+            .get::<_, String>(0))
+            .optional()?
+    );
     v["policy"] = serde_json::from_str(v["policy"].as_str().unwrap_or("{}"))?;
     Ok(v)
 }
 pub(super) async fn index(State(st): State<AppState>, a: Actor) -> Reply {
     st.db.with_conn(move|c|{
  let ids=if let Some(k)=a.name.strip_prefix("machine:"){vec![c.query_row("SELECT ws FROM ws_keys WHERE id=?",[k],|r|r.get::<_,String>(0)).optional()?.ok_or_else(invalid)?]}else{
- c.prepare("SELECT ws FROM ws_members WHERE username=? AND disabled=0 ORDER BY ws!='personal',ws")?.query_map([&a.name],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
- let spaces=ids.iter().map(|id|summary(c,&a,id)).collect::<AppResult<Vec<_>>>()?;
+ c.prepare("SELECT ws FROM (SELECT ws FROM ws_members WHERE username=?1 AND disabled=0
+ UNION SELECT b.ws FROM iam_users u JOIN iam_team_members t ON t.user_id=u.id
+ JOIN iam_team_spaces b ON b.org=t.org AND b.team_id=t.team_id WHERE u.username=?1)
+ ORDER BY ws!='personal',ws")?.query_map([&a.name],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
+ let mut spaces=Vec::new();
+ for id in ids {
+    match summary(c,&a,&id){
+        Ok(v)=>spaces.push(v),
+        Err(AppError::Structured{status:StatusCode::FORBIDDEN,..}) if a.session.is_some()=>{},
+        Err(err)=>return Err(err),
+    }
+ }
  let restricted:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM ws_subaccounts WHERE username=?)",[&a.name],|r|r.get(0))?;
  Ok(Json(json!({"spaces":spaces,"username":a.name,"workspace_only":restricted||a.session.is_none(),"version":env!("CARGO_PKG_VERSION")})))
  }).await
@@ -53,28 +75,48 @@ pub(super) struct NewSpace {
     name: String,
     #[serde(default)]
     organization: String,
+    #[serde(default)]
+    organization_id: Option<String>,
 }
 pub(super) async fn create(State(st): State<AppState>, a: Actor, Json(d): Json<NewSpace>) -> Reply {
-    platform(&st, &a).await?;
-    manage(st, a, "personal".into(), "team.manage", move |c, a, _| {
-        let w = uid();
-        let org = if d.organization.is_empty() {
-            &d.name
-        } else {
-            &d.organization
-        };
-        c.execute(
-            "INSERT INTO ws_spaces(id,name,kind,organization) VALUES(?,?,'team',?)",
-            params![w, text(&d.name, 96)?, text(org, 96)?],
-        )?;
-        c.execute(
-            "INSERT INTO ws_members(ws,username,role) VALUES(?,?,'owner')",
-            params![w, a.name],
-        )?;
-        audit(c, a, &w, "team.create", &w, "created")?;
-        Ok(json!({"id":w}))
-    })
-    .await
+    if d.organization_id.is_none()
+        || a.session
+            .as_ref()
+            .is_some_and(|s| s.identity.role == "admin")
+    {
+        platform(&st, &a).await?;
+    }
+    st.db
+        .with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let c = &*tx;
+            let a = &a;
+            iam::verify_manager_session(c, a)?;
+            if d.organization_id.is_none() {
+                require(c, a, "personal", "team.manage", None)?;
+            }
+            let w = uid();
+            let org = if d.organization.is_empty() {
+                &d.name
+            } else {
+                &d.organization
+            };
+            c.execute(
+                "INSERT INTO ws_spaces(id,name,kind,organization) VALUES(?,?,'team',?)",
+                params![w, text(&d.name, 96)?, text(org, 96)?],
+            )?;
+            c.execute(
+                "INSERT INTO ws_members(ws,username,role) VALUES(?,?,'owner')",
+                params![w, a.name],
+            )?;
+            if let Some(org) = d.organization_id.as_deref() {
+                iam::attach(c, &w, org, a)?;
+            }
+            audit(c, a, &w, "team.create", &w, "created")?;
+            tx.commit()?;
+            Ok(Json(json!({"id":w})))
+        })
+        .await
 }
 pub(super) async fn detail(State(st): State<AppState>, a: Actor, Path(w): Path<String>) -> Reply {
     st.db.with_conn(move|c|{
@@ -86,7 +128,7 @@ pub(super) async fn detail(State(st): State<AppState>, a: Actor, Path(w): Path<S
  if x.permits("team.manage")&&x.groups.is_empty(){
  data["members"]=json!(many(c,"SELECT json_object('username',m.username,'disabled',json(iif(m.disabled OR u.disabled,'true','false')),'role',m.role,'group_ids',json(m.group_ids)) FROM ws_members m JOIN users u USING(username) WHERE m.ws=? ORDER BY m.username",[&w])?);
  let mut roles=many(c,"SELECT json_object('name',name,'permissions',json(permissions)) FROM ws_roles WHERE ws=?",[&w])?;
- for r in ROLES{roles.push(json!({"name":r,"permissions":permissions(c,&w,r)?}))}
+ for r in ROLES{if roles.iter().any(|v| v["name"]==**r){continue} roles.push(json!({"name":r,"permissions":permissions(c,&w,r)?}))}
  data["roles"]=json!(roles)
  }
  if x.permits("keys.manage")&&x.groups.is_empty(){
@@ -127,11 +169,11 @@ fn grantable(c: &Connection, a: &Actor, w: &str, r: &str, g: &[String]) -> AppRe
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Member {
-    action: String,
-    username: String,
-    role: Option<String>,
+    pub(super) action: String,
+    pub(super) username: String,
+    pub(super) role: Option<String>,
     #[serde(default)]
-    group_ids: Vec<String>,
+    pub(super) group_ids: Vec<String>,
 }
 pub(super) async fn members(
     State(st): State<AppState>,
@@ -139,40 +181,106 @@ pub(super) async fn members(
     Path(w): Path<String>,
     Json(d): Json<Member>,
 ) -> Reply {
-    manage(st,a,w,"team.manage",move|c,a,w|{
- let n=text(&d.username,100)?;
- if n==a.name||w=="personal"{return Err(denied())}
- let existing=c.query_row("SELECT role FROM ws_members WHERE ws=? AND username=?",params![w,n],|r|r.get::<_,String>(0)).optional()?;
- if let Some(r)=existing.as_deref(){grantable(c,a,w,r,&[])?}
- let action=d.action.as_str();
- let mut out=json!({"ok":true});
- match action{
- "disable"|"enable"|"remove"=>{
- if action=="remove"{
- c.execute("DELETE FROM ws_invites WHERE ws=? AND username=?",params![w,n])?;
- c.execute("DELETE FROM ws_members WHERE ws=? AND username=?",params![w,n])?;
- }else if c.execute("UPDATE ws_members SET disabled=? WHERE ws=? AND username=?",params![action=="disable",w,n])?==0{return Err(conflict())}
- },
- "invite"|"add"|"update"=>{
- if existing.is_some()!=(action=="update"){return Err(conflict())}
- if !c.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE username=? AND disabled=0)",[n],|r|r.get::<_,bool>(0))?{return Err(denied())}
- let role=d.role.as_deref().unwrap_or("viewer");grantable(c,a,w,role,&d.group_ids)?;
- let groups=json!(d.group_ids).to_string();
- c.execute("DELETE FROM ws_invites WHERE ws=? AND username=?",params![w,n])?;
- if action=="invite"{
- let raw=token("wsi");
- c.execute("INSERT INTO ws_invites VALUES(?,?,?,?,?,?,unixepoch()+86400)",params![hash_session_token(&raw),w,n,a.name,role,groups])?;
- out=json!({"token":raw})
- }else{
- c.execute("INSERT INTO ws_members(ws,username,role,group_ids) VALUES(?,?,?,?) ON CONFLICT(ws,username) DO UPDATE SET role=excluded.role,group_ids=excluded.group_ids",params![w,n,role,groups])?;
- }
- },_=>return Err(bad("Unknown membership action"))
- }
- if existing.is_some()&&matches!(action,"disable"|"remove"|"update"){revoke_held(c,Some(w),n,&a.name)?;}
- // Access (including each SSE refresh) rechecks membership. Invalidate this
- // workspace alone. A team admin must never log users out of other tenants.
- audit(c,a,w,&format!("member.{action}"),n,if matches!(action,"invite"|"add"|"update"){d.role.as_deref().unwrap_or("viewer")}else{"ok"})?;Ok(out)
- }).await
+    manage(st, a, w, "team.manage", move |c, a, w| {
+        if iam::managed(c, w)? {
+            return iam::propose_member(c, w, a, d.action, d.username, d.role, d.group_ids);
+        }
+        apply_member(c, a, w, &d)
+    })
+    .await
+}
+pub(super) fn apply_member(c: &Connection, a: &Actor, w: &str, d: &Member) -> AppResult<Value> {
+    let n = text(&d.username, 100)?;
+    if n == a.name || w == "personal" {
+        return Err(denied());
+    }
+    let existing = c
+        .query_row(
+            "SELECT role FROM ws_members WHERE ws=? AND username=?",
+            params![w, n],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(r) = existing.as_deref() {
+        grantable(c, a, w, r, &[])?
+    }
+    let action = d.action.as_str();
+    let mut out = json!({"ok":true});
+    match action {
+        "disable" | "enable" | "remove" => {
+            if action == "remove" {
+                c.execute(
+                    "DELETE FROM ws_invites WHERE ws=? AND username=?",
+                    params![w, n],
+                )?;
+                c.execute(
+                    "DELETE FROM ws_members WHERE ws=? AND username=?",
+                    params![w, n],
+                )?;
+            } else if c.execute(
+                "UPDATE ws_members SET disabled=? WHERE ws=? AND username=?",
+                params![action == "disable", w, n],
+            )? == 0
+            {
+                return Err(conflict());
+            }
+        }
+        "invite" | "add" | "update" => {
+            if existing.is_some() != (action == "update") {
+                return Err(conflict());
+            }
+            if !c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE username=? AND disabled=0)",
+                [n],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(denied());
+            }
+            let role = d.role.as_deref().unwrap_or("viewer");
+            grantable(c, a, w, role, &d.group_ids)?;
+            iam::bindable(c, w, n, role)?;
+            let groups = json!(d.group_ids).to_string();
+            c.execute(
+                "DELETE FROM ws_invites WHERE ws=? AND username=?",
+                params![w, n],
+            )?;
+            if action == "invite" {
+                let raw = token("wsi");
+                c.execute(
+                    "INSERT INTO ws_invites VALUES(?,?,?,?,?,?,unixepoch()+86400)",
+                    params![hash_session_token(&raw), w, n, a.name, role, groups],
+                )?;
+                out = json!({"token":raw})
+            } else {
+                c.execute("INSERT INTO ws_members(ws,username,role,group_ids) VALUES(?,?,?,?) ON CONFLICT(ws,username) DO UPDATE SET role=excluded.role,group_ids=excluded.group_ids",params![w,n,role,groups])?;
+            }
+        }
+        _ => return Err(bad("Unknown membership action")),
+    }
+    if matches!(action, "remove" | "disable" | "enable" | "add") {
+        iam::block(c, w, n, matches!(action, "remove" | "disable"))?;
+    }
+    if action == "enable" {
+        iam::bindable(c, w, n, existing.as_deref().ok_or_else(denied)?)?;
+    }
+    if matches!(action, "disable" | "remove" | "update") {
+        revoke_held(c, Some(w), n, &a.name)?;
+    }
+    // Access (including each SSE refresh) rechecks membership. Invalidate this
+    // workspace alone. A team admin must never log users out of other tenants.
+    audit(
+        c,
+        a,
+        w,
+        &format!("member.{action}"),
+        n,
+        if matches!(action, "invite" | "add" | "update") {
+            d.role.as_deref().unwrap_or("viewer")
+        } else {
+            "ok"
+        },
+    )?;
+    Ok(out)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +295,9 @@ pub(super) async fn join(State(st): State<AppState>, a: Actor, Json(d): Json<Joi
  let tx=c.unchecked_transaction()?;let hash=hash_session_token(&d.token);
  let (w,issuer,role,groups)=tx.query_row("SELECT ws,issuer,role,group_ids FROM ws_invites WHERE digest=? AND username=? AND expires>unixepoch()",params![hash,a.name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?.ok_or_else(denied)?;
  grantable(&tx,&Actor{name:issuer,session:None,proof:None},&w,&role,&list(&groups)?)?;
+ iam::bindable(&tx,&w,&a.name,&role)?;
+ iam::block(&tx,&w,&a.name,false)?;
+ iam::member_joined(&tx,&w,&a)?;
  if tx.execute("INSERT OR IGNORE INTO ws_members(ws,username,role,group_ids) VALUES(?,?,?,?)",params![w,a.name,role,groups])?!=1{return Err(conflict())}
  tx.execute("DELETE FROM ws_invites WHERE digest=?",[hash])?;
  audit(&tx,&a,&w,"member.join",&a.name,&role)?;tx.commit()?;Ok(Json(json!({"id":w})))
@@ -281,6 +392,13 @@ pub(super) async fn services(
  if c.execute("INSERT OR IGNORE INTO ws_services(ws,id,name,permissions,group_ids) VALUES(?,?,?,?,?)",params![w,d.id,d.name,json!(d.permissions).to_string(),json!(d.group_ids).to_string()])?!=1{return Err(conflict())}
  }else if matches!(action,"edit"|"update"){
  scope(c,a,w,&mut d)?;d.action="edit".into();
+ let changed=c.prepare_cached("SELECT 1 FROM ws_services WHERE ws=? AND id=? AND (permissions!=? OR group_ids!=?)")?
+     .exists(params![w,d.id,json!(d.permissions).to_string(),json!(d.group_ids).to_string()])?;
+ if changed{
+     c.execute("UPDATE ws_keys SET version=version+1,previous=NULL,overlap_until=NULL WHERE ws=? AND service_id=? AND revoked IS NULL",params![w,d.id])?;
+     c.execute("UPDATE github_plans SET status='cancelled',payload='',finished_at=unixepoch()
+        WHERE status='pending' AND actor IN (SELECT 'workspace:'||id FROM ws_keys WHERE ws=? AND service_id=?)",params![w,d.id])?;
+ }
  if c.execute("UPDATE ws_services SET name=?,permissions=?,group_ids=? WHERE ws=? AND id=? AND disabled=0",params![d.name,json!(d.permissions).to_string(),json!(d.group_ids).to_string(),w,d.id])?!=1{return Err(denied())}
  }else{return Err(bad("Unknown service action"))}
  audit(c,a,w,&format!("service.{}",d.action),&d.id,"ok")?;Ok(json!({"id":d.id}))
@@ -355,32 +473,49 @@ pub(super) async fn keys(
  }else if c.execute("UPDATE ws_keys SET name=?,permissions=?,group_ids=?,host_ids=?,expires=coalesce(?,expires),version=version+1,previous=NULL,overlap_until=NULL WHERE ws=? AND id=? AND service_id=? AND revoked IS NULL AND expires>unixepoch()",params![d.name,perms,groups,hosts,d.days.map(|_|expires),w,d.id,d.service_id])?!=1{return Err(denied())}
  },_=>return Err(bad("Unknown key action"))
  }
+ if matches!(d.action.as_str(),"create"|"rotate"){
+    crate::api::client_api::bind_workspace_issuer(c,w,&d.id,&a.name)?;
+ }
  audit(c,a,w,&format!("key.{}",d.action),&d.id,"ok")?;out["id"]=json!(d.id);Ok(out)
  }).await
 }
 
-/// The audit chain is the permanent issuance journal. A departed member can
-/// have seen only the current token and (during a handover) its predecessor.
-/// A machine identity owned by a different issuer is not affected.
+/// Revoke the current secret or end a handover when the departed member
+/// held only the predecessor. Identity follows renames, never login reuse.
 pub(crate) fn revoke_held(
     c: &Connection,
     only: Option<&str>,
     who: &str,
     by: &str,
 ) -> AppResult<()> {
-    let mut q=c.prepare_cached("WITH issued AS (
- SELECT ws,resource,actor,row_number() OVER(PARTITION BY ws,resource ORDER BY id DESC) AS recency
- FROM ws_audit WHERE action IN ('key.create','key.rotate') AND (?1 IS NULL OR ws=?1))
- SELECT DISTINCT k.ws,k.id FROM issued i JOIN ws_keys k ON k.id=i.resource AND k.ws=i.ws WHERE i.actor=?2 AND k.revoked IS NULL AND
- (i.recency=1 OR (i.recency=2 AND k.previous IS NOT NULL AND k.overlap_until>unixepoch()))")?;
+    let mut q = c.prepare_cached(
+        "SELECT k.ws,k.id,t.issuer_id IS u.id
+         FROM ws_keys k JOIN iam_key_tools t ON t.key_kind='workspace' AND t.key_id=k.id
+         JOIN iam_users u ON u.username=?2
+         WHERE (?1 IS NULL OR k.ws=?1) AND k.revoked IS NULL AND
+         (t.issuer_id=u.id OR (t.previous_issuer_id=u.id AND k.previous IS NOT NULL AND k.overlap_until>unixepoch()))"
+    )?;
     let matches = q
         .query_map(params![only, who], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (ws, id) in matches {
-        c.execute("UPDATE ws_keys SET revoked=unixepoch(),disabled=1,previous=NULL,overlap_until=NULL,version=version+1 WHERE ws=? AND id=?",params![ws,id])?;
-        records::append(c, by, &ws, "key.revoke", &id, "issuer_access_changed")?;
+    for (ws, id, active) in matches {
+        if active {
+            c.execute("UPDATE ws_keys SET revoked=unixepoch(),disabled=1,previous=NULL,overlap_until=NULL,version=version+1 WHERE ws=? AND id=?",params![ws,id])?;
+        } else {
+            c.execute("UPDATE ws_keys SET previous=NULL,overlap_until=NULL,version=version+1 WHERE ws=? AND id=?",params![ws,id])?;
+        }
+        let action = if active {
+            "key.revoke"
+        } else {
+            "key.end_overlap"
+        };
+        records::append(c, by, &ws, action, &id, "issuer_access_changed")?;
     }
     Ok(())
 }

@@ -95,6 +95,27 @@ pub(super) fn load(c: &Connection, ws: &str, id: &str) -> AppResult<Account> {
     acc.shares = load_shares(c, &acc.ws, &acc.id)?;
     Ok(acc)
 }
+pub(super) fn private_source(c: &Connection, source: &str, id: &str) -> AppResult<bool> {
+    Ok(source == "personal" && c.prepare_cached(
+        "SELECT 1 FROM iam_cloud_owners WHERE ws='personal' AND account_id=?"
+    )?.exists([id])?)
+}
+
+// Historical group-scoped machines retain access to their original inventory.
+// They must not automatically acquire a newly private credential or reference.
+fn visible(c: &Connection, actor: &Actor, ws: &str, source: &str, id: &str) -> AppResult<bool> {
+    if !private_source(c, source, id)? { return Ok(true); }
+    if actor.proof.is_none() {
+        return Ok(ws != source || super::super::integrations::cloud_owner(c, id, &actor.name)?);
+    }
+    let key = actor.name.strip_prefix("machine:").ok_or_else(denied)?;
+    Ok(c.prepare_cached(
+        "SELECT 1 FROM access_key_cloud_grants g JOIN access_key_profiles p USING(key_kind,key_id)
+         WHERE g.key_kind='workspace' AND g.key_id=? AND p.workspace_id=?
+         AND p.cloud_scope_mode='explicit' AND g.owner_ws=? AND g.account_id=? AND g.allow_read=1"
+    )?.exists(params![key,ws,source,id])?)
+}
+
 pub(super) fn authorized(c: &Connection, actor: &Actor, ws: &str) -> AppResult<Vec<Account>> {
     require(c, actor, ws, "cloud.read", None)?;
     let access = super::super::access(c, actor, ws)?;
@@ -102,6 +123,9 @@ pub(super) fn authorized(c: &Connection, actor: &Actor, ws: &str) -> AppResult<V
     let mut stmt = c.prepare(&format!("{COLUMNS} WHERE a.ws=? ORDER BY a.name,a.id"))?;
     for item in stmt.query_map([ws], row)? {
         let mut account = item?;
+        if !visible(c,actor,ws,ws,&account.id)? {
+            continue;
+        }
         if access.group(&account.group_id) {
             account.shares = load_shares(c, &account.ws, &account.id)?;
             accounts.push(account);
@@ -123,7 +147,8 @@ pub(super) fn authorized(c: &Connection, actor: &Actor, ws: &str) -> AppResult<V
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (owner_ws, aid, target_group, allow_write) in share_rows {
-        if !access.group(&target_group) {
+        if !access.group(&target_group) || !super::share_visible(c,&owner_ws,&aid,ws)?
+            || !visible(c,actor,ws,&owner_ws,&aid)? {
             continue;
         }
         if let Some(mut acc) = c
@@ -138,6 +163,11 @@ pub(super) fn authorized(c: &Connection, actor: &Actor, ws: &str) -> AppResult<V
             acc.source_ws = Some(owner_ws);
             acc.shared_allow_write = Some(allow_write);
             acc.group_id = target_group;
+            // The source inventory worker is not delegated to this tenant.
+            acc.service_id=None;
+            acc.delegated=false;
+            acc.interval_secs=0;
+            acc.scheduled_at=None;
             accounts.push(acc);
         }
     }
@@ -159,6 +189,9 @@ pub(super) fn detail(
 ) -> AppResult<Value> {
     require(c, actor, ws, "cloud.read", None)?;
     let mut a = load(c, ws, id)?;
+    if !visible(c,actor,ws,ws,id)? {
+        return Err(denied());
+    }
     if let Some(summary) = a.summary.as_object_mut() { summary.remove("_sync"); }
     require(c, actor, ws, "cloud.read", Some(&a.group_id))?;
     let mut after = "";
@@ -189,6 +222,9 @@ pub(super) fn detail(
 }
 pub(super) fn manage(c: &Connection, actor: &Actor, a: &Account) -> AppResult<()> {
     require(c, actor, &a.ws, "cloud.manage", Some(&a.group_id))?;
+    if a.ws=="personal" && !super::super::integrations::cloud_owner(c,&a.id,&actor.name)? {
+        return Err(denied());
+    }
     if actor.session.is_none()
         || !matches!(
             super::super::access(c, actor, &a.ws)?.role.as_str(),
@@ -224,6 +260,10 @@ pub(super) fn create(
     }
     if tx.execute("INSERT INTO ws_cloud_accounts(ws,id,group_id,name,provider,region,account_id,extra,expires,encrypted) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
         params![a.ws,a.id,a.group_id,a.name,a.provider,a.region,a.account_id,json!(a.extra).to_string(),a.expires,encrypted])?!=1{return Err(conflict())}
+    if a.ws=="personal" {
+        tx.execute("INSERT INTO iam_cloud_owners(ws,account_id,creator) VALUES('personal',?,?)",
+            params![a.id,actor.name])?;
+    }
     audit(&tx, actor, &a.ws, "cloud.create", &a.id, "success")?;
     tx.commit()?;
     Ok(json!({"account":a}))
@@ -288,18 +328,7 @@ pub(super) fn modify(
                     let target_ws = change.target_ws.as_deref().ok_or_else(bad)?;
                     let target_group = change.target_group_id.as_deref().ok_or_else(bad)?;
                     let allow_write = change.allow_write.unwrap_or(false);
-                    if target_ws == a.ws {
-                        return Err(bad());
-                    }
-                    // Strictly require cloud.manage in the target workspace & group too.
-                    require(&tx, actor, target_ws, "cloud.manage", Some(target_group))?;
-                    if !tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM ws_groups WHERE ws=? AND id=?)",
-                        params![target_ws, target_group],
-                        |r| r.get::<_, bool>(0),
-                    )? {
-                        return Err(denied());
-                    }
+                    super::check_share(&tx,actor,&a.ws,&a.id,target_ws,target_group,allow_write)?;
                     tx.execute(
                         "INSERT INTO ws_cloud_shares(owner_ws,account_id,target_ws,target_group_id,allow_write,granted_by) \
                          VALUES(?1,?2,?3,?4,?5,?6) \
@@ -371,6 +400,9 @@ pub(super) fn modify(
 }
 
 fn service(c: &Connection, a: &Account, s: &str) -> AppResult<()> {
+    let mut caps = vec!["cloud.sync".to_owned()];
+    super::super::iam::service_caps(c, &a.ws, &mut caps)?;
+    if caps.is_empty() { return Err(denied()); }
     if !c.query_row("SELECT EXISTS(SELECT 1 FROM ws_services WHERE ws=?1 AND id=?2 AND disabled=0 AND 'cloud.sync' IN(SELECT value FROM json_each(permissions)) AND ?3 IN(SELECT value FROM json_each(group_ids)))",params![a.ws,s,a.group_id],|r|r.get::<_,bool>(0))?{return Err(denied())}
     Ok(())
 }
@@ -390,6 +422,7 @@ pub(super) fn can_sync(c: &Connection, actor: &Actor, a: &Account) -> AppResult<
             return service(c, a, s);
         }
         require(c, actor, &a.ws, "cloud.sync", Some(&a.group_id))?;
+        if !visible(c,actor,&a.ws,&a.ws,&a.id)? { return Err(denied()); }
         if let Some(s) = a.service_id.as_deref() {
             let key = actor.name.strip_prefix("machine:").ok_or_else(denied)?;
             if !c.query_row(

@@ -1,4 +1,4 @@
-"""Rehearse schema 29 or 30 -> 31 -> rollback using only disposable databases and a local account."""
+"""Rehearse schema 29, 30 or 31 -> 32 -> rollback using only disposable databases and a local account."""
 
 import argparse
 import contextlib
@@ -81,12 +81,12 @@ def run(old, new):
             call("auth/setup", owner)
             assert call("auth/status")["authenticated"]
         source = version(db)
-        assert source in (29, 30)
+        assert source in (29, 30, 31)
         with server(new, main, port) as call:
             assert call("ready")["status"] == "ready"
             call("auth/login", owner)
             assert call("control")["revision"] == 0
-        assert version(db) == 31
+        assert version(db) == 32
         backup, = (root / "main/backups").glob(f"pre-v{source}-*.ops")
         output = root / "recovery/aegis.db"
         output.parent.mkdir()
@@ -97,12 +97,12 @@ def run(old, new):
         with server(old, recovery, port) as call:
             call("auth/login", owner)
             assert call("auth/status")["authenticated"]
-        print(f"Verified v{source} -> v31 -> v{source}, snapshot restore, overwrite rejection and owner login.")
+        print(f"Verified v{source} -> v32 -> v{source}, snapshot restore, overwrite rejection and owner login.")
 
 
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("previous", type=Path, help="path to pre-upgrade v29 or v30 binary")
+    args.add_argument("previous", type=Path, help="path to pre-upgrade v29, v30 or v31 binary")
     args.add_argument("--binary", type=Path, default=Path("target/debug/aegis-ssh"))
     opts = args.parse_args()
     run(opts.previous.resolve(strict=True), opts.binary.resolve(strict=True))

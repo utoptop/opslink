@@ -9,6 +9,7 @@ pub(crate) fn grant(
     let k = active(c, kid).map_err(|_| denied())?;
     if owner.is_some_and(|o| o != k.owner)
         || !k.host(host)
+        || !k.profile.permits_tool_on_host("server_diagnose",host)
         || !catalog::allowed(&k, "server_diagnose")
     {
         return Err(denied());

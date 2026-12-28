@@ -30,6 +30,7 @@ pub(in crate::api) async fn verify(
         crate::api::control::allow_write(c, &kid)?;
         let key=current(c,&kid,generation,serial)?;
         if key.owner!=actor || key.generation!=generation || !key.host(&target)
+            || !key.profile.permits_tool_on_host(tool,&target)
             || !catalog::allowed(&key,tool) || at.starts_with("svc-")!=svc {return Err(denied())}
         match mode.as_str() {
             "direct" if key.direct || key.profile.has_profile => (),

@@ -138,7 +138,11 @@ async fn show_policy(
     _auth: UnlockedAuth,
     Path(id): Path<String>,
 ) -> AppResult<Json<Policy>> {
-    st.db.with_conn(move |c| Ok(Json(policy(c, &id)?))).await
+    st.db.with_conn(move |c| {
+        crate::api::control::verify_session(c,&_auth)?;
+        require_github_owner(c,&id,&_auth.session.identity.username)?;
+        Ok(Json(policy(c, &id)?))
+    }).await
 }
 async fn save_policy(
     State(st): State<AppState>,
@@ -161,6 +165,7 @@ async fn save_policy(
         .with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             crate::api::control::verify_session(&tx, &auth)?;
+            require_github_owner(&tx,&id,&auth.session.identity.username)?;
             if policy(&tx, &id)?.revision != p.revision {
                 return Err(stale());
             }
@@ -327,6 +332,11 @@ async fn run(st: &AppState, origin: Origin, input: Input) -> AppResult<Value> {
     }
     let trace = Uuid::new_v4().to_string();
     let token = token(st, &origin, &input, version, grant.as_ref()).await?;
+    // An installation token exchange may outlive a key, binding or policy.
+    let current = authorize(st, &origin, &spec, &input).await?;
+    if (current.0, current.1, current.2.as_ref()) != (version, revision, grant.as_ref()) {
+        return Err(stale());
+    }
     if spec.risk == "read" {
         let result =
             upstream::read(&spec, &path, &query, &input, grant.as_ref(), &token, &trace).await;

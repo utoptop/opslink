@@ -51,6 +51,7 @@ import {
   useDirtyGuard,
   useToast,
 } from '../ui';
+import { ServiceAccounts } from '../iam/ServiceAccounts';
 import { AccessTabs, AccessDirectory, KeyStatus } from './AccessDirectory';
 import './access-center.css';
 import './access-workspace.css';
@@ -86,6 +87,7 @@ type GithubGrantItem = {
 };
 
 type GithubAccountItem = {
+  visible_in_workspaces?: { workspace_id: string; allow_write: boolean; allow_delete: boolean }[];
   account_id: string;
   id: string;
   label: string;
@@ -524,7 +526,7 @@ export default function AccessCenter({
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [topTab, setTopTab] = useState<'keys' | 'oauth' | 'approvals' | 'calls'>('keys');
+  const [topTab, setTopTab] = useState<'keys' | 'oauth' | 'services' | 'approvals' | 'calls'>('keys');
 
   const [wsFilter, setWsFilter] = useState(initialWorkspaceId);
   const [refreshing, setRefreshing] = useState(false);
@@ -769,6 +771,18 @@ export default function AccessCenter({
       .filter((x): x is CloudAccountItem & { vis: CloudAccountItem['visible_in_workspaces'][number] } => Boolean(x));
   }, [data, draft.workspace_id]);
 
+  // Legacy servers omit workspace visibility. Only the personal workspace may
+  // use that fallback. An explicit empty list is authoritative for every scope.
+  const workspaceGithub = useMemo(() => (data?.github_accounts ?? []).flatMap((account) => {
+    const visibility = account.visible_in_workspaces === undefined && draft.workspace_id === 'personal'
+      ? { workspace_id: 'personal', allow_write: true, allow_delete: true }
+      : account.visible_in_workspaces?.find((v) => v.workspace_id === draft.workspace_id);
+    return visibility ? [{ ...account, visibility }] : [];
+  }), [data, draft.workspace_id]);
+  const invalidGitHub = Object.values(draft.github_grants).filter((grant) => {
+    const vis = workspaceGithub.find((a) => a.account_id === grant.account_id)?.visibility;
+    return !vis || (grant.allow_write && !vis.allow_write) || (grant.allow_delete !== 'deny' && !vis.allow_delete);
+  });
   const hostToolsCatalog = useMemo(() => (data?.tool_catalog || []).filter((tool) => tool.category === 'host'), [data]);
 
   // Local estimates for unsaved edits. Prefer the server tool list for saved policies.
@@ -808,7 +822,7 @@ export default function AccessCenter({
       toolsSet.add('cloud_accounts_list');
       toolsSet.add('cloud_api_call');
     }
-    const githubList = Object.values(draft.github_grants);
+    const githubList = workspaceGithub.flatMap((account) => draft.github_grants[account.account_id] || []);
     const hasGithub = githubList.some((g) => g.allow_read || g.allow_write);
     if (hasGithub) {
       toolsSet.add('github_accounts_list');
@@ -835,14 +849,14 @@ export default function AccessCenter({
       !isDirty && selectedKey?.effective_tools ? selectedKey.effective_tools : Array.from(toolsSet).sort();
     const checkedHostItems = workspaceHosts.filter((h) => draft.host_ids.includes(h.id));
     const checkedCloudItems = workspaceClouds.filter((c) => Boolean(draft.cloud_grants[c.account_id]));
-    const checkedGithubItems = (data?.github_accounts || []).filter((g) => Boolean(draft.github_grants[g.account_id]));
+    const checkedGithubItems = workspaceGithub.filter((g) => Boolean(draft.github_grants[g.account_id]));
     return {
       effectiveTools,
       checkedHostItems,
       checkedCloudItems,
       checkedGithubItems,
     };
-  }, [data, draft, workspaceHosts, workspaceClouds, selectedKey, isDirty]);
+  }, [data, draft, workspaceHosts, workspaceClouds, workspaceGithub, selectedKey, isDirty]);
 
   // Keep the simulation scoped to the chosen workspace. Prefer a granted target.
   useEffect(() => {
@@ -855,11 +869,11 @@ export default function AccessCenter({
         : effectivePreview.checkedCloudItems[0]?.account_id || workspaceClouds[0]?.account_id || '',
     );
     setDryGithubAccountId((id) =>
-      data?.github_accounts?.some((g) => g.account_id === id)
+      workspaceGithub.some((g) => g.account_id === id)
         ? id
-        : effectivePreview.checkedGithubItems[0]?.account_id || data?.github_accounts?.[0]?.account_id || '',
+        : effectivePreview.checkedGithubItems[0]?.account_id || workspaceGithub[0]?.account_id || '',
     );
-  }, [workspaceHosts, workspaceClouds, effectivePreview, data]);
+  }, [workspaceHosts, workspaceClouds, effectivePreview, workspaceGithub]);
 
   const simulationId = useRef(0);
   useEffect(() => {
@@ -941,7 +955,7 @@ export default function AccessCenter({
   const visibleClouds = workspaceClouds.filter((c) =>
     matchesResource(Boolean(draft.cloud_grants[c.account_id]), c.name, c.provider, c.region, c.owner_ws_name),
   );
-  const visibleGitHub = (data?.github_accounts ?? []).filter((g) =>
+  const visibleGitHub = workspaceGithub.filter((g) =>
     matchesResource(Boolean(draft.github_grants[g.account_id]), g.label, g.github_login, g.auth_kind),
   );
   const selectedHosts = visibleHosts.filter((h) => draft.host_ids.includes(h.id));
@@ -1158,6 +1172,10 @@ export default function AccessCenter({
       setSaveError(t('请填写客户端密钥名称', 'Please enter a key name'));
       return;
     }
+    if (invalidGitHub.length) {
+      setSaveError(t('请先处理超出工作空间范围的 GitHub 授权。', 'Review GitHub grants outside the workspace scope.'));
+      return;
+    }
     // Pre-check unverified/changed SSH fingerprints before atomic unattended save
     if (draft.kind === 'client' && draft.run_mode === 'unattended' && confirmFingerprints.length === 0 && data) {
       const needsConfirm = draft.host_ids.filter((hid) => {
@@ -1326,7 +1344,7 @@ export default function AccessCenter({
       ? draft.kind === 'client' && workspaceHosts.length > 0
       : resourceTab === 'clouds'
         ? workspaceClouds.length > 0
-        : Boolean(data?.github_accounts?.length);
+        : workspaceGithub.length > 0;
   const hasMatches =
     resourceTab === 'hosts' ? visibleHosts.length : resourceTab === 'clouds' ? visibleClouds.length : visibleGitHub.length;
 
@@ -1624,7 +1642,7 @@ export default function AccessCenter({
                   value={dryGithubAccountId}
                   onChange={(e) => setDryGithubAccountId(e.target.value)}
                 >
-                  {(data?.github_accounts || []).map((g) => (
+                  {workspaceGithub.map((g) => (
                     <option key={g.account_id} value={g.account_id}>
                       {g.label} {g.github_login ? `(@${g.github_login})` : ''}
                     </option>
@@ -1835,6 +1853,7 @@ export default function AccessCenter({
               label: t('OAuth 应用', 'OAuth apps'),
               count: data?.oauth?.clients.length ?? 0,
             },
+            { id: 'services', icon: <Server size={16} />, label: t('服务账户', 'Service accounts') },
             {
               id: 'approvals',
               icon: <ShieldCheck size={16} />,
@@ -1859,6 +1878,9 @@ export default function AccessCenter({
                 openGuide={() => setMcpGuideOpen(true)}
               />
             </div>
+          )}
+          {data && topTab === 'services' && (
+            <ServiceAccounts data={data} initial={wsFilter} edit={openEditor} />
           )}
           {data &&
             (topTab === 'oauth' ? (
@@ -2678,7 +2700,7 @@ key_file = "/etc/opslink/unattended.key"`}
                         'GitHub (' +
                         Object.keys(draft.github_grants).length +
                         '/' +
-                        (data?.github_accounts?.length ?? 0) +
+                        workspaceGithub.length +
                         ')',
                     },
                   ]}
@@ -3087,11 +3109,26 @@ key_file = "/etc/opslink/unattended.key"`}
                           )}
                         />
                       )}
-                      {!(data?.github_accounts || []).length ? (
+                      {!!invalidGitHub.length && (
+                        <div className="ac-hint" role="alert">
+                          {t('部分授权超出此空间的权限上限，请检查后移除。', 'Some grants exceed the workspace policy. Review and remove them before saving.')}
+                          <Button size="sm" variant="secondary" onClick={() => setDraft((prev) => {
+                            const next = { ...prev.github_grants };
+                            for (const item of invalidGitHub) delete next[item.account_id];
+                            return { ...prev, github_grants: next };
+                          })}>
+                            {t('移除超限授权', 'Remove invalid grants')} ({invalidGitHub.length})
+                          </Button>
+                        </div>
+                      )}
+                      {!workspaceGithub.length ? (
                         <EmptyState
                           icon={<GitBranch size={18} />}
                           title={t('暂无已绑定的 GitHub 仓库账户', 'No bound GitHub repository accounts')}
-                          description={t(
+                          description={draft.workspace_id !== 'personal' ? t(
+                            '请先在工作空间的「集成授权」中绑定 GitHub 账号。',
+                            'Bind a GitHub account under workspace Integrations first.',
+                          ) : t(
                             '请前往「集成 → GitHub」绑定 GitHub App 或个人访问令牌（PAT），此处将自动复用其加密凭据。',
                             'Connect a GitHub App or PAT under Integrations → GitHub; bound accounts appear here automatically.',
                           )}
@@ -3195,10 +3232,10 @@ key_file = "/etc/opslink/unattended.key"`}
                                         className="ui-w-auto"
                                       >
                                         <option value="read">{t('只读 (github.read)', 'Read-only (github.read)')}</option>
-                                        <option value="delete_approval">
+                                        <option disabled={!gh.visibility.allow_write || !gh.visibility.allow_delete} value="delete_approval">
                                           {t('读写 · 拦截高危删除', 'R/W · block high-risk deletes')}
                                         </option>
-                                        <option value="read_write">{t('完整读写 (github.write)', 'Full Read/Write')}</option>
+                                        <option disabled={!gh.visibility.allow_write || !gh.visibility.allow_delete} value="read_write">{t('完整读写 (github.write)', 'Full Read/Write')}</option>
                                         <option value="custom">{t('自定义', 'Custom')}</option>
                                       </Select>
                                     )}
@@ -3243,6 +3280,7 @@ key_file = "/etc/opslink/unattended.key"`}
                                           <input
                                             type="checkbox"
                                             checked={grant.allow_write}
+                                            disabled={!gh.visibility.allow_write}
                                             onChange={(e) =>
                                               setDraft((p) => ({
                                                 ...p,
@@ -3264,7 +3302,7 @@ key_file = "/etc/opslink/unattended.key"`}
                                           {t('DELETE 策略：', 'DELETE: ')}
                                           <Select
                                             selectSize="sm"
-                                            disabled={!grant.allow_write}
+                                            disabled={!grant.allow_write || !gh.visibility.allow_delete}
                                             value={grant.allow_delete}
                                             onChange={(e) =>
                                               setDraft((p) => ({

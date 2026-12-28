@@ -32,6 +32,45 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_RESOURCES: usize = 2500;
 static SYNC: Semaphore = Semaphore::const_new(3);
+// Resolve the source independently of the caller-supplied account ID.
+// Preserve historical explicit shares, but never bridge managed organizations.
+fn share_visible(c:&Connection,source:&str,id:&str,target:&str)->AppResult<bool> {
+    if source=="personal" {
+        return Ok(!c.prepare("SELECT 1 FROM iam_cloud_owners o LEFT JOIN users u ON o.creator=u.username
+            WHERE o.ws='personal' AND o.account_id=? AND (u.username IS NULL OR u.disabled=1 OR u.role<>'admin')")?
+            .exists([id])?);
+    }
+    if !super::iam::managed(c,source)? && !super::iam::managed(c,target)? { return Ok(true); }
+    Ok(c.prepare("SELECT 1 FROM iam_spaces a JOIN iam_spaces b ON a.org=b.org
+        WHERE a.ws=? AND b.ws=? AND a.paused=0 AND b.paused=0")?.exists(params![source,target])?)
+}
+
+// Both sharing routes authorize the source and target. An incoming reference
+// cannot be reshared, nor can it shadow an account with the same identifier.
+pub(super) fn check_share(
+    c: &Connection, actor: &Actor, source: &str, id: &str, target: &str, group: &str, write: bool,
+) -> AppResult<()> {
+    if source == target || actor.session.is_none() { return Err(denied()); }
+    if source == "personal" {
+        if !super::integrations::cloud_owner(c,id,&actor.name)? { return Err(denied()); }
+    }
+    if !share_visible(c,source,id,target)? { return Err(denied()); }
+    require(c,actor,target,"cloud.manage",Some(group))?;
+    if write { require(c,actor,target,"cloud.write",Some(group))?; }
+    if !c.prepare("SELECT 1 FROM ws_groups WHERE ws=? AND id=?")?.exists(params![target,group])?
+        || c.prepare("SELECT 1 FROM ws_cloud_accounts WHERE ws=?1 AND id=?2
+             UNION ALL SELECT 1 FROM ws_cloud_shares WHERE target_ws=?1 AND account_id=?2 AND owner_ws<>?3")?
+            .exists(params![target,id,source])? {
+        return Err(denied());
+    }
+    if let Some(previous)=c.query_row(
+        "SELECT target_group_id FROM ws_cloud_shares WHERE owner_ws=? AND account_id=? AND target_ws=?",
+        params![source,id,target],|r|r.get::<_,String>(0)).optional()? {
+        require(c,actor,target,"cloud.manage",Some(&previous))?;
+    }
+    Ok(())
+}
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/{id}/cloud", get(list).post(create))

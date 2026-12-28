@@ -5,6 +5,8 @@ mod actions;
 use access::{Access, current};
 mod activity;
 mod catalog;
+mod iam;
+pub(in crate::api) use iam::{bind_workspace_issuer, verify_workspace_issuer};
 pub(crate) mod github;
 mod network;
 pub mod oauth;
@@ -99,6 +101,7 @@ impl Traffic {
 }
 #[derive(Clone, Default)]
 struct Key {
+    tool_snapshot: Option<Vec<String>>,
     workspace_proof: Option<String>,
     access: Access,
     profile: access_center::KeyProfile,
@@ -184,10 +187,30 @@ impl Key {
         if tool == "cloud_api_call" {
             target.starts_with("cloud:") && self.allows("cloud.write")
         } else {
-            self.host(target)
+            self.host(target) && self.profile.permits_tool_on_host(tool,target)
         }
     }
 }
+pub(in crate::api) fn client_boundary(
+    c: &Connection, id: &str, (generation, serial): (i64, i64), tool: &str,
+) -> AppResult<()> {
+    if !catalog::allowed(&current(c, id, generation, serial)?, tool) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+// Workspace services use a versioned credential in addition to the proof.
+// Never accept a replacement/re-enabled key for an in-flight operation.
+pub(in crate::api) fn workspace_boundary(
+    c:&Connection, proof:&str, id:&str, version:i64, tool:&str,
+) -> AppResult<()> {
+    let live = iam::workspace_key(c,proof)?;
+    if live.id.strip_prefix("workspace:") != Some(id) || live.generation != version
+        || !catalog::allowed(&live,tool) { return Err(denied()); }
+    Ok(())
+}
+
 // Re-check the exact credential after any slow token exchange or vault unlock.
 pub(super) async fn write_boundary(
     st: &AppState, id: String, (generation,serial): (i64,i64),
@@ -222,7 +245,7 @@ fn denied() -> AppError {
         details: Value::Null,
     }
 }
-fn missing_cloud_scope(scope: &str) -> AppError {
+pub(in crate::api) fn missing_cloud_scope(scope: &str) -> AppError {
     AppError::Structured {
         status: StatusCode::FORBIDDEN,
         code: "CLIENT_SCOPE".into(),
@@ -372,7 +395,8 @@ fn load(c: &Connection, id: &str, allow_disabled: bool) -> AppResult<Key> {
         return Err(unauthorized());
     }
     let profile = access_center::load_profile(c, "client", id)?;
-    Ok(Key {
+    let mut k = Key {
+        tool_snapshot: Some(iam::snapshot(c, "client", id)?),
         workspace_proof: None,
         serial: access.serial,
         visible_hosts: if allow_disabled {
@@ -392,7 +416,11 @@ fn load(c: &Connection, id: &str, allow_disabled: bool) -> AppResult<Key> {
         oauth_client_id: None,
         oauth_token_id: None,
         hosts,
-    })
+    };
+    if !allow_disabled {
+        iam::check_client(c, &mut k)?;
+    }
+    Ok(k)
 }
 async fn authenticate_headers(st: &AppState, h: &HeaderMap, path: &str) -> AppResult<Key> {
     if h.get_all("authorization").iter().count() != 1 {
@@ -416,44 +444,9 @@ async fn authenticate_headers(st: &AppState, h: &HeaderMap, path: &str) -> AppRe
         if path.contains("/requests/") {
             return Err(denied());
         }
-        let proof = digest.clone();
-        let (id, read, write, gh_read, gh_write, profile) = st
-            .db
-            .with_conn(move |c| {
-                let (id, read, write, gh_read, gh_write) =
-                    crate::api::workspaces::client_workspace_tool_scopes(c, &proof)?;
-                let mut profile = access_center::load_profile(c, "workspace", &id)?;
-                if !profile.has_profile {
-                    if let Ok(ws) =
-                        c.query_row("SELECT ws FROM ws_keys WHERE id=?", [&id], |r| r.get::<_, String>(0))
-                    {
-                        profile.workspace_id = ws;
-                    }
-                }
-                Ok((id, read, write, gh_read, gh_write, profile))
-            })
-            .await?;
-        st.client_traffic.allow(format!("cloud:{id}"), 120)?;
-        let mut scopes = Vec::new();
-        if read {
-            scopes.push("cloud.read".into());
-        }
-        if write {
-            scopes.push("cloud.write".into());
-        }
-        if gh_read {
-            scopes.push("github.read".into());
-        }
-        if gh_write {
-            scopes.push("github.write".into());
-        }
-        return Ok(Key {
-            id: format!("workspace:{id}"),
-            workspace_proof: Some(digest),
-            profile,
-            scopes,
-            ..Key::default()
-        });
+        let key = st.db.with_conn(move |c| iam::workspace_key(c,&digest)).await?;
+        st.client_traffic.allow(format!("cloud:{}", key.id), 120)?;
+        return Ok(key);
     }
     let mut key = st
         .db
@@ -619,6 +612,7 @@ async fn create(
   if n>=40{return Err(bad("Revoke unused keys before creating more"));}
   tx.execute("INSERT INTO client_keys(id,owner,name,digest,hint,scopes,direct,expires) VALUES(?,?,?,?,?,?,?,unixepoch()+?*86400)",params![id,owner,req.name,digest,hint,json!(req.scopes).to_string(),req.direct,req.days])?;
   access.save(&tx,&id)?;
+  iam::capture(&tx,&id,&Key{scopes:req.scopes,access,..Key::default()},None)?;
   for h in req.host_ids{
     if tx.execute("INSERT INTO client_targets SELECT ?,id FROM hosts WHERE id=?",params![id,h])?!=1{return Err(bad("Unknown host"));}
   }
