@@ -75,7 +75,7 @@ background_secs = 300
     }, hidden);
     await page.clock.install();
     await page.goto(base);
-    await nav('主机');
+    await nav('主机库');
     await connect('term-a');
     await expect.poll(() => sockets.length).toBe(1);
     const first = sockets[0];
@@ -87,7 +87,7 @@ background_secs = 300
     await command.fill('unsent draft');
 
     // Route changes and switching SSH tabs must leave the first PTY untouched.
-    await nav('主机');
+    await nav('主机库');
     const line = Buffer.from('后台 😀 resumed\r\n');
     first.send(line.subarray(0, 6));
     await connect('term-b');
@@ -98,7 +98,7 @@ background_secs = 300
     first.send(line.subarray(6, 9)); // stop halfway through the emoji
     await tab('term-a').click();
     await expect(command).toHaveValue('unsent draft');
-    await nav('主机');
+    await nav('主机库');
     await visibility(true);
     await page.clock.fastForward('00:10:00');
     expect(probes).toHaveLength(0);
