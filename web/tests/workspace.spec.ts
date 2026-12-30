@@ -1160,26 +1160,26 @@ test('Nexus AI · two upstream protocols, scoped token, public IDs and chat swit
     });
     expect(setup.ok()).toBeTruthy();
     await page.goto(ops);
-    await page.locator('.rail nav button').filter({ hasText: 'AI Copilot' }).click();
-    await page.getByRole('button', { name: '模型设置' }).first().click();
-    await page.getByRole('button', { name: '接入 Nexus AI' }).click();
+    await page.locator('.rail nav').getByRole('button', { name: 'AI 管理中心', exact: true }).click();
+    await page.getByRole('button', { name: '添加服务', exact: true }).click();
+    await page.getByLabel('服务类型').selectOption('nexus');
     await expect(page.getByLabel('API Base URL')).toHaveValue('http://127.0.0.1:8787/v1');
-    await page.getByLabel('API Base URL').fill(nx);
-    await expect(page.locator('.hub-form')).toContainText(nx + '/healthz');
-    await page.getByRole('button', { name: '测试直连', exact: true }).click();
-    await expect(page.locator('.hub-form')).toContainText('HTTP 200');
+    await page.getByLabel('API Base URL').fill(nx + '/v1');
+    await expect(page.getByLabel('连接方式')).toHaveValue('direct');
+    expect((await page.request.get(nx + '/healthz')).status()).toBe(200);
     const field = page.getByLabel('Nexus Token');
-    const readModels = page.getByText('读取授权模型', { exact: true });
-    const feedback = page.locator('.nx-authorized [role=alert]');
+    const readModels = page.getByRole('button', { name: '读取模型', exact: true });
+    const feedback = page.locator('fieldset [role=alert]');
+    const options = page.locator('.aia-pair select option');
     await field.fill(token.slice(0, 13) + '…');
     await expect(readModels).toBeDisabled();
-    await expect(feedback).toContainText('脱敏');
+    await expect(feedback).toContainText('完整 49 位令牌');
     await field.fill(token.slice(0, 48));
     await expect(readModels).toBeDisabled();
-    await expect(feedback).toContainText('48 / 49');
+    await expect(feedback).toContainText('完整 49 位令牌');
     await field.fill(token);
     await readModels.click();
-    await expect(page.locator('.nx-choices button')).toHaveCount(3);
+    await expect(options).toHaveCount(3);
 
     // Exercise the actual Nexus console's rotate and copy actions. Confine the
     // short-lived credential to this test context, never the system clipboard.
@@ -1206,7 +1206,7 @@ test('Nexus AI · two upstream protocols, scoped token, public IDs and chat swit
     await readModels.click();
     await expect(feedback).toContainText('401');
     await expect(feedback).not.toContainText('ApiError');
-    await expect(page.locator('.nx-choices button')).toHaveCount(0);
+    await expect(options).toHaveCount(0);
     const decorated = 'Authorization: Bearer ' + rotated.slice(0, 14) + '\u200B' + rotated.slice(14);
     const probe = (api_key: string) =>
       page.request.post(ops + '/api/v1/ai/models/detect', {
@@ -1219,13 +1219,15 @@ test('Nexus AI · two upstream protocols, scoped token, public IDs and chat swit
     expect(actual.ok()).toBeTruthy();
     expect((await actual.json()).result.models).toHaveLength(3);
     await field.fill(decorated);
-    await expect(page.locator('#nexus-token-status')).toContainText('已移除');
+    await expect(readModels).toBeEnabled();
     await readModels.click();
-    await expect(page.locator('.nx-choices button')).toHaveCount(3);
-    await expect(page.locator('.nx-choices')).not.toContainText('hidden-model');
-    await page.locator('.nx-choices button').filter({ hasText: 'gemini-test' }).click();
+    await expect(options).toHaveCount(3);
+    await expect(page.locator('.aia-pair select')).not.toContainText('hidden-model');
+    await page.locator('.aia-pair select').selectOption('gemini-test');
     await page.screenshot({ path: info.outputPath('nexus.png') });
-    await page.getByText('保存并切换', { exact: true }).click();
+    await page.locator('form button[type=submit]:visible').click();
+    await expect(field).toHaveCount(0);
+    await page.locator('.rail nav').getByRole('button', { name: 'AI Copilot', exact: true }).click();
     const chooser = page.locator('.copilot-model > div > button');
     await expect(chooser).toContainText('gemini-test');
     await chooser.click();
