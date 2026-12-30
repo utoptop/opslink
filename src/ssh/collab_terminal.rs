@@ -76,6 +76,7 @@ pub struct SharedTerminalExcerpt {
 struct TerminalRecord {
     terminal_id: String,
     owner_username: String,
+    attached: bool,
     host_id: String,
     host_name: String,
     shared: bool,
@@ -182,6 +183,7 @@ impl CollabTerminalHub {
         let rec = TerminalRecord {
             terminal_id: terminal_id.clone(),
             owner_username: owner_username.to_string(),
+            attached: true,
             host_id: host_id.to_string(),
             host_name: host_name.to_string(),
             shared: false,
@@ -208,6 +210,24 @@ impl CollabTerminalHub {
         }
     }
 
+    /// Detachment revokes AI grants. Never restore a sender independently
+    /// revoked by a host or vault change.
+    pub(crate) async fn set_attached(&self, id: &str, attached: bool) -> bool {
+        let mut map = self.terminals.write().await;
+        let Some(rec) = map.get_mut(id) else {
+            return false;
+        };
+        if rec.input_tx.is_none() {
+            return false;
+        }
+        rec.attached = attached;
+        rec.shared = false;
+        rec.control_enabled = false;
+        rec.shared_since = None;
+        rec.clear_buffer();
+        true
+    }
+
     /// Enables or disables collaborative read-only sharing for a terminal owned by `owner_username`.
     pub async fn set_shared(
         &self,
@@ -225,6 +245,9 @@ impl CollabTerminalHub {
             return Err(AppError::Unauthorized(
                 "Cannot change sharing state of another user's terminal".to_string(),
             ));
+        }
+        if enabled && !rec.attached {
+            return Err(AppError::Conflict("Terminal is disconnected".into()));
         }
         rec.shared = enabled;
         if enabled {
@@ -258,7 +281,7 @@ impl CollabTerminalHub {
                 "Cannot change AI control state of another user's terminal".to_string(),
             ));
         }
-        if enabled && rec.input_tx.is_none() {
+        if enabled && (!rec.attached || rec.input_tx.is_none()) {
             return Err(AppError::Conflict(
                 "Terminal input channel is not available on this session".to_string(),
             ));
@@ -570,6 +593,24 @@ fn build_excerpt(rec: &TerminalRecord, limit: usize) -> SharedTerminalExcerpt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transport_loss_revokes_control_until_new_explicit_grant() {
+        let hub = CollabTerminalHub::new();
+        let (tx, _rx) = mpsc::channel(1);
+        let id = hub.register_with_input("owner", "h", "host", Some(tx)).await;
+        hub.set_control("owner", &id, true).await.unwrap();
+        let grant = hub.control_grant("owner", "h", &id).await.unwrap();
+        assert!(hub.set_attached(&id, false).await);
+        assert!(hub.set_control("owner", &id, true).await.is_err());
+        assert!(hub.set_shared("owner", &id, true).await.is_err());
+        assert!(hub.set_attached(&id, true).await);
+        assert!(hub.control_grant("owner", "h", &id).await.is_err());
+        hub.set_control("owner", &id, true).await.unwrap();
+        assert_ne!(hub.control_grant("owner", "h", &id).await.unwrap(), grant);
+        hub.clear_for_host("h").await;
+        assert!(!hub.set_attached(&id, true).await);
+    }
 
     #[tokio::test]
     async fn terminal_sharing_strips_ansi_redacts_secrets_and_enforces_isolation() {

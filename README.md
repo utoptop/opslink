@@ -4,7 +4,7 @@
 
 **A lightweight, security-first, self-hosted SSH operations control plane, multi-cloud & GitHub API gateway, and AI-native infrastructure workbench — built in pure Rust.**
 
-[![Release](https://img.shields.io/badge/release-v3.9.0-2563eb?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v3.9.1-2563eb?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-MIT-16a34a?style=flat-square)](Cargo.toml)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-f97316?style=flat-square)](Cargo.toml)
 [![Docker](https://img.shields.io/badge/docker-amd64%20%7C%20arm64-0284c7?style=flat-square)](https://hub.docker.com/r/utoptop/opslink)
@@ -246,7 +246,7 @@ cargo test --locked
 ```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=3.9.0-dev \
+  --build-arg VERSION=3.9.1-dev \
   --build-arg VCS_REF="$(git rev-parse HEAD)" \
   -t opslink:dev \
   --output type=oci,dest=/tmp/opslink-dev.oci.tar .

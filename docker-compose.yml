@@ -1,6 +1,6 @@
 services:
   aegis-ssh:
-    image: ${OPSLINK_IMAGE:-ghcr.io/utoptop/opslink:3.9.0}
+    image: ${OPSLINK_IMAGE:-utoptop/opslink:3.9.1}
     read_only: true
     stop_grace_period: 35s
     pids_limit: 160

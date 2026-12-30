@@ -690,8 +690,15 @@ function wsOrigin(): string {
   return `${proto}//${window.location.host}`;
 }
 
-export function buildTerminalWsUrl(hostId: string, cols: number, rows: number): string {
-  return `${wsOrigin()}/api/v1/ws/terminal/${encodeURIComponent(hostId)}?cols=${cols}&rows=${rows}`;
+export function buildTerminalWsUrl(
+  hostId: string, cols: number, rows: number, resume?: { id: string; offset: number },
+): string {
+  const query = new URLSearchParams({ cols: String(cols), rows: String(rows), resumable: 'true' });
+  if (resume) {
+    query.set('resume_id', resume.id);
+    query.set('offset', String(resume.offset));
+  }
+  return `${wsOrigin()}/api/v1/ws/terminal/${encodeURIComponent(hostId)}?${query}`;
 }
 
 export function buildMonitorWsUrl(hostId: string): string {

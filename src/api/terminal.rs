@@ -3,20 +3,28 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use russh::ChannelMsg;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until};
 
 use crate::db::models::NewAuditLog;
 use crate::error::{AppError, AppResult};
 use crate::security::auth::UnlockedAuth;
 use crate::state::AppState;
 
+mod link;
+pub(crate) use link::TerminalLinks;
+
 #[derive(Deserialize)]
 pub struct TerminalQuery {
     pub cols: Option<u32>,
     pub rows: Option<u32>,
+    #[serde(default)]
+    pub resumable: bool,
+    pub resume_id: Option<String>,
+    pub offset: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -207,17 +215,23 @@ pub async fn ws_terminal(
 ) -> Response {
     let cols = query.cols.unwrap_or(100).clamp(10, 500);
     let rows = query.rows.unwrap_or(30).clamp(4, 200);
-    let owner = auth.session.identity.username.clone();
-
-    ws.max_message_size(1024*1024).on_upgrade(move |socket| async move {
+    ws.max_message_size(1024 * 1024).on_upgrade(move |socket| async move {
+        // A resume is never allowed to fall back to opening a new shell.
+        if query.resume_id.is_some() || query.offset.is_some() {
+            state.terminal_links.resume(socket, &auth, &host_id, query).await;
+            return;
+        }
         // Cancel blocked SSH/socket I/O on expiry and remove the shared tab
         // even when cancellation interrupts an await inside the handler.
-        let registration=tokio::sync::OnceCell::new();
+        let registration = tokio::sync::OnceCell::new();
         tokio::select! {
             _ = auth.expired(&state) => (),
-            _ = handle_terminal_socket(socket, state.clone(), owner, host_id, cols, rows,&registration) => ()
+            _ = handle_terminal_socket(socket, &state, &auth, host_id, (cols, rows), query.resumable, &registration) => ()
         }
-        if let Some(id)=registration.get(){state.collab_terminals.unregister(id).await;}
+        if let Some(id) = registration.get() {
+            state.terminal_links.remove(id).await;
+            state.collab_terminals.unregister(id).await;
+        }
     })
 }
 
@@ -237,13 +251,14 @@ async fn send_ws_error(socket: &mut WebSocket, err: AppError) {
 
 async fn handle_terminal_socket(
     mut socket: WebSocket,
-    state: AppState,
-    owner: String,
+    state: &AppState,
+    auth: &UnlockedAuth,
     host_id: String,
-    cols: u32,
-    rows: u32,
+    (cols, rows): (u32, u32),
+    resumable: bool,
     registration: &tokio::sync::OnceCell<String>,
 ) {
+    let owner = auth.session.identity.username.clone();
     let host_name = state
         .db
         .get_host(host_id.clone())
@@ -280,7 +295,11 @@ async fn handle_terminal_socket(
         .await;
 
     let _ = registration.set(terminal_id.clone());
-    let ready_msg = json!({
+    let (attach_tx, mut attach_rx) = tokio::sync::mpsc::channel(1);
+    let resumable = resumable && state.terminal_links
+        .register(&terminal_id, auth, &host_id, attach_tx).await;
+    let mut ready_msg = json!({
+        "resumable": resumable, "resumed": false, "offset": 0,
         "type": "ready",
         "terminal_id": terminal_id,
         "shared": false,
@@ -292,25 +311,59 @@ async fn handle_terminal_socket(
         "fingerprint": session.fingerprint,
         "active_channels": session.active_channels(),
     });
-    if socket
-        .send(Message::Text(ready_msg.to_string().into()))
-        .await
-        .is_err()
-    {
-        state.collab_terminals.unregister(&terminal_id).await;
-        let _ = channel.close().await;
+    let mut browser = link::Browser::new(socket);
+    browser.send(Message::Text(ready_msg.to_string().into())).await;
+    if browser.socket.is_none() {
         return;
     }
-
     let (mut ch_read, ch_write) = channel.split();
-    let (mut ws_tx, mut ws_rx) = socket.split();
-
+    let mut replay = link::Replay::default();
+    let mut heartbeat = interval_at(Instant::now() + link::HEARTBEAT, link::HEARTBEAT);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut deadline = None;
     let mut exit_code: Option<u32> = None;
 
     loop {
+        if browser.socket.is_none() && deadline.is_none() {
+            if !resumable || !state.collab_terminals.set_attached(&terminal_id, false).await {
+                break;
+            }
+            deadline = Some(Instant::now() + link::GRACE);
+            while ai_input_rx.try_recv().is_ok() {}
+        }
         tokio::select! {
+            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => break,
+            _ = heartbeat.tick(), if browser.socket.is_some() => browser.heartbeat().await,
+            next = attach_rx.recv(), if resumable => {
+                let Some(next) = next else { break };
+                let Some((offset, output)) = replay.since(next.offset) else {
+                    link::gone(next.socket).await;
+                    continue;
+                };
+                // A half-open socket may not have noticed the loss yet.
+                // Drop it and its pending AI input before accepting a replacement.
+                if !auth.session.identity.unlocked(state).await ||
+                    !state.collab_terminals.set_attached(&terminal_id, true).await {
+                    break;
+                }
+                while ai_input_rx.try_recv().is_ok() {}
+                browser = link::Browser::new(next.socket);
+                deadline = None;
+                heartbeat.reset();
+                ready_msg["resumed"] = json!(true);
+                ready_msg["offset"] = json!(offset);
+                ready_msg["truncated"] = json!(offset != next.offset);
+                browser.send(Message::Text(ready_msg.to_string().into())).await;
+                if !output.is_empty() {
+                    browser.send(Message::Binary(output)).await;
+                }
+                if ch_write.window_change(next.cols, next.rows, 0, 0).await.is_err() {
+                    break;
+                }
+            }
             ai_bytes = ai_input_rx.recv() => {
-                if let Some(bytes) = ai_bytes {
+                let Some(bytes) = ai_bytes else { break };
+                if browser.socket.is_some() {
                     if state.vault.ensure_unlocked().await.is_err() { break; }
                     if ch_write.data_bytes(bytes).await.is_err() {
                         break;
@@ -318,17 +371,15 @@ async fn handle_terminal_socket(
                 }
             }
             ssh_msg = ch_read.wait() => {
+                let stderr = matches!(ssh_msg, Some(ChannelMsg::ExtendedData { .. }));
                 match ssh_msg {
-                    Some(ChannelMsg::Data { data }) => {
-                        state.collab_terminals.record_output(&terminal_id, &data).await;
-                        if ws_tx.send(Message::Binary(Bytes::copy_from_slice(&data))).await.is_err() {
-                            break;
+                    Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                        state.collab_terminals.record_stream(&terminal_id, &data, stderr).await;
+                        if resumable {
+                            replay.append(&data);
                         }
-                    }
-                    Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        state.collab_terminals.record_stream(&terminal_id, &data,true).await;
-                        if ws_tx.send(Message::Binary(Bytes::copy_from_slice(&data))).await.is_err() {
-                            break;
+                        if browser.socket.is_some() {
+                            browser.send(Message::Binary(Bytes::copy_from_slice(&data))).await;
                         }
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
@@ -339,13 +390,13 @@ async fn handle_terminal_socket(
                             "type": "exit",
                             "exit_code": exit_code,
                         });
-                        let _ = ws_tx.send(Message::Text(msg.to_string().into())).await;
+                        browser.send(Message::Text(msg.to_string().into())).await;
                         break;
                     }
                     _ => {}
                 }
             }
-            ws_msg = ws_rx.next() => {
+            ws_msg = browser.recv(), if browser.socket.is_some() => {
                 match ws_msg {
                     Some(Ok(Message::Binary(bytes))) => {
                         if state.vault.record_activity().await.is_err() { break; }
@@ -391,7 +442,7 @@ async fn handle_terminal_socket(
                                         "shared": meta.shared,
                                         "control_enabled": meta.control_enabled,
                                     });
-                                    let _ = ws_tx.send(Message::Text(ack.to_string().into())).await;
+                                    browser.send(Message::Text(ack.to_string().into())).await;
                                 }
                             }
                             Ok(ClientWsMessage::AiControl { enabled }) => {
@@ -418,11 +469,11 @@ async fn handle_terminal_socket(
                                         "shared": meta.shared,
                                         "control_enabled": meta.control_enabled,
                                     });
-                                    let _ = ws_tx.send(Message::Text(ack.to_string().into())).await;
+                                    browser.send(Message::Text(ack.to_string().into())).await;
                                 }
                             }
                             Ok(ClientWsMessage::Ping) => {
-                                let _ = ws_tx.send(Message::Text(r#"{"type":"pong"}"#.into())).await;
+                                browser.send(Message::Text(r#"{"type":"pong"}"#.into())).await;
                             }
                             Err(_) => {
                                 // Fallback: treat non-JSON text frame as raw terminal input.
@@ -433,10 +484,11 @@ async fn handle_terminal_socket(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = ws_tx.send(Message::Pong(payload)).await;
+                        browser.send(Message::Pong(payload)).await;
                     }
+                    Some(Ok(Message::Close(Some(frame)))) if frame.code == 4000 => break,
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                        break;
+                        browser.socket = None;
                     }
                     Some(Ok(Message::Pong(_))) => {}
                 }
@@ -444,8 +496,8 @@ async fn handle_terminal_socket(
         }
     }
 
-    state.collab_terminals.unregister(&terminal_id).await;
+    state.terminal_links.remove(&terminal_id).await;
     let _ = ch_write.eof().await;
     let _ = ch_write.close().await;
-    let _ = ws_tx.close().await;
+    browser.send(Message::Close(None)).await;
 }
